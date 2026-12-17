@@ -1,0 +1,231 @@
+"""Canonical 1:1 SendInput replay service shared by CLI and Lumine Control Hub."""
+
+from __future__ import annotations
+
+import json
+import threading
+import time
+from pathlib import Path
+from typing import Callable
+
+from echosight.action_format import SubTick, parse_action_token
+from echosight.config import CaptureConfig
+from echosight.services.telemetry import TelemetryBus, TelemetrySnapshot
+from echosight.win32_input import HotkeyWatcher, InputInjector, play_chime, sleep_until
+
+
+def load_replay_subticks(
+    session_dir: Path,
+    use_window_deltas: bool = False,
+) -> list[SubTick]:
+    """Load 30 Hz sub-ticks from a recorded session's ticks.jsonl."""
+    ticks_path = session_dir / "ticks.jsonl"
+    if not ticks_path.exists():
+        raise FileNotFoundError(f"Could not find ticks.jsonl in {session_dir}")
+
+    result: list[SubTick] = []
+    with ticks_path.open("r", encoding="utf-8") as fp:
+        for line_no, line in enumerate(fp, start=1):
+            line = line.strip()
+            if not line:
+                continue
+            row = json.loads(line)
+            if not use_window_deltas and "subticks" in row:
+                for st in row["subticks"]:
+                    result.append(SubTick.from_dict(st))
+            else:
+                win = parse_action_token(row["action_token"])
+                t_base = float(row.get("t_start", (line_no - 1) * 0.2))
+                rem_x, rem_y = win.dx, win.dy
+                for idx, key_slice in enumerate(win.slices):
+                    left = 6 - idx
+                    step_x = int(round(rem_x / left))
+                    step_y = int(round(rem_y / left))
+                    rem_x -= step_x
+                    rem_y -= step_y
+                    step_z = win.dz if idx == 0 else 0
+                    result.append(
+                        SubTick(
+                            t_monotonic=t_base + (idx + 1) / 30.0,
+                            dx=step_x,
+                            dy=step_y,
+                            dz=step_z,
+                            keys=key_slice,
+                        )
+                    )
+    return result
+
+
+class ReplayService:
+    """Thread-safe canonical 1:1 SendInput replay engine with TelemetryBus hooks."""
+
+    def __init__(
+        self,
+        telemetry: TelemetryBus | None = None,
+        on_log: Callable[[str], None] | None = None,
+    ) -> None:
+        self.telemetry = telemetry or TelemetryBus()
+        self._on_log = on_log or (lambda _m: None)
+        self._lock = threading.Lock()
+        self._running = False
+        self._stop_requested = threading.Event()
+        self._worker: threading.Thread | None = None
+
+    @property
+    def is_running(self) -> bool:
+        with self._lock:
+            return self._running
+
+    def start(
+        self,
+        session_dir: Path,
+        cfg: CaptureConfig,
+        countdown_s: float = 5.0,
+        mouse_scale: float = 1.0,
+        use_window_deltas: bool = False,
+        dry_run: bool = False,
+    ) -> bool:
+        with self._lock:
+            if self._running:
+                return False
+            self._running = True
+            self._stop_requested.clear()
+
+        self._worker = threading.Thread(
+            target=self._run,
+            args=(session_dir, cfg, countdown_s, mouse_scale, use_window_deltas, dry_run),
+            name="LumineReplayEngine",
+            daemon=True,
+        )
+        self._worker.start()
+        return True
+
+    def stop(self) -> None:
+        self._stop_requested.set()
+
+    def join(self, timeout: float | None = 5.0) -> None:
+        if self._worker is not None:
+            self._worker.join(timeout=timeout)
+
+    def _run(
+        self,
+        session_dir: Path,
+        cfg: CaptureConfig,
+        countdown_s: float,
+        mouse_scale: float,
+        use_window_deltas: bool,
+        dry_run: bool,
+    ) -> None:
+        injector = InputInjector(dry_run=dry_run)
+        hotkeys = HotkeyWatcher(
+            toggle_vk=cfg.toggle_hotkey_vk,
+            kill_vk=cfg.kill_hotkey_vk,
+            debounce_s=0.4,
+        )
+        hotkeys.reset()
+
+        try:
+            subticks = load_replay_subticks(session_dir, use_window_deltas=use_window_deltas)
+            if not subticks:
+                self._on_log(f"[REPLAY] No sub-ticks found in {session_dir}")
+                return
+
+            self.telemetry.publish(
+                TelemetrySnapshot(
+                    state="REPLAYING",
+                    health="OK",
+                    health_note="Countdown..." if countdown_s > 0 else "Replaying",
+                    session_dir=session_dir,
+                )
+            )
+            self._on_log(
+                f"[REPLAY] Loaded {len(subticks)} ticks ({len(subticks)/cfg.input_hz:.2f}s) | "
+                f"scale={mouse_scale:.3f} | dry_run={dry_run}"
+            )
+
+            if countdown_s > 0:
+                self._on_log(f"[REPLAY] Focus game window — starting in {countdown_s:.0f}s...")
+                end_wait = time.perf_counter() + countdown_s
+                while time.perf_counter() < end_wait:
+                    if self._stop_requested.is_set():
+                        self._on_log("[REPLAY] Cancelled during countdown.")
+                        return
+                    toggle_edge, kill_edge = hotkeys.poll()
+                    if toggle_edge or kill_edge:
+                        self._on_log("[REPLAY] Aborted via hotkey during countdown.")
+                        return
+                    time.sleep(0.02)
+
+            if cfg.audio_chimes_enabled:
+                play_chime("start")
+            self._on_log("[REPLAY] Playing...")
+
+            start_mono = time.perf_counter()
+            next_tick = start_mono
+            frac_x = 0.0
+            frac_y = 0.0
+            executed = 0
+
+            for st in subticks:
+                next_tick += cfg.input_period_s
+                sleep_until(next_tick)
+
+                if self._stop_requested.is_set():
+                    self._on_log("[REPLAY] Stopped by user.")
+                    break
+
+                toggle_edge, kill_edge = hotkeys.poll()
+                if kill_edge:
+                    self._on_log("[REPLAY] F10 emergency kill-switch triggered!")
+                    if cfg.audio_chimes_enabled:
+                        play_chime("kill")
+                    break
+                if toggle_edge:
+                    self._on_log("[REPLAY] F9 pressed — stopping replay.")
+                    break
+
+                scaled_x = st.dx * mouse_scale + frac_x
+                scaled_y = st.dy * mouse_scale + frac_y
+                ix = int(round(scaled_x))
+                iy = int(round(scaled_y))
+                frac_x = scaled_x - ix
+                frac_y = scaled_y - iy
+
+                injector.apply_tick(ix, iy, st.dz, st.keys)
+                if injector.last_dispatch_shortfall > 0 and executed == 0:
+                    self._on_log(
+                        "[WARN] SendInput blocked or partial (target window may be elevated / UIPI)."
+                    )
+                executed += 1
+
+                if executed % 15 == 0:
+                    elapsed = time.perf_counter() - start_mono
+                    drift_ms = (elapsed - executed * cfg.input_period_s) * 1000.0
+                    self.telemetry.publish(
+                        TelemetrySnapshot(
+                            state="REPLAYING",
+                            health="OK",
+                            health_note=f"Tick {executed}/{len(subticks)}",
+                            session_dir=session_dir,
+                            elapsed_s=elapsed,
+                            windows=executed // cfg.subticks_per_window,
+                            clock_drift_ms=round(drift_ms, 2),
+                        )
+                    )
+
+            elapsed = time.perf_counter() - start_mono
+            drift_ms = (elapsed - executed * cfg.input_period_s) * 1000.0
+            if cfg.audio_chimes_enabled:
+                play_chime("stop")
+            self._on_log(
+                f"[REPLAY] Done: {executed}/{len(subticks)} ticks in {elapsed:.3f}s "
+                f"(drift {drift_ms:+.2f} ms). All keys released."
+            )
+        except Exception as exc:
+            self._on_log(f"[ERROR] Replay failed: {exc}")
+        finally:
+            injector.close()
+            with self._lock:
+                self._running = False
+                self._stop_requested.clear()
+            self.telemetry.publish(TelemetrySnapshot(state="IDLE", health="OK", health_note="Ready"))

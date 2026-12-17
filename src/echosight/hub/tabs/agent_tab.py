@@ -1,0 +1,354 @@
+"""Tab 4: GemPlay (Live Agent) — Gemma 4 12B Unified / OpenAI-Compatible Runner & Controls."""
+
+from __future__ import annotations
+
+import threading
+import time
+import tkinter as tk
+
+import customtkinter as ctk
+
+from echosight.hub.tabs.base import HubContext
+from echosight.hub.theme import ThemePalette
+from echosight.services.telemetry import TelemetrySnapshot
+from echosight.win32_input import release_all_active_injectors
+
+
+class AgentTab(ctk.CTkFrame):
+    """GemPlay live agent runner controls with Local R9700 & OpenAI-Compatible API support."""
+
+    def __init__(self, master: ctk.CTkBaseClass, ctx: HubContext) -> None:
+        super().__init__(master, fg_color="transparent")
+        self.ctx = ctx
+
+        s = ctx.settings
+        self.mode_var = tk.StringVar(value=s.provider_mode)
+        self.local_url_var = tk.StringVar(value=s.local_endpoint_url)
+        self.local_model_var = tk.StringVar(value=s.local_model_name)
+        self.local_key_var = tk.StringVar(value=s.local_api_key)
+        self.api_url_var = tk.StringVar(value=s.api_base_url)
+        self.api_model_var = tk.StringVar(value=s.api_model_name)
+        self.api_key_var = tk.StringVar(value=s.api_key)
+        self.show_key_var = tk.BooleanVar(value=False)
+        self.api_env_var = tk.StringVar(value=s.api_key_env_var)
+        self.store_key_var = tk.BooleanVar(value=s.store_api_key_in_config)
+        self.thinking_var = tk.BooleanVar(value=s.enable_thinking)
+        self.mtp_var = tk.BooleanVar(value=s.mtp_speculative_enabled)
+        self.gemplay_active_var = tk.BooleanVar(value=False)
+
+        self._build_ui()
+
+    def _build_ui(self) -> None:
+        t = self.ctx.theme
+        # Card 1: GemPlay Live Control Strip
+        self.live_card = ctk.CTkFrame(
+            self, corner_radius=10, fg_color=t.bg_card, border_width=1, border_color=t.border_card
+        )
+        self.live_card.pack(fill="x", pady=(0, 10))
+
+        lpad = ctk.CTkFrame(self.live_card, fg_color="transparent")
+        lpad.pack(fill="x", padx=16, pady=12)
+
+        top_row = ctk.CTkFrame(lpad, fg_color="transparent")
+        top_row.pack(fill="x", pady=(0, 8))
+
+        ctk.CTkLabel(
+            top_row, text="GemPlay // Live Agent Runner (Milestone 5 Preview)", font=ctk.CTkFont(size=15, weight="bold")
+        ).pack(side="left")
+
+        self.reflex_badge = ctk.CTkLabel(
+            top_row,
+            text="Reflex Mode: enable_thinking=false • MTP ON",
+            fg_color=t.accent_soft_bg,
+            text_color=t.accent,
+            corner_radius=6,
+            font=ctk.CTkFont(family="Consolas", size=11, weight="bold"),
+            padx=10,
+            pady=4,
+        )
+        self.reflex_badge.pack(side="right")
+
+        self.ctrl_row = ctk.CTkFrame(
+            lpad, fg_color=t.bg_well, corner_radius=8, border_width=1, border_color=t.border_subtle
+        )
+        self.ctrl_row.pack(fill="x")
+
+        self.gemplay_switch = ctk.CTkSwitch(
+            self.ctrl_row,
+            text="GemPlay Mode (Standby — M5 Preview)",
+            variable=self.gemplay_active_var,
+            font=ctk.CTkFont(size=12, weight="bold"),
+            progress_color=t.success,
+            command=self._toggle_gemplay_mode,
+        )
+        self.gemplay_switch.pack(side="left", padx=14, pady=10)
+
+        self.btn_takeover = ctk.CTkButton(
+            self.ctrl_row,
+            text="⏸  Pause / Take Over (F10)",
+            fg_color=t.danger_bg,
+            hover_color="#7f1d1d",
+            text_color="#fca5a5",
+            height=32,
+            command=self._pause_takeover,
+        )
+        self.btn_takeover.pack(side="left", padx=(4, 16), pady=10)
+
+        self.latency_lbl = ctk.CTkLabel(
+            self.ctrl_row,
+            text="RTT Latency: — ms  (target < 250 ms)",
+            font=ctk.CTkFont(family="Consolas", size=11),
+            text_color=t.text_muted,
+        )
+        self.latency_lbl.pack(side="right", padx=14)
+
+        # Card 2: Inference Endpoint Configuration (Local R9700 OR OpenAI-Compatible API)
+        self.provider_card = ctk.CTkFrame(
+            self, corner_radius=10, fg_color=t.bg_card, border_width=1, border_color=t.border_card
+        )
+        self.provider_card.pack(fill="x", pady=(0, 10))
+
+        pad = ctk.CTkFrame(self.provider_card, fg_color="transparent")
+        pad.pack(fill="x", padx=16, pady=14)
+
+        hdr = ctk.CTkFrame(pad, fg_color="transparent")
+        hdr.pack(fill="x", pady=(0, 10))
+        ctk.CTkLabel(
+            hdr, text="Inference Provider", font=ctk.CTkFont(size=13, weight="bold")
+        ).pack(side="left")
+
+        self.mode_seg = ctk.CTkSegmentedButton(
+            hdr,
+            values=["local", "openai_compatible"],
+            variable=self.mode_var,
+            selected_color="#0e7490" if t.key == "echosight" else t.accent,
+            selected_hover_color=t.accent_hover,
+            command=lambda _v: self._render_fields(),
+        )
+        self.mode_seg.pack(side="right")
+
+        self.fields_box = ctk.CTkFrame(
+            pad, fg_color=t.bg_well, corner_radius=8, border_width=1, border_color=t.border_subtle
+        )
+        self.fields_box.pack(fill="x", pady=(0, 10))
+
+        flags = ctk.CTkFrame(pad, fg_color="transparent")
+        flags.pack(fill="x", pady=(0, 10))
+        ctk.CTkSwitch(
+            flags,
+            text="enable_thinking (keep OFF for low-latency reflex)",
+            variable=self.thinking_var,
+            command=self._save,
+        ).pack(side="left", padx=(0, 20))
+        ctk.CTkSwitch(
+            flags,
+            text="MTP Speculative Drafter",
+            variable=self.mtp_var,
+            command=self._save,
+        ).pack(side="left")
+
+        bar = ctk.CTkFrame(pad, fg_color="transparent")
+        bar.pack(fill="x")
+        ctk.CTkButton(bar, text="Save Provider Settings", width=175, command=self._save).pack(
+            side="left", padx=(0, 10)
+        )
+        ctk.CTkButton(
+            bar,
+            text="Health Check (/v1/models)",
+            width=195,
+            fg_color="#1e2638",
+            hover_color="#2b364f",
+            command=self._ping,
+        ).pack(side="left", padx=(0, 12))
+        self.ping_lbl = ctk.CTkLabel(bar, text="Not checked yet", text_color="#94a3b8")
+        self.ping_lbl.pack(side="left")
+
+        self._render_fields()
+        self._update_reflex_badge()
+
+    def _render_fields(self) -> None:
+        for c in self.fields_box.winfo_children():
+            c.destroy()
+        inner = ctk.CTkFrame(self.fields_box, fg_color="transparent")
+        inner.pack(fill="x", padx=14, pady=12)
+
+        if self.mode_var.get() == "local":
+            ctk.CTkLabel(inner, text="Local Server URL (R9700):", width=195, anchor="w").grid(
+                row=0, column=0, pady=4, sticky="w"
+            )
+            ctk.CTkEntry(inner, textvariable=self.local_url_var, width=420).grid(
+                row=0, column=1, columnspan=2, pady=4, sticky="ew"
+            )
+            ctk.CTkLabel(inner, text="Model / LoRA Checkpoint:", width=195, anchor="w").grid(
+                row=1, column=0, pady=4, sticky="w"
+            )
+            ctk.CTkEntry(inner, textvariable=self.local_model_var, width=420).grid(
+                row=1, column=1, columnspan=2, pady=4, sticky="ew"
+            )
+            ctk.CTkLabel(inner, text="Token / API Key (optional):", width=195, anchor="w").grid(
+                row=2, column=0, pady=4, sticky="w"
+            )
+            self._key_entry = ctk.CTkEntry(
+                inner,
+                textvariable=self.local_key_var,
+                show="" if self.show_key_var.get() else "*",
+                placeholder_text="Optional Bearer token (or leave blank)",
+                width=360,
+            )
+            self._key_entry.grid(row=2, column=1, pady=4, sticky="ew", padx=(0, 6))
+            ctk.CTkCheckBox(
+                inner, text="Show", variable=self.show_key_var, width=60, command=self._toggle_key_mask
+            ).grid(row=2, column=2, pady=4, sticky="w")
+            ctk.CTkCheckBox(
+                inner,
+                text="Persist token/key in local user config (unchecked = session / ECHOSIGHT_API_KEY env var only)",
+                variable=self.store_key_var,
+            ).grid(row=3, column=0, columnspan=3, pady=(6, 0), sticky="w")
+        else:
+            ctk.CTkLabel(inner, text="API Base URL:", width=195, anchor="w").grid(
+                row=0, column=0, pady=4, sticky="w"
+            )
+            ctk.CTkEntry(inner, textvariable=self.api_url_var, width=420).grid(
+                row=0, column=1, columnspan=2, pady=4, sticky="ew"
+            )
+            ctk.CTkLabel(inner, text="Model Name:", width=195, anchor="w").grid(
+                row=1, column=0, pady=4, sticky="w"
+            )
+            ctk.CTkEntry(inner, textvariable=self.api_model_var, width=420).grid(
+                row=1, column=1, columnspan=2, pady=4, sticky="ew"
+            )
+            ctk.CTkLabel(inner, text="Token / API Key:", width=195, anchor="w").grid(
+                row=2, column=0, pady=4, sticky="w"
+            )
+            self._key_entry = ctk.CTkEntry(
+                inner,
+                textvariable=self.api_key_var,
+                show="" if self.show_key_var.get() else "*",
+                placeholder_text="Bearer token / API key",
+                width=360,
+            )
+            self._key_entry.grid(row=2, column=1, pady=4, sticky="ew", padx=(0, 6))
+            ctk.CTkCheckBox(
+                inner, text="Show", variable=self.show_key_var, width=60, command=self._toggle_key_mask
+            ).grid(row=2, column=2, pady=4, sticky="w")
+            ctk.CTkLabel(inner, text="Env Var Fallback:", width=195, anchor="w").grid(
+                row=3, column=0, pady=4, sticky="w"
+            )
+            ctk.CTkEntry(inner, textvariable=self.api_env_var, width=220).grid(
+                row=3, column=1, pady=4, sticky="w"
+            )
+            ctk.CTkCheckBox(
+                inner,
+                text="Persist token/key in local user config (unchecked = environment variable only)",
+                variable=self.store_key_var,
+            ).grid(row=4, column=0, columnspan=3, pady=(6, 0), sticky="w")
+        inner.columnconfigure(1, weight=1)
+
+    def _toggle_key_mask(self) -> None:
+        if hasattr(self, "_key_entry") and self._key_entry.winfo_exists():
+            self._key_entry.configure(show="" if self.show_key_var.get() else "*")
+
+    def _update_reflex_badge(self) -> None:
+        think = "true" if self.thinking_var.get() else "false"
+        mtp = "ON" if self.mtp_var.get() else "OFF"
+        clr = "#38bdf8" if not self.thinking_var.get() else "#f59e0b"
+        self.reflex_badge.configure(text=f"Reflex: enable_thinking={think} • MTP {mtp}", text_color=clr)
+
+    def _toggle_gemplay_mode(self) -> None:
+        if self.gemplay_active_var.get():
+            self.gemplay_switch.configure(text="GemPlay Mode (Armed)")
+            self.ctx.telemetry.publish(
+                TelemetrySnapshot(
+                    state="AGENT_LIVE",
+                    health="OK",
+                    health_note="GemPlay armed",
+                )
+            )
+            self.ctx.log("[GEMPLAY] GemPlay Mode armed (Milestone 5 closed-loop runner ready for endpoint).")
+        else:
+            self._pause_takeover()
+
+    def apply_theme(self, t: ThemePalette) -> None:
+        self.live_card.configure(fg_color=t.bg_card, border_color=t.border_card)
+        self.ctrl_row.configure(fg_color=t.bg_well, border_color=t.border_subtle)
+        self.provider_card.configure(fg_color=t.bg_card, border_color=t.border_card)
+        self.fields_box.configure(fg_color=t.bg_well, border_color=t.border_subtle)
+        self.reflex_badge.configure(fg_color=t.accent_soft_bg, text_color=t.accent)
+        self.mode_seg.configure(
+            selected_color="#0e7490" if t.key == "echosight" else t.accent,
+            selected_hover_color=t.accent_hover,
+        )
+
+    def _pause_takeover(self) -> None:
+        self.gemplay_active_var.set(False)
+        self.gemplay_switch.configure(text="GemPlay Mode (Standby — M5 Preview)")
+        self.ctx.replayer.stop()
+        released = release_all_active_injectors(force_os_poll=True)
+        self.ctx.telemetry.publish(TelemetrySnapshot(state="IDLE", health="OK", health_note="Ready"))
+        self.ctx.log(f"[GEMPLAY] Paused / Human Takeover — released {released} active key/button event(s).")
+
+    def sync_from_settings(self) -> None:
+        s = self.ctx.settings
+        self.mode_var.set(s.provider_mode)
+        self.local_url_var.set(s.local_endpoint_url)
+        self.local_model_var.set(s.local_model_name)
+        self.local_key_var.set(s.local_api_key)
+        self.api_url_var.set(s.api_base_url)
+        self.api_model_var.set(s.api_model_name)
+        self.api_key_var.set(s.api_key)
+        self.api_env_var.set(s.api_key_env_var)
+        self.store_key_var.set(s.store_api_key_in_config)
+        self.thinking_var.set(s.enable_thinking)
+        self.mtp_var.set(s.mtp_speculative_enabled)
+        self._render_fields()
+        self._update_reflex_badge()
+
+    def _save(self) -> None:
+        s = self.ctx.settings
+        s.provider_mode = self.mode_var.get()
+        s.local_endpoint_url = self.local_url_var.get().strip() or s.local_endpoint_url
+        s.local_model_name = self.local_model_var.get().strip() or s.local_model_name
+        s.local_api_key = self.local_key_var.get().strip()
+        s.api_base_url = self.api_url_var.get().strip() or s.api_base_url
+        s.api_model_name = self.api_model_var.get().strip() or s.api_model_name
+        s.api_key = self.api_key_var.get().strip()
+        s.api_key_env_var = self.api_env_var.get().strip() or "ECHOSIGHT_API_KEY"
+        s.store_api_key_in_config = bool(self.store_key_var.get())
+        s.enable_thinking = bool(self.thinking_var.get())
+        s.mtp_speculative_enabled = bool(self.mtp_var.get())
+        self.ctx.save_settings()
+        self._update_reflex_badge()
+        self.ctx.log(f"[GEMPLAY] Saved provider config ({s.provider_mode}).")
+
+    def _ping(self) -> None:
+        self._save()
+        base_url, _model, api_key = self.ctx.settings.resolve_active_endpoint()
+        url = f"{base_url}/models"
+        self.ping_lbl.configure(text=f"Checking {url}...", text_color="#f59e0b")
+
+        def _worker() -> None:
+            t0 = time.perf_counter()
+            try:
+                import httpx
+
+                headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+                resp = httpx.get(url, headers=headers, timeout=4.0)
+                rtt_ms = (time.perf_counter() - t0) * 1000.0
+                if resp.status_code < 300:
+                    txt, clr = f"Healthy (HTTP {resp.status_code})", "#22c55e"
+                else:
+                    txt, clr = f"HTTP {resp.status_code} — verify URL / API key", "#f59e0b"
+                lat_clr = "#22c55e" if rtt_ms < 250.0 else "#f59e0b"
+                lat_txt = f"RTT Latency: {rtt_ms:5.1f} ms  ({'OK' if rtt_ms < 250.0 else '> 250 ms'})"
+            except Exception as exc:
+                txt, clr = f"Unreachable ({type(exc).__name__})", "#94a3b8"
+                lat_txt, lat_clr = "RTT Latency: — ms  (offline)", "#94a3b8"
+
+            self.ctx.log(f"[GEMPLAY] Health check {url} -> {txt}")
+            self.after(0, lambda: self._set_ping_ui(txt, clr, lat_txt, lat_clr))
+
+        threading.Thread(target=_worker, name="EchoSightAgentPing", daemon=True).start()
+
+    def _set_ping_ui(self, txt: str, clr: str, lat_txt: str, lat_clr: str) -> None:
+        self.ping_lbl.configure(text=txt, text_color=clr)
+        self.latency_lbl.configure(text=lat_txt, text_color=lat_clr)
