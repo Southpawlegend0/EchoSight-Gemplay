@@ -1,4 +1,15 @@
-# EchoSight // GemPlay — Open-Source Audio-Visual Game Agent Harness
+<p align="center">
+  <img src="assets/EchoSight_banner.png" alt="EchoSight // GemPlay" width="380" />
+</p>
+
+<h1 align="center">EchoSight // GemPlay</h1>
+
+<p align="center">
+  <strong>Open-Source Windows User-Mode Audio-Visual Game Agent Harness</strong><br/>
+  5 Hz DXGI Vision &bull; 200 ms Causal WASAPI Audio &bull; 30 Hz Raw Input &amp; 1:1 SendInput Replay
+</p>
+
+---
 
 **EchoSight** (`Echo` = raw WASAPI audio, `Sight` = 1440p/720p DXGI vision) is an open-source (Apache 2.0), pure Windows user-mode **5 Hz visual / 200 ms audio / 30 Hz action** passive recorder, 1:1 `SendInput` replay calibration harness, streaming dataset formatter, and desktop Control Hub. Its live autonomous runner mode, **GemPlay**, targets **Gemma 4 12B Unified** locally (or any **OpenAI-compatible API**) and is inspired by ByteDance Seed's Lumine action-chunking recipe.
 
