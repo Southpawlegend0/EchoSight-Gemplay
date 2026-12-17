@@ -1,77 +1,107 @@
-<p align="center">
-  <img src="assets/EchoSight_banner.png" alt="EchoSight // GemPlay" width="380" />
-</p>
+<div align="center">
+  <img src="assets/EchoSight_banner.png" alt="EchoSight // GemPlay Logo" width="280" />
+  <h1>EchoSight // GemPlay</h1>
+  <p><strong>Open-source, user-space Windows multimodal game-agent harness built for Gemma 4 12B Unified &amp; OpenAI-compatible APIs.</strong></p>
+  <p>5 Hz native DXGI vision + causally aligned WASAPI audio loopback &rarr; 30 Hz keyboard &amp; mouse control loop on consumer hardware.</p>
 
-<h1 align="center">EchoSight // GemPlay</h1>
-
-<p align="center">
-  <strong>Open-Source Windows User-Mode Audio-Visual Game Agent Harness</strong><br/>
-  5 Hz DXGI Vision &bull; 200 ms Causal WASAPI Audio &bull; 30 Hz Raw Input &amp; 1:1 SendInput Replay
-</p>
-
----
-
-**EchoSight** (`Echo` = raw WASAPI audio, `Sight` = 1440p/720p DXGI vision) is an open-source (Apache 2.0), pure Windows user-mode **5 Hz visual / 200 ms audio / 30 Hz action** passive recorder, 1:1 `SendInput` replay calibration harness, streaming dataset formatter, and desktop Control Hub. Its live autonomous runner mode, **GemPlay**, targets **Gemma 4 12B Unified** locally (or any **OpenAI-compatible API**) and is inspired by ByteDance Seed's Lumine action-chunking recipe.
-
-> **Safety Guardrail:** Strictly **single-player offline titles only**. All capture, audio, input, and overlay features run in standard Windows user-space (`dxcam`, `PyAudioWPatch`, `WM_INPUT`, `SendInput`, click-through desktop window) with zero kernel drivers and zero game hooks. Always close `EchoSight.exe` before launching any online or anti-cheat-protected game. See [SECURITY.md](SECURITY.md).
+  <p>
+    <img src="https://img.shields.io/badge/Platform-Windows%2011-0078D6?logo=windows" alt="Windows 11" />
+    <img src="https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white" alt="Python 3.11+" />
+    <img src="https://img.shields.io/badge/Target-Gemma%204%2012B%20Unified-1fd4f4" alt="Gemma 4 12B Unified" />
+    <img src="https://img.shields.io/badge/License-Apache%202.0-blue.svg" alt="Apache 2.0 License" />
+  </p>
+</div>
 
 ---
 
-## Key Features
-- **EchoSight // Control Hub (`EchoSight.exe`):** Layered obsidian/slate Windows desktop app with native Windows 11 dark title bar, Per-Monitor V2 DPI awareness, 1-click Explorer links to your raw and formatted folders, and live storage telemetry.
-- **GemPlay Live Agent Tab (Milestone 5 Preview):** Built-in endpoint config & health-check tab for **Gemma 4 12B Unified** (local `Unsloth Studio` / `llama-server`) or any **OpenAI-compatible API** (`ECHOSIGHT_API_KEY`), with rolling RTT latency readout (`<250 ms` target), `enable_thinking` / MTP status indicators, and 1-click **Pause / Take Over** fail-safe key release. *(Closed-loop autonomous inference arrives in Milestone 5.)*
-- **Semi-Guided First-Run Setup Wizard:** Automatically guides new users through OS readiness checks, storage paths, WASAPI audio source selection, floating HUD overlay preferences, and **Local Server vs. OpenAI-Compatible API** setup.
-- **Selectable WASAPI Loopback Audio:** Choose **Windows Default Output** or any specific loopback device (e.g., *SteelSeries Sonar - Gaming*, headphones, virtual audio cables), with **Stereo 2ch fold-down** (4× smaller files for 7.1/Sonar while preserving L/R directional balance), silence-gap alignment, and a live stereo VU meter.
-- **Anti-Cheat-Safe Floating Status Overlay:** Click-through, always-on-top borderless desktop HUD (`WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE`) with variable transparency (`20%`–`100%`), corner presets or free drag positioning, and real-time recording/frame/audio/disk health hooks.
-- **1:1 `SendInput` Replay Harness:** Hardware scan-code playback (`KEYEVENTF_SCANCODE`) + relative mouse deltas (`MOUSEEVENTF_MOVE`) with sub-pixel mouse scaling, 5 Hz window-token verification mode, and guaranteed key release on `F9` / `F10` / close.
-- **Zero-RAM-Spike Streaming Dataset Formatter:** Converts raw 1440p JPEGs + WASAPI audio into clean Control-baseline datasets (`1280×720` JPEGs + `200 ms` `16 kHz` mono PCM WAVs + `dataset.jsonl`) while leaving raw captures untouched for future Phase 2 A/B experiments.
-- **Local or OpenAI-Compatible API Support:** Connect to a local `Unsloth Studio` / `llama-server` instance (e.g., Gemma 4 12B on a dedicated compute GPU) or any OpenAI-compatible remote API with Bearer key auth (`ECHOSIGHT_API_KEY` env var or optional local config).
+## Why EchoSight?
+
+Large-scale game-agent research (such as ByteDance Seed's Lumine recipe) relies on thousands of hours of gameplay and massive GPU clusters. **EchoSight** is a lightweight, open-source consumer-hardware harness built to test how far a single **Gemma 4 12B Unified** rig (or any OpenAI-compatible multimodal endpoint) can go by trading raw scale for **higher-signal data, English-UI captures, and native audio-visual perception**.
+
+* **Native Audio + Vision (Causal, Zero Label Leakage):** Captures non-blocking, timestamped DXGI frames at **5 Hz** paired with the *preceding* **200 ms** of silence-aligned WASAPI loopback audio (normalized 7.1/5.1 &rarr; stereo fold-down, windowed-sinc anti-aliased to 16 kHz mono for training).
+* **Decoupled 5 Hz / 30 Hz Control Loop:** Logs 30 Hz relative mouse deltas (`WM_INPUT`) and ANSI hardware scan-code key states (6 &times; 33.33 ms slices per 200 ms window) and replays them 1:1 via user-mode `SendInput` (`<1 ms` drift).
+* **Raw-Data-First A/B Discipline:** Keeps raw captures untouched on disk (variable capture resolution up to native 1440p + stereo audio + 30 Hz sub-ticks) and decouples formatting into a streaming, low-RAM `format_dataset.py` so Phase 2 experiments require **zero re-recording**.
+* **Strictly Windows User-Mode & Anti-Cheat Safe:** Zero kernel drivers, zero game memory reads, and zero DirectX/Vulkan hooking. The floating HUD overlay uses a click-through desktop window (`WS_EX_TRANSPARENT | WS_EX_NOACTIVATE`) with `WDA_EXCLUDEFROMCAPTURE` so it never appears in training frames.
+
+---
+
+## Architecture Overview
+
+**`EchoSight.exe`** is the standalone Windows desktop Control Hub (with a 4-step **Guided Setup Wizard**, dual **EchoSight Sonar / Classic Dark** themes, and a variable-transparency floating HUD), with **GemPlay** as the live runner mode:
+
+1. **1. Recorder (Passive Capture):** Captures variable-resolution frames (`native` 1440p, 1080p, 720p, or 540p via `dxcam`), selectable WASAPI loopback audio (e.g., *SteelSeries Sonar*, *Windows Default Output*) with a live VU meter, and 30 Hz K&amp;M events into structured session folders (`D:\EchoSightData\raw` if `D:` exists, else `~/EchoSightData/raw`).
+2. **2. Replay (1:1 Calibration):** Executes 1:1 hardware scan-code `SendInput` replay with countdown, sub-pixel mouse scaling, 5 Hz window-token verification mode, and a level-triggered **`F10` emergency kill-switch** + `atexit` key release.
+3. **3. Dataset Formatter (`format_dataset.py`):** Streams raw sessions (<1 MB RAM) into clean Control-baseline datasets (`1280&times;720` JPEGs + causally aligned `200 ms` `16 kHz` mono PCM WAVs + `dataset.jsonl`), ready for Unsloth LoRA fine-tuning and future Phase 2 A/B upgrades.
+4. **4. GemPlay (Live Agent &mdash; Milestone 5 Preview):** Configures local **Gemma 4 12B Unified** (`Unsloth Studio` / `llama-server`) or any **OpenAI-compatible API** (with optional Windows DPAPI-encrypted Bearer token or `ECHOSIGHT_API_KEY` env var), runs `/v1/models` RTT latency health checks (`<250 ms` target), displays `enable_thinking` / MTP status, and provides 1-click **Pause / Take Over (`F10`)**.
+5. **5. Health &amp; 6. Settings:** Built-in OS readiness dashboard (100% DPI scaling, Enhance Pointer Precision OFF, DXGI, WASAPI, `WM_INPUT`) and live overlay/theme controls.
+
+---
+
+## Current Status & Milestones
+
+> **Safety Notice:** Intended strictly for **single-player / offline** gameplay research and local benchmarking. Always close `EchoSight.exe` before launching any online or anti-cheat-protected game. See [SECURITY.md](SECURITY.md).
+
+* **Initial PoC Corpus:** 15–30 hours of targeted, English-UI single-player gameplay (starting with **Palworld** and **Schedule I**, expanding to **Cyberpunk 2077** and **Sons of the Forest**).
+* **Milestones:**
+  * [x] **Harness &amp; Hub (`EchoSight // GemPlay`):** Modular desktop Control Hub, Guided Setup Wizard, selectable WASAPI audio + stereo fold-down, variable capture resolution, click-through `WDA_EXCLUDEFROMCAPTURE` HUD, DPAPI key encryption, CI lint &amp; unit tests.
+  * [x] **Milestone 2 (Live Verified on *Palworld*):** Passive 5 Hz / 30 Hz recorder, 1:1 `SendInput` replay verification, and streaming `format_dataset.py` Control-baseline pipeline.
+  * [ ] **Milestone 3 (In Progress):** Passively accumulate 15–30 hour pilot corpus + sliding-window multi-turn formatter.
+  * [ ] **Milestone 4:** Unsloth BF16 LoRA (`r=64`/`128`) fine-tune &amp; GGUF adapter export for Gemma 4 12B Unified (`UD-Q4_K_XL` / `Q8_0`).
+  * [ ] **Milestone 5:** Closed-loop `GemPlay` 5 Hz streaming inference + DAgger human-takeover logging.
+  * [ ] **Phase 2 A/B Experiments:** Log-scaled mouse buckets, transition oversampling &amp; action-history dropout, stereo `[AUDIO:L80]`/`[AUDIO:R60]` tags, foveated dual-crop vision, and 8-px self-HUD telemetry strip.
+
+---
+
+## Hardware Reference (PoC Rig)
+
+| Component | Specification | Role |
+| :--- | :--- | :--- |
+| **Compute GPU** | AMD Radeon AI PRO R9700 (32 GB) | Local Gemma 4 12B Unified (`UD-Q4_K_XL` / `Q8_0`) inference &amp; local QLoRA |
+| **Display GPU** | AMD Radeon RX 9070 | Windows 11 desktop &amp; 1440p native game rendering |
+| **OS / Audio / Input** | Windows 11 &middot; `dxcam` &middot; `WASAPI` &middot; `WM_INPUT` &middot; `SendInput` | Pure user-space capture &amp; 30 Hz replay |
+| **Raw Data Storage** | Dedicated NVMe (`D:\EchoSightData\`) | Raw JPEGs, stereo WAVs &amp; 30 Hz input logs |
 
 ---
 
 ## Quick Start
 
-### Option A: Standalone Windows Executable (GitHub Releases or Local Build)
-1. Download `EchoSight.exe` from GitHub Releases (or build `dist\EchoSight.exe` locally via `scripts\build_exe.py`, since `dist/` is git-ignored).
-2. Complete the 4-step **Guided Setup Wizard** (or click *Skip* to use defaults).
-3. In the **1. Recorder** tab, choose your game tag, capture resolution, and WASAPI audio source, then press **`F9`** in-game to start/stop recording (or **`F10`** anytime as a level-triggered emergency stop).
-
-### Option B: Run From Source (PowerShell)
+### Option A: Run From Source (PowerShell)
 ```powershell
+git clone https://github.com/<your-username>/echosight-gemplay.git
+cd echosight-gemplay
+
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
 pip install -e ".[dev]"
 
-# Launch the Control Hub GUI
+# Launch the EchoSight // Control Hub GUI (opens Guided Setup on first run)
 python -m echosight.hub
 ```
 
-### CLI Tools (Headless / Automation)
+### Option B: Build Standalone `EchoSight.exe`
+```powershell
+.\.venv\Scripts\python.exe scripts\build_exe.py
+# Output: dist\EchoSight.exe
+```
+
+### Headless CLI Tools
 ```powershell
 # Verify Windows scaling, pointer precision, DXGI, WASAPI, and WM_INPUT
 python scripts/verify_env.py
 
-# Passive recorder (F9 start/stop, F10 exit)
-python -m echosight.recorder --game schedule_i --audio-mode stereo
+# Passive recorder (F9 start/stop, F10 emergency stop)
+python -m echosight.recorder --game Palworld --resolution native --audio-mode stereo
 
 # 1:1 SendInput replay calibration
-python -m echosight.replay --session D:\LumineData\raw\schedule_i\<SESSION_ID> --countdown 5
+python -m echosight.replay --session D:\EchoSightData\raw\Palworld\<SESSION_ID> --countdown 5
 
 # Stream-format raw captures into Control baseline (720p + 16 kHz mono)
-python -m echosight.format_dataset --raw-dir D:\LumineData\raw\schedule_i --out-dir D:\LumineData\formatted\control
+python -m echosight.format_dataset --raw-dir D:\EchoSightData\raw\Palworld --out-dir D:\EchoSightData\formatted\control
 ```
 
 ---
 
-## Building `EchoSight.exe`
-```powershell
-.\.venv\Scripts\python.exe scripts\build_exe.py
-```
-The standalone executable is written to `dist\EchoSight.exe`.
-
----
-
-## Lumine Action Token Format
+## Action Token Format (Lumine Spec)
 Every 200 ms observation window (5 Hz) maps to six 33.33 ms control slices (30 Hz):
 ```text
 <|action_start|> dX dY dZ ; k1 ; k2 ; k3 ; k4 ; k5 ; k6 <|action_end|>
@@ -83,5 +113,6 @@ Example:
 
 ---
 
-## License
-Licensed under the **Apache License, Version 2.0**. See [LICENSE](LICENSE).
+## Contributing &amp; License
+Contributions are welcome — see [CONTRIBUTING.md](CONTRIBUTING.md) and [SECURITY.md](SECURITY.md).  
+Licensed under the **Apache License, Version 2.0** ([LICENSE](LICENSE)).
