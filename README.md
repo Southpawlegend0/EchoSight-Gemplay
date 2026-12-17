@@ -28,6 +28,10 @@ Large-scale game-agent research (such as ByteDance Seed's Lumine recipe) relies 
 
 ## Architecture Overview
 
+<p align="center">
+  <img src="assets/EchoSight_hub_preview.png" alt="EchoSight // Control Hub Desktop Application" width="880" />
+</p>
+
 **`EchoSight.exe`** is the standalone Windows desktop Control Hub (with a 4-step **Guided Setup Wizard**, dual **EchoSight Sonar / Classic Dark** themes, and a variable-transparency floating HUD), with **GemPlay** as the live runner mode:
 
 1. **1. Recorder (Passive Capture):** Captures variable-resolution frames (`native` 1440p, 1080p, 720p, or 540p via `dxcam`), selectable WASAPI loopback audio (e.g., *SteelSeries Sonar*, *Windows Default Output*) with a live VU meter, and 30 Hz K&amp;M events into structured session folders (`D:\EchoSightData\raw` if `D:` exists, else `~/EchoSightData/raw`).
