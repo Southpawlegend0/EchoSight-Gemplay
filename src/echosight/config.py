@@ -161,6 +161,9 @@ class HubSettings:
     raw_data_root: str = field(default_factory=lambda: str(default_data_root() / "raw"))
     formatted_data_root: str = field(default_factory=lambda: str(default_data_root() / "formatted" / "control"))
     last_game: str = "schedule_i"
+    game_presets: list[str] = field(
+        default_factory=lambda: ["schedule_i", "minecraft", "cyberpunk2077", "skyrim", "sandbox_test"]
+    )
     monitor_idx: int = 0
     capture_resolution: str = "native"
     jpeg_quality: int = 90
@@ -195,6 +198,20 @@ class HubSettings:
     store_api_key_in_config: bool = False
     enable_thinking: bool = False
     mtp_speculative_enabled: bool = True
+
+    def add_game_preset(self, name: str) -> str:
+        """Add a custom game tag to game_presets (case-insensitive dedup) and set as last_game."""
+        cleaned = name.strip()
+        if not cleaned:
+            return self.last_game or "untitled"
+        existing_lower = {g.lower(): g for g in self.game_presets}
+        if cleaned.lower() in existing_lower:
+            canonical = existing_lower[cleaned.lower()]
+        else:
+            self.game_presets.append(cleaned)
+            canonical = cleaned
+        self.last_game = canonical
+        return canonical
 
     def to_capture_config(self) -> CaptureConfig:
         return CaptureConfig(

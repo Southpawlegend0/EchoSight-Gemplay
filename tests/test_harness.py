@@ -282,6 +282,14 @@ def test_hub_app_and_overlay_init(tmp_path: Path) -> None:
         app = EchoSightHubApp(root, config_store=store, launch_wizard=False)
         assert len(app.recorder_tab.tree.get_children()) == 1
         app.overlay.update_telemetry(TelemetrySnapshot(state="RECORDING", health="OK", frames_written=5))
+        # Verify custom game addition persists to dropdown values and config
+        app.recorder_tab.game_var.set("Palworld")
+        app.recorder_tab._remember_current_game()
+        assert "Palworld" in app.settings.game_presets
+        assert "Palworld" in app.recorder_tab.game_combo.cget("values")
+        reloaded_cfg = store.load()
+        assert "Palworld" in reloaded_cfg.game_presets
+
         # Verify live theme switching between EchoSight Sonar and Classic Dark
         app.settings.ui_theme = "dark"
         app._apply_theme()

@@ -54,11 +54,23 @@ class RecorderTab(ctk.CTkFrame):
         self.game_combo = ctk.CTkComboBox(
             r1,
             variable=self.game_var,
-            values=["schedule_i", "minecraft", "cyberpunk2077", "skyrim", "sandbox_test"],
+            values=self._collect_game_values(),
             width=145,
-            command=self._on_config_changed,
+            command=self._on_game_selected,
         )
-        self.game_combo.pack(side="left", padx=(0, 12))
+        self.game_combo.pack(side="left", padx=(0, 4))
+        self.game_combo._entry.bind("<Return>", lambda _e: self._remember_current_game())
+        self.game_combo._entry.bind("<FocusOut>", lambda _e: self._remember_current_game())
+
+        self.btn_add_game = ctk.CTkButton(
+            r1,
+            text="+",
+            width=28,
+            fg_color=t.bg_btn_secondary,
+            hover_color=t.bg_btn_secondary_hover,
+            command=self._remember_current_game,
+        )
+        self.btn_add_game.pack(side="left", padx=(0, 10))
 
         ctk.CTkLabel(r1, text="Capture Res:", font=ctk.CTkFont(weight="bold")).pack(side="left", padx=(0, 5))
         self.res_menu = ctk.CTkOptionMenu(
@@ -340,8 +352,44 @@ class RecorderTab(ctk.CTkFrame):
     # Actions & Telemetry
     # ------------------------------------------------------------------
 
+    def _collect_game_values(self) -> list[str]:
+        """Combine saved game_presets with any game folders already recorded on disk."""
+        values = list(self.ctx.settings.game_presets)
+        seen = {v.lower() for v in values}
+        raw_root = Path(self.ctx.settings.raw_data_root)
+        if raw_root.exists():
+            try:
+                for child in sorted(raw_root.iterdir()):
+                    if child.is_dir() and not child.name.startswith("_") and child.name.lower() not in seen:
+                        values.append(child.name)
+                        seen.add(child.name.lower())
+            except OSError:
+                pass
+        if self.ctx.settings.last_game and self.ctx.settings.last_game.lower() not in seen:
+            values.append(self.ctx.settings.last_game)
+        return values
+
+    def _remember_current_game(self) -> str:
+        """Persist any newly typed game name into the dropdown list and config store."""
+        typed = self.game_var.get().strip()
+        if not typed:
+            return self.ctx.settings.last_game
+        was_new = typed.lower() not in {g.lower() for g in self.ctx.settings.game_presets}
+        canonical = self.ctx.settings.add_game_preset(typed)
+        self.game_var.set(canonical)
+        self.game_combo.configure(values=self._collect_game_values())
+        self.ctx.save_settings()
+        if was_new:
+            self.ctx.log(f"[HUB] Added '{canonical}' to Game dropdown.")
+        return canonical
+
+    def _on_game_selected(self, value: str) -> None:
+        self.game_var.set(value)
+        self._remember_current_game()
+
     def sync_from_settings(self) -> None:
         self.game_var.set(self.ctx.settings.last_game)
+        self.game_combo.configure(values=self._collect_game_values())
         self.res_var.set(self.ctx.settings.capture_resolution)
         self.audio_dev_var.set(self.ctx.settings.audio_device_name)
         self.audio_mode_var.set(self.ctx.settings.audio_channel_mode)
@@ -358,7 +406,7 @@ class RecorderTab(ctk.CTkFrame):
         self.audio_menu.configure(values=values)
 
     def _on_config_changed(self, *_args) -> None:
-        self.ctx.settings.last_game = self.game_var.get().strip() or "untitled"
+        self._remember_current_game()
         self.ctx.settings.capture_resolution = self.res_var.get()
         self.ctx.settings.audio_device_name = self.audio_dev_var.get()
         self.ctx.settings.audio_channel_mode = self.audio_mode_var.get()
