@@ -12,7 +12,7 @@ from typing import Callable
 from echosight.config import HubSettings
 from echosight.hub.theme import get_theme
 from echosight.services.telemetry import TelemetrySnapshot
-from echosight.win32_input import set_window_click_through
+from echosight.win32_input import keep_window_topmost, set_window_click_through
 
 BG_HUD = "#0f141e"
 BORDER_HUD = "#2b3850"
@@ -101,6 +101,18 @@ class StatusOverlay:
             widget.bind("<B1-Motion>", self._do_drag)
 
         self.apply_settings(settings)
+        self._alive = True
+        self.win.after(1000, self._periodic_topmost)
+
+    def _periodic_topmost(self) -> None:
+        if not self._alive:
+            return
+        try:
+            if self.win.winfo_exists() and self.win.state() != "withdrawn":
+                keep_window_topmost(self.win.winfo_id())
+            self.win.after(1000, self._periodic_topmost)
+        except Exception:
+            pass
 
     def apply_settings(self, settings: HubSettings, current_state: str = "IDLE") -> None:
         self._settings = settings
@@ -227,6 +239,7 @@ class StatusOverlay:
             self._on_position_dragged(x, y)
 
     def destroy(self) -> None:
+        self._alive = False
         try:
             self.win.destroy()
         except Exception:

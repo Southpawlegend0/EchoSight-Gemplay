@@ -63,6 +63,12 @@ WS_EX_LAYERED = 0x00080000
 WS_EX_NOACTIVATE = 0x08000000
 DWMWA_USE_IMMERSIVE_DARK_MODE = 20
 WDA_EXCLUDEFROMCAPTURE = 0x00000011
+HWND_TOPMOST = ctypes.c_void_p(-1)
+SWP_NOSIZE = 0x0001
+SWP_NOMOVE = 0x0002
+SWP_NOACTIVATE = 0x0010
+SWP_FRAMECHANGED = 0x0020
+SWP_SHOWWINDOW = 0x0040
 
 # Global hotkey virtual-key codes (never recorded as gameplay inputs)
 VK_F9 = 0x78
@@ -452,6 +458,23 @@ def apply_dark_title_bar(hwnd: int) -> None:
         pass
 
 
+def keep_window_topmost(hwnd: int) -> None:
+    """Re-assert HWND_TOPMOST without stealing focus (keeps HUD above borderless games)."""
+    try:
+        top_hwnd = _resolve_top_hwnd(hwnd)
+        user32.SetWindowPos(
+            wintypes.HWND(top_hwnd),
+            HWND_TOPMOST,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        )
+    except Exception:
+        pass
+
+
 def set_window_click_through(hwnd: int, click_through: bool, exclude_from_capture: bool = True) -> None:
     """Configure a borderless Tk Toplevel as a click-through, capture-excluded desktop HUD."""
     try:
@@ -463,6 +486,15 @@ def set_window_click_through(hwnd: int, click_through: bool, exclude_from_captur
         else:
             new_style = base & ~WS_EX_TRANSPARENT
         user32.SetWindowLongW(wintypes.HWND(top_hwnd), GWL_EXSTYLE, new_style)
+        user32.SetWindowPos(
+            wintypes.HWND(top_hwnd),
+            HWND_TOPMOST,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW,
+        )
         if exclude_from_capture:
             user32.SetWindowDisplayAffinity(
                 wintypes.HWND(top_hwnd), wintypes.DWORD(WDA_EXCLUDEFROMCAPTURE)
