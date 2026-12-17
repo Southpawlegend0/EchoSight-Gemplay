@@ -5,10 +5,11 @@
   <p>5 Hz native DXGI vision + causally aligned WASAPI audio loopback &rarr; 30 Hz keyboard &amp; mouse control loop on consumer hardware.</p>
 
   <p>
-    <img src="https://img.shields.io/badge/Platform-Windows%2011-0078D6?logo=windows" alt="Windows 11" />
+    <a href="https://github.com/Southpawlegend0/EchoSight-Gemplay/actions/workflows/ci.yml"><img src="https://github.com/Southpawlegend0/EchoSight-Gemplay/actions/workflows/ci.yml/badge.svg" alt="Windows CI" /></a>
+    <img src="https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011-0078D6?logo=windows" alt="Windows 10 / 11" />
     <img src="https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white" alt="Python 3.11+" />
     <img src="https://img.shields.io/badge/Target-Gemma%204%2012B%20Unified-1fd4f4" alt="Gemma 4 12B Unified" />
-    <img src="https://img.shields.io/badge/License-Apache%202.0-blue.svg" alt="Apache 2.0 License" />
+    <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache%202.0-blue.svg" alt="Apache 2.0 License" /></a>
   </p>
 </div>
 
@@ -78,8 +79,8 @@ EchoSight works on **any modern Windows 10/11 PC** (NVIDIA, AMD, or Intel displa
 
 ### Option A: Run From Source (PowerShell)
 ```powershell
-git clone https://github.com/Southpawlegend0/echosight-gemplay.git
-cd echosight-gemplay
+git clone https://github.com/Southpawlegend0/EchoSight-Gemplay.git
+cd EchoSight-Gemplay
 
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
