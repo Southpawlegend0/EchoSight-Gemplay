@@ -52,14 +52,25 @@ Large-scale game-agent research (such as ByteDance Seed's Lumine recipe) relies 
 
 ---
 
-## Hardware Reference (PoC Rig)
+## System Requirements
+
+EchoSight works on **any modern Windows 10/11 PC** (NVIDIA, AMD, or Intel display GPUs) — no specialized hardware is required for recording, 1:1 replay, or dataset formatting:
+
+* **OS:** Windows 10 / 11 (64-bit) with Python 3.11+ (or standalone `EchoSight.exe`).
+* **Display &amp; Audio:** Any DXGI-compatible GPU and active Windows audio output (variable capture resolution from `540p` up to native `1440p+`).
+* **Storage:** ~3–5 GB/hr for native 1440p captures (less at 1080p/720p); configurable to any drive in Setup.
+* **Inference (Optional — for Milestone 5 GemPlay):** Any local OpenAI-compatible server (`llama.cpp`, Unsloth Studio, vLLM, LM Studio, Ollama on NVIDIA or AMD GPUs) **or** any remote OpenAI-compatible API key.
+
+<details>
+<summary>Author's PoC Reference Rig (Dual-AMD Local Setup)</summary>
 
 | Component | Specification | Role |
 | :--- | :--- | :--- |
 | **Compute GPU** | AMD Radeon AI PRO R9700 (32 GB) | Local Gemma 4 12B Unified (`UD-Q4_K_XL` / `Q8_0`) inference &amp; local QLoRA |
 | **Display GPU** | AMD Radeon RX 9070 | Windows 11 desktop &amp; 1440p native game rendering |
-| **OS / Audio / Input** | Windows 11 &middot; `dxcam` &middot; `WASAPI` &middot; `WM_INPUT` &middot; `SendInput` | Pure user-space capture &amp; 30 Hz replay |
 | **Raw Data Storage** | Dedicated NVMe (`D:\EchoSightData\`) | Raw JPEGs, stereo WAVs &amp; 30 Hz input logs |
+
+</details>
 
 ---
 
