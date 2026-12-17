@@ -67,7 +67,7 @@ Large-scale game-agent research (such as ByteDance Seed's Lumine recipe) relies 
 
 ### Option A: Run From Source (PowerShell)
 ```powershell
-git clone https://github.com/<your-username>/echosight-gemplay.git
+git clone https://github.com/Southpawlegend0/echosight-gemplay.git
 cd echosight-gemplay
 
 python -m venv .venv
