@@ -21,7 +21,7 @@ Large-scale game-agent research (such as ByteDance Seed's Lumine recipe) relies 
 * **Native Audio + Vision (Causal, Zero Label Leakage):** Captures non-blocking, timestamped DXGI frames at **5 Hz** paired with the *preceding* **200 ms** of silence-aligned WASAPI loopback audio (normalized 7.1/5.1 &rarr; stereo fold-down, windowed-sinc anti-aliased to 16 kHz mono for training).
 * **Decoupled 5 Hz / 30 Hz Control Loop:** Logs 30 Hz relative mouse deltas (`WM_INPUT`) and ANSI hardware scan-code key states (6 &times; 33.33 ms slices per 200 ms window) and replays them 1:1 via user-mode `SendInput` (`<1 ms` drift).
 * **Raw-Data-First A/B Discipline:** Keeps raw captures untouched on disk (variable capture resolution up to native 1440p + stereo audio + 30 Hz sub-ticks) and decouples formatting into a streaming, low-RAM `format_dataset.py` so Phase 2 experiments require **zero re-recording**.
-* **Strictly Windows User-Mode & Anti-Cheat Safe:** Zero kernel drivers, zero game memory reads, and zero DirectX/Vulkan hooking. The floating HUD overlay uses a click-through desktop window (`WS_EX_TRANSPARENT | WS_EX_NOACTIVATE`) with `WDA_EXCLUDEFROMCAPTURE` so it never appears in training frames.
+* **Strictly Windows User-Mode (No Kernel Drivers or Game Hooking):** Zero kernel drivers, zero game memory reads, and zero DirectX/Vulkan hooking. The floating HUD overlay uses a click-through desktop window (`WS_EX_TRANSPARENT | WS_EX_NOACTIVATE`) with `WDA_EXCLUDEFROMCAPTURE` so it never appears in training frames.
 
 ---
 
@@ -39,7 +39,7 @@ Large-scale game-agent research (such as ByteDance Seed's Lumine recipe) relies 
 
 ## Current Status & Milestones
 
-> **Safety Notice:** Intended strictly for **single-player / offline** gameplay research and local benchmarking. Always close `EchoSight.exe` before launching any online or anti-cheat-protected game. See [SECURITY.md](SECURITY.md).
+> **Safety &amp; Anti-Cheat Disclaimer:** Intended strictly for **single-player / offline** gameplay research and local benchmarking. **Not recommended or supported for use with anti-cheat-protected or online/multiplayer games.** Even standard Windows user-mode input (`SendInput`) can violate game Terms of Service or trigger anti-cheat detection—always close `EchoSight.exe` before launching any online or protected title. See [SECURITY.md](SECURITY.md).
 
 * **Initial PoC Corpus:** 15–30 hours of targeted, English-UI single-player gameplay (starting with **Palworld** and **Schedule I**, expanding to **Cyberpunk 2077** and **Sons of the Forest**).
 * **Milestones:**

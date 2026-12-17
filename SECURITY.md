@@ -4,6 +4,7 @@
 EchoSight // GemPlay is an open-source research and experimentation harness for **single-player, offline** 3D games and local simulation environments.
 
 - **Never** run this harness against online, multiplayer, competitive, or anti-cheat-protected titles.
+- **Not Anti-Cheat Exempt:** Using standard Windows user-mode APIs (`dxcam`, `WASAPI`, `WM_INPUT`, `SendInput`) protects your host OS from kernel-driver instability, but it does **not** make automation safe or permitted in anti-cheat-protected games. Running any input-simulation harness alongside anti-cheat software risks account bans.
 - **Always** close `EchoSight.exe` and terminate any background CLI harness processes before launching anti-cheat-protected games.
 
 ## Strictly Windows User-Mode Architecture

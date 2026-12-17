@@ -239,7 +239,7 @@ class SetupWizard(ctk.CTkToplevel):
 
         ctk.CTkLabel(
             pad,
-            text="Anti-Cheat-Safe Floating Desktop HUD",
+            text="User-Mode Floating Desktop HUD (Zero Game Hooking)",
             font=ctk.CTkFont(size=14, weight="bold"),
         ).pack(anchor="w", pady=(0, 4))
         ctk.CTkLabel(

@@ -2,7 +2,7 @@
 
 Features:
   - Native Windows 11 dark title bar + Per-Monitor V2 DPI awareness + custom EchoSight.ico
-  - Anti-cheat-safe floating HUD overlay with variable transparency & real-time TelemetryBus hooks
+  - User-mode non-hooking floating HUD overlay with variable transparency & real-time TelemetryBus hooks
   - 4-step Semi-Guided First-Run Setup Wizard (Local Server OR OpenAI-Compatible API Key)
   - 6 modular tabs: Recorder, Replay, Dataset Formatter, GemPlay (Live Agent), Health, Settings & Overlay
 """

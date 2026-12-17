@@ -1,4 +1,4 @@
-"""Anti-cheat-safe floating Windows desktop HUD overlay with variable transparency.
+"""User-mode non-hooking floating Windows desktop HUD overlay with variable transparency.
 
 Uses a standard user-mode borderless Tk Toplevel with Win32 WS_EX_LAYERED | WS_EX_TRANSPARENT |
 WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE. Zero DirectX/Vulkan hooking, zero focus stealing.
