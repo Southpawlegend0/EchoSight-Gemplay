@@ -30,6 +30,7 @@ class RecorderTab(ctk.CTkFrame):
         self._monitoring_audio = False
 
         self.game_var = tk.StringVar(value=ctx.settings.last_game)
+        self.tag_var = tk.StringVar(value=ctx.settings.last_tag)
         self.res_var = tk.StringVar(value=ctx.settings.capture_resolution)
         self.audio_dev_var = tk.StringVar(value=ctx.settings.audio_device_name)
         self.audio_mode_var = tk.StringVar(value=ctx.settings.audio_channel_mode)
@@ -50,57 +51,79 @@ class RecorderTab(ctk.CTkFrame):
         r1 = ctk.CTkFrame(self.top_card, fg_color="transparent")
         r1.pack(fill="x", padx=14, pady=(12, 6))
 
-        ctk.CTkLabel(r1, text="Game:", font=ctk.CTkFont(weight="bold")).pack(side="left", padx=(0, 5))
+        ctk.CTkLabel(r1, text="Game:", font=ctk.CTkFont(weight="bold")).pack(side="left", padx=(0, 4))
         self.game_combo = ctk.CTkComboBox(
             r1,
             variable=self.game_var,
             values=self._collect_game_values(),
-            width=145,
+            width=125,
             command=self._on_game_selected,
         )
-        self.game_combo.pack(side="left", padx=(0, 4))
+        self.game_combo.pack(side="left", padx=(0, 3))
         self.game_combo._entry.bind("<Return>", lambda _e: self._remember_current_game())
         self.game_combo._entry.bind("<FocusOut>", lambda _e: self._remember_current_game())
 
         self.btn_add_game = ctk.CTkButton(
             r1,
             text="+",
-            width=28,
+            width=26,
             fg_color=t.bg_btn_secondary,
             hover_color=t.bg_btn_secondary_hover,
             command=self._remember_current_game,
         )
-        self.btn_add_game.pack(side="left", padx=(0, 10))
+        self.btn_add_game.pack(side="left", padx=(0, 8))
 
-        ctk.CTkLabel(r1, text="Capture Res:", font=ctk.CTkFont(weight="bold")).pack(side="left", padx=(0, 5))
+        ctk.CTkLabel(r1, text="Tag:", font=ctk.CTkFont(weight="bold")).pack(side="left", padx=(0, 4))
+        self.tag_combo = ctk.CTkComboBox(
+            r1,
+            variable=self.tag_var,
+            values=list(self.ctx.settings.tag_presets),
+            width=118,
+            command=self._on_tag_selected,
+        )
+        self.tag_combo.pack(side="left", padx=(0, 3))
+        self.tag_combo._entry.bind("<Return>", lambda _e: self._remember_current_tag())
+        self.tag_combo._entry.bind("<FocusOut>", lambda _e: self._remember_current_tag())
+
+        self.btn_add_tag = ctk.CTkButton(
+            r1,
+            text="+",
+            width=26,
+            fg_color=t.bg_btn_secondary,
+            hover_color=t.bg_btn_secondary_hover,
+            command=self._remember_current_tag,
+        )
+        self.btn_add_tag.pack(side="left", padx=(0, 8))
+
+        ctk.CTkLabel(r1, text="Res:", font=ctk.CTkFont(weight="bold")).pack(side="left", padx=(0, 4))
         self.res_menu = ctk.CTkOptionMenu(
             r1,
             variable=self.res_var,
             values=list(CAPTURE_RESOLUTION_PRESETS),
-            width=112,
+            width=102,
             fg_color=t.bg_btn_secondary,
             button_color=t.accent,
             button_hover_color=t.accent_hover,
             command=self._on_config_changed,
         )
-        self.res_menu.pack(side="left", padx=(0, 12))
+        self.res_menu.pack(side="left", padx=(0, 8))
 
-        ctk.CTkLabel(r1, text="Audio:", font=ctk.CTkFont(weight="bold")).pack(side="left", padx=(0, 5))
+        ctk.CTkLabel(r1, text="Audio:", font=ctk.CTkFont(weight="bold")).pack(side="left", padx=(0, 4))
         self.audio_menu = ctk.CTkOptionMenu(
             r1,
             variable=self.audio_dev_var,
             values=[DEFAULT_AUDIO_DEVICE],
-            width=230,
+            width=185,
             fg_color=t.bg_btn_secondary,
             button_color=t.accent,
             button_hover_color=t.accent_hover,
             command=self._on_audio_device_changed,
         )
-        self.audio_menu.pack(side="left", padx=(0, 6))
+        self.audio_menu.pack(side="left", padx=(0, 4))
 
         ctk.CTkButton(
-            r1, text="↻", width=30, fg_color=t.bg_btn_secondary, hover_color=t.bg_btn_secondary_hover, command=self.refresh_audio_devices
-        ).pack(side="left", padx=(0, 8))
+            r1, text="↻", width=28, fg_color=t.bg_btn_secondary, hover_color=t.bg_btn_secondary_hover, command=self.refresh_audio_devices
+        ).pack(side="left", padx=(0, 6))
 
         self.mode_seg = ctk.CTkSegmentedButton(
             r1,
@@ -110,7 +133,7 @@ class RecorderTab(ctk.CTkFrame):
             selected_hover_color=t.accent_hover,
             text_color=t.text_primary,
             command=self._on_config_changed,
-            width=110,
+            width=98,
         )
         self.mode_seg.pack(side="right")
 
@@ -238,18 +261,20 @@ class RecorderTab(ctk.CTkFrame):
             foreground=[("selected", "#ffffff")],
         )
 
-        cols = ("game", "stamp", "dur", "win", "size")
+        cols = ("game", "tag", "stamp", "dur", "win", "size")
         self.tree = ttk.Treeview(self.left_card, columns=cols, show="headings", style="EchoSight.Treeview")
         self.tree.heading("game", text="Game")
-        self.tree.heading("stamp", text="Session Timestamp")
+        self.tree.heading("tag", text="Tag")
+        self.tree.heading("stamp", text="Session Folder")
         self.tree.heading("dur", text="Duration")
-        self.tree.heading("win", text="5 Hz Windows")
+        self.tree.heading("win", text="5 Hz Win")
         self.tree.heading("size", text="Size")
-        self.tree.column("game", width=115)
-        self.tree.column("stamp", width=140)
-        self.tree.column("dur", width=74, anchor="e")
-        self.tree.column("win", width=92, anchor="e")
-        self.tree.column("size", width=76, anchor="e")
+        self.tree.column("game", width=90)
+        self.tree.column("tag", width=85)
+        self.tree.column("stamp", width=185)
+        self.tree.column("dur", width=62, anchor="e")
+        self.tree.column("win", width=68, anchor="e")
+        self.tree.column("size", width=68, anchor="e")
         self.tree.pack(fill="both", expand=True, padx=10, pady=(0, 10))
         self.tree.bind("<<TreeviewSelect>>", self._on_session_selected)
         self.tree.bind("<Double-1>", lambda _e: self._open_selected())
@@ -387,9 +412,29 @@ class RecorderTab(ctk.CTkFrame):
         self.game_var.set(value)
         self._remember_current_game()
 
+    def _remember_current_tag(self) -> str:
+        """Persist any newly typed session tag into the dropdown list and config store."""
+        typed = self.tag_var.get().strip()
+        if not typed:
+            return self.ctx.settings.last_tag
+        was_new = typed.lower().replace(" ", "_") not in {t.lower() for t in self.ctx.settings.tag_presets}
+        canonical = self.ctx.settings.add_tag_preset(typed)
+        self.tag_var.set(canonical)
+        self.tag_combo.configure(values=list(self.ctx.settings.tag_presets))
+        self.ctx.save_settings()
+        if was_new:
+            self.ctx.log(f"[HUB] Added '{canonical}' to Tag dropdown.")
+        return canonical
+
+    def _on_tag_selected(self, value: str) -> None:
+        self.tag_var.set(value)
+        self._remember_current_tag()
+
     def sync_from_settings(self) -> None:
         self.game_var.set(self.ctx.settings.last_game)
         self.game_combo.configure(values=self._collect_game_values())
+        self.tag_var.set(self.ctx.settings.last_tag)
+        self.tag_combo.configure(values=list(self.ctx.settings.tag_presets))
         self.res_var.set(self.ctx.settings.capture_resolution)
         self.audio_dev_var.set(self.ctx.settings.audio_device_name)
         self.audio_mode_var.set(self.ctx.settings.audio_channel_mode)
@@ -407,6 +452,7 @@ class RecorderTab(ctk.CTkFrame):
 
     def _on_config_changed(self, *_args) -> None:
         self._remember_current_game()
+        self._remember_current_tag()
         self.ctx.settings.capture_resolution = self.res_var.get()
         self.ctx.settings.audio_device_name = self.audio_dev_var.get()
         self.ctx.settings.audio_channel_mode = self.audio_mode_var.get()
@@ -425,7 +471,11 @@ class RecorderTab(ctk.CTkFrame):
         self._stop_audio_monitor()
         self._on_config_changed()
         cfg = self.ctx.settings.to_capture_config()
-        if self.ctx.recorder.start(game=self.ctx.settings.last_game, cfg=cfg):
+        if self.ctx.recorder.start(
+            game=self.ctx.settings.last_game,
+            tag=self.ctx.settings.last_tag,
+            cfg=cfg,
+        ):
             self.btn_start.configure(state="disabled")
             self.btn_stop.configure(state="normal", fg_color=self.ctx.theme.danger, border_color=self.ctx.theme.danger)
 
@@ -450,9 +500,9 @@ class RecorderTab(ctk.CTkFrame):
             if not self._monitoring_audio:
                 self._draw_vu(0.0, 0.0)
 
-    def _draw_vu(self, rms_l: float, rms_r: float) -> None:
-        wl = int(min(1.0, rms_l * 4.0) * 90)
-        wr = int(min(1.0, rms_r * 4.0) * 90)
+    def _draw_vu(self, level_l: float, level_r: float) -> None:
+        wl = int(max(0.0, min(1.0, level_l)) * 90)
+        wr = int(max(0.0, min(1.0, level_r)) * 90)
         self.vu_canvas.coords(self._bar_l, 0, 2, wl, 6)
         self.vu_canvas.coords(self._bar_r, 0, 8, wr, 12)
 
@@ -508,7 +558,7 @@ class RecorderTab(ctk.CTkFrame):
                 "",
                 tk.END,
                 iid=str(idx),
-                values=(s.game, s.stamp, f"{s.duration_s:.1f}s", s.windows, f"{s.size_mb:.1f} MB"),
+                values=(s.game, s.tag or "—", s.stamp, f"{s.duration_s:.1f}s", s.windows, f"{s.size_mb:.1f} MB"),
             )
 
     def _selected_session(self) -> SessionSummary | None:
@@ -524,7 +574,7 @@ class RecorderTab(ctk.CTkFrame):
             return
         self.preview_meta_lbl.configure(
             text=(
-                f"Game: {sess.game}\n"
+                f"Game: {sess.game}  •  Tag: {sess.tag or '—'}\n"
                 f"Session: {sess.stamp}\n"
                 f"Resolution: {sess.resolution}\n"
                 f"Duration: {sess.duration_s:.1f}s ({sess.windows} windows)\n"

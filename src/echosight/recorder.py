@@ -19,6 +19,7 @@ from echosight.win32_input import HotkeyWatcher, enable_dpi_awareness
 def run_recorder(
     game: str,
     cfg: CaptureConfig,
+    tag: str = "exploration",
     max_seconds: float | None = None,
     auto_start: bool = False,
 ) -> None:
@@ -26,7 +27,7 @@ def run_recorder(
     print("=" * 76)
     print(PROTECTED_TITLES_WARNING)
     print("=" * 76)
-    print(f"Game tag      : {game}")
+    print(f"Game / Tag    : {game} / {tag}")
     print(f"Raw data root : {cfg.raw_data_root}")
     print(f"Audio source  : {cfg.audio_device_name} ({cfg.audio_channel_mode})")
     print("Controls      : [F9] Start / Stop session  |  [F10] Emergency Stop & Exit")
@@ -49,7 +50,7 @@ def run_recorder(
                         break
                     time.sleep(0.02)
 
-            service.start(game=game, cfg=cfg, max_seconds=max_seconds)
+            service.start(game=game, tag=tag, cfg=cfg, max_seconds=max_seconds)
             service.join(timeout=None)
 
             if service.was_killed or auto_start or max_seconds is not None:
@@ -66,7 +67,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Lumine 5 Hz visual / 200 ms WASAPI audio / 30 Hz input passive recorder."
     )
-    parser.add_argument("--game", required=True, help="Single-player offline game tag (e.g. schedule_i)")
+    parser.add_argument("--game", required=True, help="Single-player offline game tag (e.g. Palworld)")
+    parser.add_argument(
+        "--tag",
+        default="exploration",
+        help="Session category tag (e.g. exploration, combat, gathering, recovery)",
+    )
     parser.add_argument("--output-dir", type=Path, default=defaults.raw_data_root)
     parser.add_argument("--monitor", type=int, default=defaults.monitor_idx)
     parser.add_argument(
@@ -94,7 +100,7 @@ def main(argv: list[str] | None = None) -> int:
         audio_channel_mode=args.audio_mode,
         audio_chimes_enabled=not args.no_chimes,
     )
-    run_recorder(game=args.game, cfg=cfg, max_seconds=args.max_seconds, auto_start=args.auto_start)
+    run_recorder(game=args.game, tag=args.tag, cfg=cfg, max_seconds=args.max_seconds, auto_start=args.auto_start)
     return 0
 
 

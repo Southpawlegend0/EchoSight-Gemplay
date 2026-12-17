@@ -29,12 +29,43 @@ from echosight.win32_input import (
 class SessionSummary:
     session_dir: Path
     game: str
+    tag: str
     stamp: str
     duration_s: float
     windows: int
     frames_written: int
     size_mb: float
     resolution: str
+
+
+def _sanitize_slug(text: str, fallback: str) -> str:
+    cleaned = "".join(c if c.isalnum() or c in ("-", "_") else "_" for c in text.strip())
+    while "__" in cleaned:
+        cleaned = cleaned.replace("__", "_")
+    cleaned = cleaned.strip("_")
+    return cleaned or fallback
+
+
+def build_session_dir(raw_root: Path, game: str, tag: str = "") -> Path:
+    """Create a descriptive, auto-numbered session directory:
+
+    D:\\EchoSightData\\raw\\<Game>\\YYYY-MM-DD_<game>_<tag>_01
+    """
+    game_dir_name = _sanitize_slug(game, "untitled")
+    game_slug = game_dir_name.lower()
+    tag_slug = _sanitize_slug(tag, "session").lower() if tag.strip() else "session"
+    date_str = dt.datetime.now().strftime("%Y-%m-%d")
+
+    parent = raw_root / game_dir_name
+    parent.mkdir(parents=True, exist_ok=True)
+
+    prefix = f"{date_str}_{game_slug}_{tag_slug}_"
+    idx = 1
+    while True:
+        candidate = parent / f"{prefix}{idx:02d}"
+        if not candidate.exists():
+            return candidate
+        idx += 1
 
 
 def _dir_size_mb(path: Path) -> float:
@@ -69,6 +100,7 @@ def list_recent_sessions(raw_root: Path, limit: int = 80) -> list[SessionSummary
             SessionSummary(
                 session_dir=sdir,
                 game=str(meta.get("game", sdir.parent.name)),
+                tag=str(meta.get("tag", "")),
                 stamp=sdir.name,
                 duration_s=float(meta.get("duration_s", 0.0)),
                 windows=int(meta.get("windows_recorded", 0)),
@@ -126,6 +158,7 @@ class RecorderService:
         self,
         game: str,
         cfg: CaptureConfig,
+        tag: str = "",
         max_seconds: float | None = None,
     ) -> bool:
         with self._lock:
@@ -137,7 +170,7 @@ class RecorderService:
 
         self._worker = threading.Thread(
             target=self._run,
-            args=(game, cfg, max_seconds),
+            args=(game, tag, cfg, max_seconds),
             name="LumineRecorderEngine",
             daemon=True,
         )
@@ -151,7 +184,7 @@ class RecorderService:
         if self._worker is not None:
             self._worker.join(timeout=timeout)
 
-    def _run(self, game: str, cfg: CaptureConfig, max_seconds: float | None) -> None:
+    def _run(self, game: str, tag: str, cfg: CaptureConfig, max_seconds: float | None) -> None:
         capturer: ScreenCapturer | None = None
         mouse_listener: RawMouseListener | None = None
         writer: AsyncFrameWriter | None = None
@@ -160,11 +193,10 @@ class RecorderService:
         frame_shape: list[int] | None = None
         session_start_mono = time.perf_counter()
         audio_info_name = cfg.audio_device_name
+        clean_tag = _sanitize_slug(tag, "session").lower() if tag.strip() else "session"
 
         try:
-            stamp = dt.datetime.now().strftime("%Y%m%d_%H%M%S")
-            safe_game = "".join(c if c.isalnum() or c in ("-", "_") else "_" for c in game.strip())
-            session_dir = cfg.raw_data_root / (safe_game or "untitled") / stamp
+            session_dir = build_session_dir(cfg.raw_data_root, game=game, tag=clean_tag)
             (session_dir / "frames").mkdir(parents=True, exist_ok=True)
             self._last_session_dir = session_dir
 
@@ -202,6 +234,7 @@ class RecorderService:
 
             meta: dict = {
                 "game": game,
+                "tag": clean_tag,
                 "started_utc": dt.datetime.now(dt.timezone.utc).isoformat(),
                 "video_hz": cfg.video_hz,
                 "input_hz": cfg.input_hz,
@@ -303,40 +336,40 @@ class RecorderService:
                     window_idx += 1
 
                     elapsed_s = window_t_end - session_start_mono
-                    if window_idx % 2 == 0 or window_idx == 1:
-                        rms_l, rms_r, audio_active = audio_rec.get_rms_levels()
-                        free_gb = _disk_free_gb(cfg.raw_data_root)
-                        health = "OK"
-                        note = "Recording healthy"
-                        if writer.dropped_count > 0:
-                            health = "WARN"
-                            note = f"{writer.dropped_count} dropped frames"
-                        elif free_gb > 0 and free_gb < 10.0:
-                            health = "WARN"
-                            note = f"Low disk ({free_gb:.1f} GB)"
+                    rms_l, rms_r, audio_active = audio_rec.get_rms_levels()
+                    free_gb = _disk_free_gb(cfg.raw_data_root)
+                    health = "OK"
+                    note = "Recording healthy"
+                    if writer.dropped_count > 0:
+                        health = "WARN"
+                        note = f"{writer.dropped_count} dropped frames"
+                    elif free_gb > 0 and free_gb < 10.0:
+                        health = "WARN"
+                        note = f"Low disk ({free_gb:.1f} GB)"
 
-                        self.telemetry.publish(
-                            TelemetrySnapshot(
-                                state="RECORDING",
-                                health=health,
-                                health_note=note,
-                                game=game,
-                                session_dir=session_dir,
-                                elapsed_s=elapsed_s,
-                                windows=window_idx,
-                                frames_written=writer.written_count,
-                                frames_dropped=writer.dropped_count,
-                                actual_video_hz=round(window_idx / max(elapsed_s, 0.001), 2),
-                                clock_drift_ms=round((elapsed_s - window_idx * cfg.video_period_s) * 1000.0, 2),
-                                audio_rms_l=rms_l,
-                                audio_rms_r=rms_r,
-                                audio_active=audio_active,
-                                audio_device=audio_info_name,
-                                session_size_mb=round(writer.bytes_written / (1024 * 1024), 1),
-                                disk_free_gb=free_gb,
-                                last_action_token=action_token,
-                            )
+                    self.telemetry.publish(
+                        TelemetrySnapshot(
+                            state="RECORDING",
+                            health=health,
+                            health_note=note,
+                            game=game,
+                            tag=clean_tag,
+                            session_dir=session_dir,
+                            elapsed_s=elapsed_s,
+                            windows=window_idx,
+                            frames_written=writer.written_count,
+                            frames_dropped=writer.dropped_count,
+                            actual_video_hz=round(window_idx / max(elapsed_s, 0.001), 2),
+                            clock_drift_ms=round((elapsed_s - window_idx * cfg.video_period_s) * 1000.0, 2),
+                            audio_rms_l=rms_l,
+                            audio_rms_r=rms_r,
+                            audio_active=audio_active,
+                            audio_device=audio_info_name,
+                            session_size_mb=round(writer.bytes_written / (1024 * 1024), 1),
+                            disk_free_gb=free_gb,
+                            last_action_token=action_token,
                         )
+                    )
 
                     if window_idx % 25 == 0:
                         ticks_fp.flush()

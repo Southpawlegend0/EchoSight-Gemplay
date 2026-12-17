@@ -16,6 +16,7 @@ class TelemetrySnapshot:
     health: str = "OK"           # OK | WARN | ERROR
     health_note: str = "Ready"
     game: str = ""
+    tag: str = ""
     session_dir: Path | None = None
     elapsed_s: float = 0.0
     windows: int = 0

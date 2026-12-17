@@ -139,7 +139,8 @@ def format_session(
     meta_path = session_dir / "meta.json"
     meta = json.loads(meta_path.read_text(encoding="utf-8")) if meta_path.exists() else {}
     game = str(meta.get("game", session_dir.parent.name))
-    session_id = f"{game}_{session_dir.name}"
+    tag = str(meta.get("tag", ""))
+    session_id = session_dir.name if game.lower() in session_dir.name.lower() else f"{game}_{session_dir.name}"
 
     out_session_dir = out_root / session_id
     out_frames_dir = out_session_dir / "frames"
@@ -205,6 +206,7 @@ def format_session(
                     {
                         "session_id": session_id,
                         "game": game,
+                        "tag": tag,
                         "window_idx": win_idx,
                         "image": str(dst_frame_path.relative_to(out_root).as_posix()),
                         "audio": str(dst_audio_path.relative_to(out_root).as_posix()),

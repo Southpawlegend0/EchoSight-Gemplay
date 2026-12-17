@@ -321,3 +321,19 @@ def test_variable_capture_resolution_writer(tmp_path: Path) -> None:
     saved = cv2.imread(str(out_file))
     assert saved is not None
     assert saved.shape[:2] == (720, 1280)
+
+
+def test_session_tag_auto_numbering_and_dbfs_meter(tmp_path: Path) -> None:
+    from echosight.capture_audio import rms_to_meter_level
+    from echosight.services.recorder_service import build_session_dir
+
+    # Quiet -35 dBFS footsteps should still register clearly (>0.35), silence = 0.0
+    assert rms_to_meter_level(0.0) == 0.0
+    assert rms_to_meter_level(0.018) > 0.35
+    assert rms_to_meter_level(0.5) > 0.90
+
+    d1 = build_session_dir(tmp_path, game="Palworld", tag="combat")
+    d1.mkdir(parents=True)
+    d2 = build_session_dir(tmp_path, game="Palworld", tag="combat")
+    assert d1.name.endswith("_palworld_combat_01")
+    assert d2.name.endswith("_palworld_combat_02")

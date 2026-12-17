@@ -173,7 +173,8 @@ class StatusOverlay:
         if snap.state == "AGENT_LIVE":
             tag = "GEMPLAY  ACTIVE"
         elif snap.game and snap.state == "RECORDING":
-            tag = f"REC  {snap.game[:14]}"
+            suffix = f" • {snap.tag}" if snap.tag else ""
+            tag = f"REC  {snap.game[:10]}{suffix[:12]}"
         self.state_label.configure(text=tag)
 
         if snap.health == "OK":
@@ -195,9 +196,9 @@ class StatusOverlay:
             metrics = f"F9 Record  •  F10 Kill  •  {disk_txt}"
         self.metrics_label.configure(text=metrics)
 
-        # Update mini stereo VU bars (boosted perceptually so quiet game audio is visible)
-        w_l = int(min(1.0, snap.audio_rms_l * 4.0) * 96)
-        w_r = int(min(1.0, snap.audio_rms_r * 4.0) * 96)
+        # Update mini stereo VU bars (already perceptually mapped to dBFS [0..1])
+        w_l = int(max(0.0, min(1.0, snap.audio_rms_l)) * 96)
+        w_r = int(max(0.0, min(1.0, snap.audio_rms_r)) * 96)
         self.vu_canvas.coords(self._bar_l, 0, 1, w_l, 4)
         self.vu_canvas.coords(self._bar_r, 0, 6, w_r, 9)
 

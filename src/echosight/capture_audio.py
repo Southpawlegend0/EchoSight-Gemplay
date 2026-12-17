@@ -139,6 +139,12 @@ def fold_to_stereo_int16(pcm_int16: np.ndarray, channels: int) -> np.ndarray:
     return np.clip(np.round(stereo), -32768, 32767).astype(np.int16)
 
 
+def rms_to_meter_level(rms: float, min_db: float = -55.0, max_db: float = -3.0) -> float:
+    """Map linear RMS [0..1] to a perceptual logarithmic [0..1] VU meter level (like OBS/DAWs)."""
+    if rms <= 1e-6:
+        return 0.0
+    db = 20.0 * float(np.log10(rms))
+    return float(np.clip((db - min_db) / (max_db - min_db), 0.0, 1.0))
 def compute_stereo_rms(stereo_int16: np.ndarray) -> tuple[float, float]:
     """Return normalized (rms_left, rms_right) in [0.0, 1.0] for VU metering."""
     if stereo_int16.size == 0:
@@ -204,12 +210,20 @@ class WasapiLoopbackRecorder:
             return self._sample_frames_written
 
     def get_rms_levels(self) -> tuple[float, float, bool]:
+        """Return perceptual dBFS-mapped (level_l, level_r, is_active) and decay peak hold."""
         with self._lock:
             dt_since = time.perf_counter() - self._last_audio_mono
-            active = dt_since < 0.75 and (self._rms_l > 0.0005 or self._rms_r > 0.0005)
-            if dt_since >= 0.4:
+            if dt_since >= 0.5:
+                self._rms_l = 0.0
+                self._rms_r = 0.0
                 return 0.0, 0.0, False
-            return self._rms_l, self._rms_r, active
+            lvl_l = rms_to_meter_level(self._rms_l)
+            lvl_r = rms_to_meter_level(self._rms_r)
+            active = lvl_l > 0.02 or lvl_r > 0.02
+            # Smooth decay between reads so short transients stay visible
+            self._rms_l *= 0.65
+            self._rms_r *= 0.65
+            return lvl_l, lvl_r, active
 
     def pad_silence_to_now(self) -> int:
         """Pad silence if WASAPI paused during silent menus, using the unified 50 ms threshold."""
@@ -291,8 +305,8 @@ class WasapiLoopbackRecorder:
 
                     self._wav.writeframes(out_bytes)
                     self._sample_frames_written += frame_count
-                    self._rms_l = rms_l
-                    self._rms_r = rms_r
+                    self._rms_l = max(self._rms_l * 0.85, rms_l)
+                    self._rms_r = max(self._rms_r * 0.85, rms_r)
                     self._last_audio_mono = cb_mono
             self._queue.task_done()
 
@@ -350,8 +364,8 @@ class AudioLevelMonitor:
             stereo = fold_to_stereo_int16(pcm, info.channels)
             rms_l, rms_r = compute_stereo_rms(stereo)
             with self._lock:
-                self._rms_l = rms_l
-                self._rms_r = rms_r
+                self._rms_l = max(self._rms_l * 0.85, rms_l)
+                self._rms_r = max(self._rms_r * 0.85, rms_r)
                 self._last_t = time.perf_counter()
             return (None, pyaudio.paContinue)
 
@@ -369,9 +383,15 @@ class AudioLevelMonitor:
 
     def get_levels(self) -> tuple[float, float]:
         with self._lock:
-            if time.perf_counter() - self._last_t > 0.35:
+            if time.perf_counter() - self._last_t > 0.45:
+                self._rms_l = 0.0
+                self._rms_r = 0.0
                 return 0.0, 0.0
-            return self._rms_l, self._rms_r
+            lvl_l = rms_to_meter_level(self._rms_l)
+            lvl_r = rms_to_meter_level(self._rms_r)
+            self._rms_l *= 0.65
+            self._rms_r *= 0.65
+            return lvl_l, lvl_r
 
     def stop(self) -> None:
         if self._stream is not None:

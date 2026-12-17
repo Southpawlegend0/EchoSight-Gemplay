@@ -164,6 +164,19 @@ class HubSettings:
     game_presets: list[str] = field(
         default_factory=lambda: ["schedule_i", "minecraft", "cyberpunk2077", "skyrim", "sandbox_test"]
     )
+    last_tag: str = "exploration"
+    tag_presets: list[str] = field(
+        default_factory=lambda: [
+            "exploration",
+            "combat",
+            "gathering",
+            "recovery",
+            "farming",
+            "menu_ui",
+            "boss_fight",
+            "freeplay",
+        ]
+    )
     monitor_idx: int = 0
     capture_resolution: str = "native"
     jpeg_quality: int = 90
@@ -211,6 +224,20 @@ class HubSettings:
             self.game_presets.append(cleaned)
             canonical = cleaned
         self.last_game = canonical
+        return canonical
+
+    def add_tag_preset(self, name: str) -> str:
+        """Add a custom session tag to tag_presets (case-insensitive dedup) and set as last_tag."""
+        cleaned = name.strip().lower().replace(" ", "_")
+        if not cleaned:
+            return self.last_tag or "freeplay"
+        existing_lower = {t.lower(): t for t in self.tag_presets}
+        if cleaned in existing_lower:
+            canonical = existing_lower[cleaned]
+        else:
+            self.tag_presets.append(cleaned)
+            canonical = cleaned
+        self.last_tag = canonical
         return canonical
 
     def to_capture_config(self) -> CaptureConfig:
