@@ -28,10 +28,6 @@ Large-scale game-agent research (such as ByteDance Seed's Lumine recipe) relies 
 
 ## Architecture Overview
 
-<p align="center">
-  <img src="assets/EchoSight_hub_preview.png" alt="EchoSight // Control Hub Desktop Application" width="880" />
-</p>
-
 **`EchoSight.exe`** is the standalone Windows desktop Control Hub (with a 4-step **Guided Setup Wizard**, dual **EchoSight Sonar / Classic Dark** themes, and a variable-transparency floating HUD), with **GemPlay** as the live runner mode:
 
 1. **1. Recorder (Passive Capture):** Captures variable-resolution frames (`native` 1440p, 1080p, 720p, or 540p via `dxcam`), selectable WASAPI loopback audio (e.g., *SteelSeries Sonar*, *Windows Default Output*) with a live VU meter, and 30 Hz K&amp;M events into structured session folders (`D:\EchoSightData\raw` if `D:` exists, else `~/EchoSightData/raw`).
@@ -39,6 +35,20 @@ Large-scale game-agent research (such as ByteDance Seed's Lumine recipe) relies 
 3. **3. Dataset Formatter (`format_dataset.py`):** Streams raw sessions (<1 MB RAM) into clean Control-baseline datasets (`1280&times;720` JPEGs + causally aligned `200 ms` `16 kHz` mono PCM WAVs + `dataset.jsonl`), ready for Unsloth LoRA fine-tuning and future Phase 2 A/B upgrades.
 4. **4. GemPlay (Live Agent &mdash; Milestone 5 Preview):** Configures local **Gemma 4 12B Unified** (`Unsloth Studio` / `llama-server`) or any **OpenAI-compatible API** (with optional Windows DPAPI-encrypted Bearer token or `ECHOSIGHT_API_KEY` env var), runs `/v1/models` RTT latency health checks (`<250 ms` target), displays `enable_thinking` / MTP status, and provides 1-click **Pause / Take Over (`F10`)**.
 5. **5. Health &amp; 6. Settings:** Built-in OS readiness dashboard (100% DPI scaling, Enhance Pointer Precision OFF, DXGI, WASAPI, `WM_INPUT`) and live overlay/theme controls.
+
+### Control Hub Walkthrough (All 6 Tabs)
+
+| 1. Recorder &amp; Session Preview | 2. 1:1 SendInput Replay |
+| :---: | :---: |
+| ![1. Recorder](assets/screenshots/tab1_recorder.png) | ![2. Replay](assets/screenshots/tab2_replay.png) |
+
+| 3. Streaming Dataset Formatter | 4. GemPlay (Live Agent / API) |
+| :---: | :---: |
+| ![3. Dataset Formatter](assets/screenshots/tab3_formatter.png) | ![4. GemPlay](assets/screenshots/tab4_gemplay.png) |
+
+| 5. Environment Health Dashboard | 6. Settings, Themes &amp; Overlay |
+| :---: | :---: |
+| ![5. Health](assets/screenshots/tab5_health.png) | ![6. Settings &amp; Overlay](assets/screenshots/tab6_settings.png) |
 
 ---
 
