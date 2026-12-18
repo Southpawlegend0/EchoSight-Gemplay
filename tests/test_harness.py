@@ -54,6 +54,7 @@ from echosight.safety_guard import (
     check_game_name_safety,
     get_effective_watchlist,
     has_anticheat_match,
+    list_running_anticheat_services,
     scan_for_protected_activity,
 )
 from echosight.services.recorder_service import build_session_dir, list_recent_sessions
@@ -766,12 +767,52 @@ def test_online_safety_guard_detection_and_false_positive_filter() -> None:
     assert win_hits[0].source == "window"
     assert win_hits[0].matched == "ARC Raiders"
 
-    # Single-player offline titles stay completely clear
+    # Single-player offline titles + idle Vanguard tray stay completely clear
     clean_hits = scan_for_protected_activity(
-        process_names=["explorer.exe", "Palworld-Win64-Shipping.exe", "Schedule I.exe"],
+        process_names=["explorer.exe", "vgtray.exe", "steam.exe", "Palworld-Win64-Shipping.exe", "Schedule I.exe"],
         window_titles=["Palworld", "Schedule I", "EchoSight // Control Hub"],
     )
     assert clean_hits == []
+
+    # Expanded anti-cheat binaries (Denuvo, active Vanguard, EAC Steam bootstrapper, NEAC, Zakynthos, XIGNCODE3, ACE, FACEIT)
+    for ac_bin in (
+        "denuvo-anti-cheat-update-service.exe",
+        "start_protected_game.exe",
+        "beservice_x64.exe",
+        "vgc.exe",
+        "vgm.exe",
+        "neacclient.exe",
+        "zksvc.exe",
+        "ucldr_battlegrounds_gl.exe",
+        "xxd-0.xem",
+        "sguardupdate64.exe",
+        "ace-service64.exe",
+        "faceitservice.exe",
+    ):
+        ac_hits = scan_for_protected_activity(process_names=[ac_bin], window_titles=[])
+        assert len(ac_hits) == 1 and ac_hits[0].kind == "anti_cheat", f"Missed {ac_bin}"
+        assert has_anticheat_match(ac_hits) is True
+
+    # Active SCM service check (driver-only RICOCHET & NepsKernel) + ignore override
+    svc_hits = scan_for_protected_activity(
+        process_names=[],
+        window_titles=[],
+        running_services=["atvi-randgrid_sr", "NEPKernel"],
+    )
+    assert len(svc_hits) == 2
+    assert all(h.kind == "anti_cheat" and h.source == "service" for h in svc_hits)
+    assert has_anticheat_match(svc_hits) is True
+    assert (
+        scan_for_protected_activity(
+            process_names=[],
+            window_titles=[],
+            running_services=["atvi-randgrid_sr"],
+            ignored_entries=["service:atvi-randgrid_sr"],
+        )
+        == []
+    )
+    # Smoke-test read-only live SCM query (must not raise)
+    assert isinstance(list_running_anticheat_services(), list)
 
     # Game name input-box check & custom blocklist
     assert check_game_name_safety("Helldivers 2") is not None

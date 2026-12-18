@@ -2,10 +2,12 @@
 
 Uses strictly read-only, standard Windows user-space APIs:
   - `kernel32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS)` (process name list only; ZERO `OpenProcess` calls)
+  - `advapi32.OpenSCManagerW` + `OpenServiceW` + `QueryServiceStatus` (active `SERVICE_RUNNING` state only;
+    never blocks on stopped services or idle boot-resident kernel drivers like `vgk.sys`)
   - `user32.EnumWindows` + `user32.GetWindowTextW` (visible window titles only)
 
 Never opens handles to game processes, never inspects memory, and never uses kernel drivers.
-Designed to give the user a "last-chance" emergency halt + exit prompt if an online or
+Designed to give the user a "last-chance" emergency halt + auto-exit/prompt if an online or
 anti-cheat-protected title activates while EchoSight is running.
 """
 
@@ -21,6 +23,10 @@ from dataclasses import dataclass
 TH32CS_SNAPPROCESS = 0x00000002
 INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
 MAX_PATH = 260
+
+SC_MANAGER_CONNECT = 0x0001
+SERVICE_QUERY_STATUS = 0x0004
+SERVICE_RUNNING = 0x00000004
 
 
 class _PROCESSENTRY32W(ctypes.Structure):
@@ -38,11 +44,27 @@ class _PROCESSENTRY32W(ctypes.Structure):
     ]
 
 
+class _SERVICE_STATUS(ctypes.Structure):
+    _fields_ = [
+        ("dwServiceType", wintypes.DWORD),
+        ("dwCurrentState", wintypes.DWORD),
+        ("dwControlsAccepted", wintypes.DWORD),
+        ("dwWin32ExitCode", wintypes.DWORD),
+        ("dwServiceSpecificExitCode", wintypes.DWORD),
+        ("dwCheckPoint", wintypes.DWORD),
+        ("dwWaitHint", wintypes.DWORD),
+    ]
+
+
 _WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
 
 if os.name == "nt":
     _user32 = ctypes.WinDLL("user32", use_last_error=True)
     _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    try:
+        _advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+    except OSError:
+        _advapi32 = None  # type: ignore[assignment]
 
     _kernel32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
     _kernel32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
@@ -67,17 +89,31 @@ if os.name == "nt":
 
     _user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
     _user32.GetWindowTextW.restype = ctypes.c_int
+
+    if _advapi32 is not None:
+        _advapi32.OpenSCManagerW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD]
+        _advapi32.OpenSCManagerW.restype = wintypes.HANDLE
+
+        _advapi32.OpenServiceW.argtypes = [wintypes.HANDLE, wintypes.LPCWSTR, wintypes.DWORD]
+        _advapi32.OpenServiceW.restype = wintypes.HANDLE
+
+        _advapi32.QueryServiceStatus.argtypes = [wintypes.HANDLE, ctypes.POINTER(_SERVICE_STATUS)]
+        _advapi32.QueryServiceStatus.restype = wintypes.BOOL
+
+        _advapi32.CloseServiceHandle.argtypes = [wintypes.HANDLE]
+        _advapi32.CloseServiceHandle.restype = wintypes.BOOL
 else:  # pragma: no cover
     _user32 = None
     _kernel32 = None
+    _advapi32 = None
 
 
 @dataclass(frozen=True)
 class SafetyMatch:
-    """Represents a detected online/anti-cheat-protected process, window, or game tag."""
+    """Represents a detected online/anti-cheat-protected process, service, window, or game tag."""
 
     kind: str    # "anti_cheat" | "protected_game" | "custom_blocklist" | "game_name"
-    source: str  # "process" | "window" | "input"
+    source: str  # "process" | "service" | "window" | "input"
     matched: str
     detail: str
 
@@ -97,7 +133,7 @@ class WatchlistEntry:
 
 
 def has_anticheat_match(matches: Sequence[SafetyMatch]) -> bool:
-    """Return True if any SafetyMatch represents an active anti-cheat runtime."""
+    """Return True if any SafetyMatch represents an active anti-cheat runtime or service."""
     return any(m.kind == "anti_cheat" for m in matches)
 
 
@@ -105,7 +141,7 @@ def get_effective_watchlist(
     custom_blocklist: Sequence[str] = (),
     ignored_entries: Sequence[str] = (),
 ) -> list[WatchlistEntry]:
-    """Return all currently active anti-cheat runtimes, protected game .exes, and custom entries."""
+    """Return all currently active anti-cheat runtimes, services, protected game .exes, and custom entries."""
     ignored = {str(x).strip().lower() for x in ignored_entries if str(x).strip()}
     entries: list[WatchlistEntry] = []
 
@@ -117,6 +153,19 @@ def get_effective_watchlist(
                 key=exe,
                 category="anti_cheat",
                 label=f"[Anti-Cheat] {exe} — {desc}",
+                builtin=True,
+            )
+        )
+
+    for svc_name, desc in sorted(PROTECTED_ANTICHEAT_SERVICES.items(), key=lambda kv: kv[0].lower()):
+        svc_key = f"service:{svc_name}"
+        if svc_name.lower() in ignored or svc_key.lower() in ignored or desc.lower() in ignored:
+            continue
+        entries.append(
+            WatchlistEntry(
+                key=svc_key,
+                category="anti_cheat",
+                label=f"[AC Service] {svc_name} — {desc}",
                 builtin=True,
             )
         )
@@ -151,23 +200,67 @@ def get_effective_watchlist(
     return entries
 
 
-# Active per-game anti-cheat runtimes (intentionally excludes idle background trays like vgtray/steam)
+# Active per-session user-mode anti-cheat binaries.
+# Explicitly EXCLUDES idle background trays (`vgtray.exe`, Steam) and boot-resident drivers (`vgk.sys`, etc.)
+# so single-player offline titles never false-positive.
 PROTECTED_ANTICHEAT_PROCESSES: dict[str, str] = {
+    # Easy Anti-Cheat (EAC)
     "easyanticheat.exe": "Easy Anti-Cheat",
     "easyanticheat_eos.exe": "Easy Anti-Cheat (EOS)",
+    "start_protected_game.exe": "Easy Anti-Cheat (Steam Bootstrapper)",
+    # BattlEye
     "beservice.exe": "BattlEye Service",
+    "beservice_x64.exe": "BattlEye Service (x64)",
     "beclient_x64.exe": "BattlEye Client",
-    "eaanticheat.gameservicelauncher.exe": "EA Anti-Cheat",
-    "eaanticheat.gameservice.exe": "EA Anti-Cheat",
+    # EA Anti-Cheat (Javelin)
+    "eaanticheat.gameservicelauncher.exe": "EA Anti-Cheat (Javelin)",
+    "eaanticheat.gameservice.exe": "EA Anti-Cheat (Javelin)",
+    # Denuvo Anti-Cheat (ARC Raiders, THE FINALS)
+    "denuvo-anti-cheat-update-service.exe": "Denuvo Anti-Cheat",
+    "denuvo-anti-cheat-crash-report.exe": "Denuvo Anti-Cheat",
+    # Riot Vanguard (Active Session — vgtray.exe intentionally excluded)
+    "vgc.exe": "Riot Vanguard (Active Session)",
+    "vgm.exe": "Riot Vanguard (Active Session)",
+    # NetEase Anti-Cheat (NEAC — Naraka, Marvel Rivals, FragPunk, Once Human)
+    "neacclient.exe": "NetEase Anti-Cheat (NEAC)",
+    "neacloader.exe": "NetEase Anti-Cheat (NEAC)",
+    # Zakynthos (Krafton / PUBG)
+    "zksvc.exe": "Zakynthos Anti-Cheat (PUBG)",
+    # Wellbia / XIGNCODE3
+    "ucldr_battlegrounds_gl.exe": "Wellbia / XIGNCODE3 (PUBG)",
+    "xm.exe": "Wellbia / XIGNCODE3",
+    "xxd-0.xem": "Wellbia / XIGNCODE3",
+    "xcorona.xem": "Wellbia / XIGNCODE3",
+    # nProtect GameGuard (Helldivers 2)
     "gamemon.des": "nProtect GameGuard",
     "gamemon64.des": "nProtect GameGuard",
     "gameguard.des": "nProtect GameGuard",
-    "sguard64.exe": "ACE Anti-Cheat",
-    "sguardsvc64.exe": "ACE Anti-Cheat",
+    # Tencent ACE
+    "sguard64.exe": "Tencent ACE Anti-Cheat",
+    "sguardsvc64.exe": "Tencent ACE Anti-Cheat",
+    "sguardupdate64.exe": "Tencent ACE Anti-Cheat",
+    "sguard32.exe": "Tencent ACE Anti-Cheat",
+    "sguardupdate32.exe": "Tencent ACE Anti-Cheat",
+    "sguardsvc32.exe": "Tencent ACE Anti-Cheat",
+    "ace-service64.exe": "Tencent ACE Anti-Cheat",
+    # FACEIT / ESEA
     "faceitclient.exe": "FACEIT Anti-Cheat",
+    "faceitservice.exe": "FACEIT Anti-Cheat Service",
     "eseaclient.exe": "ESEA Anti-Cheat",
+    # PunkBuster
     "pnkbstra.exe": "PunkBuster",
     "pnkbstrb.exe": "PunkBuster",
+}
+
+# Active Windows SCM services queried ONLY for `SERVICE_RUNNING` state (never blocks on stopped/installed drivers).
+# Covers driver-only / service-backed anti-cheats like RICOCHET (`atvi-randgrid_sr`) and NepsKernel.
+PROTECTED_ANTICHEAT_SERVICES: dict[str, str] = {
+    "atvi-randgrid_sr": "RICOCHET Anti-Cheat (Call of Duty)",
+    "vgc": "Riot Vanguard Service",
+    "FACEITService": "FACEIT Anti-Cheat Service",
+    "denuvo-anti-cheat-update-service": "Denuvo Anti-Cheat Service",
+    "Denuvo Anti-Cheat Update Service": "Denuvo Anti-Cheat Service",
+    "NEPKernel": "NepsKernel Anti-Cheat (Aniimo)",
 }
 
 # Known protected online / multiplayer game executables (lowercased)
@@ -210,6 +303,14 @@ PROTECTED_GAME_PROCESSES: dict[str, str] = {
     "discovery.exe": "THE FINALS",
     "deltaforceclient-win64-shipping.exe": "Delta Force",
     "league of legends.exe": "League of Legends",
+    # Driver-only anti-cheat titles (HoYoKProtect, NeacSafe64, NepsKernel) covered by game .exe
+    "genshinimpact.exe": "Genshin Impact",
+    "starrail.exe": "Honkai: Star Rail",
+    "zenlesszonezero.exe": "Zenless Zone Zero",
+    "narakabladepoint.exe": "NARAKA: BLADEPOINT",
+    "fragpunk.exe": "FragPunk",
+    "once_human.exe": "Once Human",
+    "aniimo.exe": "Aniimo",
 }
 
 # Known protected online / multiplayer game titles (checked against non-browser/editor top-level windows)
@@ -243,6 +344,13 @@ PROTECTED_GAME_TITLES: tuple[str, ...] = (
     "THE FINALS",
     "Delta Force",
     "League of Legends",
+    "Genshin Impact",
+    "Honkai: Star Rail",
+    "Zenless Zone Zero",
+    "NARAKA: BLADEPOINT",
+    "FragPunk",
+    "Once Human",
+    "Aniimo",
 )
 
 # Ignore browser, editor, terminal, and EchoSight's own window titles to avoid false positives
@@ -290,6 +398,40 @@ def list_running_process_names() -> list[str]:
     finally:
         _kernel32.CloseHandle(snap)
     return names
+
+
+def list_running_anticheat_services(service_names: Sequence[str] | None = None) -> list[str]:
+    """Return subset of known anti-cheat Windows services currently in `SERVICE_RUNNING` state.
+
+    Read-only SCM status query (`SC_MANAGER_CONNECT` + `SERVICE_QUERY_STATUS`).
+    Stopped or uninstalled services are ignored so idle/leftover drivers never false-positive.
+    """
+    if os.name != "nt" or _advapi32 is None:
+        return []
+    targets = list(service_names) if service_names is not None else list(PROTECTED_ANTICHEAT_SERVICES.keys())
+    if not targets:
+        return []
+
+    scm = _advapi32.OpenSCManagerW(None, None, SC_MANAGER_CONNECT)
+    if not scm:
+        return []
+
+    running: list[str] = []
+    try:
+        status = _SERVICE_STATUS()
+        for name in targets:
+            svc = _advapi32.OpenServiceW(scm, name, SERVICE_QUERY_STATUS)
+            if not svc:
+                continue
+            try:
+                if _advapi32.QueryServiceStatus(svc, ctypes.byref(status)):
+                    if status.dwCurrentState == SERVICE_RUNNING:
+                        running.append(name)
+            finally:
+                _advapi32.CloseServiceHandle(svc)
+    finally:
+        _advapi32.CloseServiceHandle(scm)
+    return running
 
 
 def list_visible_window_titles() -> list[str]:
@@ -361,18 +503,26 @@ def scan_for_protected_activity(
     *,
     process_names: Sequence[str] | None = None,
     window_titles: Sequence[str] | None = None,
+    running_services: Sequence[str] | None = None,
     custom_blocklist: Sequence[str] = (),
     ignored_entries: Sequence[str] = (),
 ) -> list[SafetyMatch]:
-    """Scan active processes and visible windows for online/anti-cheat-protected titles.
+    """Scan active processes, active anti-cheat SCM services, and visible windows for protected titles.
 
-    Optional `process_names` and `window_titles` override live OS enumeration for testing.
+    Optional `process_names`, `window_titles`, and `running_services` override live OS queries for testing.
     """
     procs = list(process_names) if process_names is not None else list_running_process_names()
     titles = list(window_titles) if window_titles is not None else list_visible_window_titles()
+    if running_services is not None:
+        services = list(running_services)
+    elif process_names is not None or window_titles is not None:
+        # When caller passes synthetic process/window lists in unit tests, do not mix live host SCM state
+        services = []
+    else:
+        services = list_running_anticheat_services()
+
     ignored = {str(x).strip().lower() for x in ignored_entries if str(x).strip()}
-    # If the user explicitly ignored a game's .exe (e.g. "helldivers2.exe"), also build
-    # a set of game labels whose built-in .exe entries are ALL ignored so window checks align.
+    # If the user explicitly ignored all built-in .exe entries for a game, align window checks too.
     ignored_game_labels: set[str] = set()
     by_label: dict[str, list[str]] = {}
     for exe, label in PROTECTED_GAME_PROCESSES.items():
@@ -380,6 +530,8 @@ def scan_for_protected_activity(
     for label_low, exes in by_label.items():
         if label_low in ignored or all(e in ignored for e in exes):
             ignored_game_labels.add(label_low)
+
+    svc_lookup = {k.lower(): (k, v) for k, v in PROTECTED_ANTICHEAT_SERVICES.items()}
 
     matches: list[SafetyMatch] = []
     seen_sigs: set[str] = set()
@@ -439,7 +591,30 @@ def scan_for_protected_activity(
                 )
             )
 
-    # 2. Visible non-browser/editor desktop window titles
+    # 2. Active Windows SCM anti-cheat services (`SERVICE_RUNNING` only)
+    for raw_svc in services:
+        low_svc = str(raw_svc).strip().lower()
+        if not low_svc:
+            continue
+        hit = svc_lookup.get(low_svc)
+        if hit is not None:
+            canon_name, label = hit
+            if (
+                low_svc in ignored
+                or f"service:{low_svc}" in ignored
+                or label.lower() in ignored
+            ):
+                continue
+            _add(
+                SafetyMatch(
+                    kind="anti_cheat",
+                    source="service",
+                    matched=canon_name,
+                    detail=f"Active anti-cheat Windows service running: {label} ({canon_name})",
+                )
+            )
+
+    # 3. Visible non-browser/editor desktop window titles
     for raw_title in titles:
         text = str(raw_title).strip()
         if not text or _is_ignored_window_title(text):

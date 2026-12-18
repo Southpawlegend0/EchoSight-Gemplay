@@ -56,7 +56,7 @@ Large-scale game-agent research (such as ByteDance Seed's Lumine recipe) relies 
 
 EchoSight includes a built-in, **pure Windows user-mode** safety net (enabled by default in both the **First-Run Setup Wizard** and **Tab 6: Settings &amp; Overlay**) in case you forget to close `EchoSight.exe` before launching an online or anti-cheat-protected game:
 
-* **Zero Invasive APIs:** Polls every **1 second** using strictly read-only `CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS)` (executable names only — **zero `OpenProcess` calls**) and `EnumWindows` / `GetWindowTextW` (ignoring browsers, VS Code, terminals, Discord, Steam, and EchoSight itself to avoid false positives).
+* **Zero Invasive APIs:** Polls every **1 second** using strictly read-only `CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS)` (executable names only — **zero `OpenProcess` calls**), `QueryServiceStatus` for active `SERVICE_RUNNING` anti-cheat services (never blocking on stopped services or idle boot-resident kernel drivers like `vgk.sys`), and `EnumWindows` / `GetWindowTextW` (ignoring browsers, VS Code, terminals, Discord, Steam, `vgtray.exe`, and EchoSight itself to avoid false positives).
 * **Auto-Exit on Anti-Cheat (Toggleable, Default ON):** If an active per-session anti-cheat runtime launches, EchoSight immediately halts any recording/replay, releases all held keys, logs the trigger to `%APPDATA%\EchoSight\logs\echosight.log`, and **closes `EchoSight.exe` automatically**.
 * **Last-Chance Alert on Protected Titles:** If a protected online game window or `.exe` opens (or Auto-Exit is toggled OFF), EchoSight immediately halts capture/replay, releases all held keys, and pops a top-most warning dialog with a 1-click **"Close EchoSight Now (Recommended)"** button.
 * **Configurable Watchlist:** Inspect all monitored entries via the dropdown in **Tab 6 (`Settings & Overlay`)**, add custom `.exe` / window titles, override entries *(not recommended)*, or restore built-in defaults in one click.
@@ -66,22 +66,36 @@ EchoSight includes a built-in, **pure Windows user-mode** safety net (enabled by
 </p>
 
 <details>
-<summary><strong>Default Monitored Anti-Cheat Runtimes &amp; Protected Online Games (53 Built-in Entries — Click to Expand)</strong></summary>
+<summary><strong>Default Monitored Anti-Cheat Runtimes, Active Services &amp; Protected Online Games (85 Built-in Entries — Click to Expand)</strong></summary>
 
-#### Active Anti-Cheat Runtimes (15 — Trigger Auto-Exit When Enabled)
-| Executable | Anti-Cheat System |
+#### Active Anti-Cheat User-Mode Binaries (34 — Trigger Auto-Exit When Enabled)
+| Anti-Cheat System | Monitored Binaries |
 | :--- | :--- |
-| `easyanticheat.exe`, `easyanticheat_eos.exe` | Easy Anti-Cheat / EOS |
-| `beservice.exe`, `beclient_x64.exe` | BattlEye |
-| `eaanticheat.gameservicelauncher.exe`, `eaanticheat.gameservice.exe` | EA Anti-Cheat |
-| `gamemon.des`, `gamemon64.des`, `gameguard.des` | nProtect GameGuard |
-| `sguard64.exe`, `sguardsvc64.exe` | ACE Anti-Cheat |
-| `faceitclient.exe`, `eseaclient.exe` | FACEIT / ESEA |
-| `pnkbstra.exe`, `pnkbstrb.exe` | PunkBuster |
+| **Easy Anti-Cheat (EAC)** | `easyanticheat.exe`, `easyanticheat_eos.exe`, `start_protected_game.exe` |
+| **BattlEye** | `beservice.exe`, `beservice_x64.exe`, `beclient_x64.exe` |
+| **EA Anti-Cheat (Javelin)** | `eaanticheat.gameservicelauncher.exe`, `eaanticheat.gameservice.exe` |
+| **Denuvo Anti-Cheat** | `denuvo-anti-cheat-update-service.exe`, `denuvo-anti-cheat-crash-report.exe` |
+| **Riot Vanguard (Active Session)** | `vgc.exe`, `vgm.exe` *(keeps `vgtray.exe` excluded)* |
+| **NetEase Anti-Cheat (NEAC)** | `neacclient.exe`, `neacloader.exe` |
+| **Zakynthos (Krafton / PUBG)** | `zksvc.exe` |
+| **Wellbia / XIGNCODE3** | `ucldr_battlegrounds_gl.exe`, `xm.exe`, `xxd-0.xem`, `xcorona.xem` |
+| **nProtect GameGuard** | `gamemon.des`, `gamemon64.des`, `gameguard.des` |
+| **Tencent ACE** | `sguard64.exe`, `sguardsvc64.exe`, `sguardupdate64.exe`, `sguard32.exe`, `sguardupdate32.exe`, `sguardsvc32.exe`, `ace-service64.exe` |
+| **FACEIT / ESEA** | `faceitclient.exe`, `faceitservice.exe`, `eseaclient.exe` |
+| **PunkBuster** | `pnkbstra.exe`, `pnkbstrb.exe` |
 
-*(Always-on idle background trays like Steam or `vgtray.exe` are intentionally excluded so offline single-player games do not false-positive.)*
+#### Active Anti-Cheat Windows Services (6 — Queried Only for `SERVICE_RUNNING`)
+| Service Name | Anti-Cheat System | Notes |
+| :--- | :--- | :--- |
+| `atvi-randgrid_sr` | **RICOCHET** (*Call of Duty*) | Driver-backed service (`randgrid.sys`) |
+| `vgc` | **Riot Vanguard** | Active session service only (`vgk.sys` / `vgtray.exe` excluded) |
+| `FACEITService` | **FACEIT Anti-Cheat** | Service behind the FACEIT AC client |
+| `denuvo-anti-cheat-update-service`, `Denuvo Anti-Cheat Update Service` | **Denuvo Anti-Cheat** | *ARC Raiders*, *THE FINALS* |
+| `NEPKernel` | **NepsKernel** (*Aniimo*) | Active service check only |
 
-#### Protected Online / Multiplayer Games (38 Executables + Window Titles)
+*(Always-on idle background trays like Steam / `vgtray.exe` and stopped/boot-resident kernel drivers like `vgk.sys`, `ACE-BASE.sys`, `HoYoKProtect.sys`, and `NeacSafe64.sys` are intentionally NOT blocked on their own so offline single-player games do not false-positive.)*
+
+#### Protected Online / Multiplayer Games (45 Executables + Window Titles)
 | Title | Monitored Executable(s) |
 | :--- | :--- |
 | **ARC Raiders** | `pioneergame.exe`, `arcraiders.exe`, `arcraiders-win64-shipping.exe` |
@@ -110,6 +124,13 @@ EchoSight includes a built-in, **pure Windows user-mode** safety net (enabled by
 | **THE FINALS** | `discovery.exe` |
 | **Delta Force** | `deltaforceclient-win64-shipping.exe` |
 | **League of Legends** | `league of legends.exe` |
+| **Genshin Impact** | `genshinimpact.exe` |
+| **Honkai: Star Rail** | `starrail.exe` |
+| **Zenless Zone Zero** | `zenlesszonezero.exe` |
+| **NARAKA: BLADEPOINT** | `narakabladepoint.exe` |
+| **FragPunk** | `fragpunk.exe` |
+| **Once Human** | `once_human.exe` |
+| **Aniimo** | `aniimo.exe` |
 
 > **Note:** The Safety Guard is a last-chance safety net, not a guarantee against anti-cheat detection. Always close `EchoSight.exe` manually before launching online or competitive titles.
 
