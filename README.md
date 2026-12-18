@@ -177,8 +177,6 @@ EchoSight works on **any modern Windows 10/11 PC** (NVIDIA, AMD, or Intel displa
 
 ## Quick Start
 
-> **Note on Releases:** The `main` branch is currently ahead of the `v0.2.0` GitHub Release (adding the hardened capture/formatter pipelines and the 85-entry Online/Anti-Cheat Safety Guard). Run from source or build `EchoSight.exe` locally until `v0.2.1` is published.
-
 ### Option A: Run From Source (PowerShell)
 ```powershell
 git clone https://github.com/Southpawlegend0/EchoSight-Gemplay.git

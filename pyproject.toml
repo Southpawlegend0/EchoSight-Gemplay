@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "echosight-harness"
-version = "0.2.0"
+version = "0.2.1"
 description = "EchoSight // GemPlay — Open-source Windows user-mode 5 Hz audio-visual passive recorder, 1:1 SendInput replay harness, streaming dataset formatter, and Control Hub."
 readme = "README.md"
 requires-python = ">=3.11"

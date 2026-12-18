@@ -83,7 +83,7 @@ from echosight.win32_input import (
 
 
 def test_version_synced_with_pyproject() -> None:
-    assert echosight.__version__ == "0.2.0"
+    assert echosight.__version__ == "0.2.1"
 
 
 def test_action_token_round_trip() -> None:
