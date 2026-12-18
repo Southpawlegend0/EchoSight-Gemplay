@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import shutil
 import tkinter as tk
 from pathlib import Path
@@ -26,6 +27,11 @@ class RecorderTab(ctk.CTkFrame):
         self.ctx = ctx
         self._sessions: list[SessionSummary] = []
         self._preview_img_ref: ctk.CTkImage | None = None
+        self._current_preview_pil: Image.Image | None = None
+        self._current_frames: list[Path] = []
+        self._current_tokens: list[str] = []
+        self._resize_after_id: str | None = None
+        self._wide_preview = False
         self._audio_monitor: AudioLevelMonitor | None = None
         self._monitoring_audio = False
 
@@ -205,14 +211,23 @@ class RecorderTab(ctk.CTkFrame):
         self._bar_l = self.vu_canvas.create_rectangle(0, 2, 0, 6, fill=t.success, width=0)
         self._bar_r = self.vu_canvas.create_rectangle(0, 8, 0, 12, fill=t.accent, width=0)
 
-        # Bottom Split: Sessions Table (Left) + Preview Card (Right)
-        split = ctk.CTkFrame(self, fg_color="transparent")
-        split.pack(fill="both", expand=True)
+        # Bottom Draggable Split Pane: Sessions Table (Left) <-> Resizable Session Preview (Right)
+        self.paned = tk.PanedWindow(
+            self,
+            orient=tk.HORIZONTAL,
+            bg=t.border_card,
+            bd=0,
+            sashwidth=7,
+            sashpad=2,
+            sashrelief=tk.FLAT,
+            opaqueresize=True,
+        )
+        self.paned.pack(fill="both", expand=True)
 
         self.left_card = ctk.CTkFrame(
-            split, corner_radius=10, fg_color=t.bg_card, border_width=1, border_color=t.border_card
+            self.paned, corner_radius=10, fg_color=t.bg_card, border_width=1, border_color=t.border_card
         )
-        self.left_card.pack(side="left", fill="both", expand=True, padx=(0, 10))
+        self.paned.add(self.left_card, minsize=420, stretch="always")
 
         lhdr = ctk.CTkFrame(self.left_card, fg_color="transparent")
         lhdr.pack(fill="x", padx=12, pady=(10, 6))
@@ -279,26 +294,72 @@ class RecorderTab(ctk.CTkFrame):
         self.tree.bind("<<TreeviewSelect>>", self._on_session_selected)
         self.tree.bind("<Double-1>", lambda _e: self._open_selected())
 
-        # Right Preview Card
+        # Right Resizable Session Preview Card
         self.right_card = ctk.CTkFrame(
-            split, width=270, corner_radius=10, fg_color=t.bg_card, border_width=1, border_color=t.border_card
+            self.paned, corner_radius=10, fg_color=t.bg_card, border_width=1, border_color=t.border_card
         )
-        self.right_card.pack(side="right", fill="y")
-        self.right_card.pack_propagate(False)
+        self.paned.add(self.right_card, minsize=300, width=380, stretch="always")
 
-        ctk.CTkLabel(self.right_card, text="Session Preview", font=ctk.CTkFont(size=13, weight="bold")).pack(
-            anchor="w", padx=12, pady=(10, 6)
+        rhdr = ctk.CTkFrame(self.right_card, fg_color="transparent")
+        rhdr.pack(fill="x", padx=12, pady=(10, 6))
+        ctk.CTkLabel(rhdr, text="Session Preview", font=ctk.CTkFont(size=13, weight="bold")).pack(side="left")
+        self.btn_wide_preview = ctk.CTkButton(
+            rhdr,
+            text="⇄ Wide",
+            width=66,
+            height=24,
+            font=ctk.CTkFont(size=11),
+            fg_color=t.bg_btn_secondary,
+            hover_color=t.bg_btn_secondary_hover,
+            command=self._toggle_wide_preview,
         )
+        self.btn_wide_preview.pack(side="right")
+
+        self.preview_container = ctk.CTkFrame(self.right_card, fg_color=t.bg_well, corner_radius=8)
+        self.preview_container.pack(fill="both", expand=True, padx=12, pady=(0, 6))
+        self.preview_container.bind("<Configure>", self._on_preview_resize)
+
         self.preview_img_lbl = ctk.CTkLabel(
-            self.right_card,
-            text="Select a session\nto inspect",
-            width=244,
-            height=137,
-            fg_color=t.bg_well,
-            corner_radius=8,
+            self.preview_container,
+            text="Select a session to inspect\n(drag divider left to enlarge)",
+            fg_color="transparent",
             text_color=t.text_muted,
         )
-        self.preview_img_lbl.pack(padx=12, pady=(0, 8))
+        self.preview_img_lbl.pack(fill="both", expand=True, padx=6, pady=6)
+
+        # Frame Scrubber Row
+        scrub_row = ctk.CTkFrame(self.right_card, fg_color="transparent")
+        scrub_row.pack(fill="x", padx=12, pady=(0, 4))
+        self.scrub_lbl = ctk.CTkLabel(
+            scrub_row,
+            text="Frame: —",
+            font=ctk.CTkFont(family="Consolas", size=10),
+            text_color=t.text_muted,
+            width=105,
+            anchor="w",
+        )
+        self.scrub_lbl.pack(side="left")
+        self.scrub_slider = ctk.CTkSlider(
+            scrub_row,
+            from_=0,
+            to=1,
+            number_of_steps=1,
+            progress_color=t.accent,
+            command=self._on_scrub_frame,
+        )
+        self.scrub_slider.set(0)
+        self.scrub_slider.configure(state="disabled")
+        self.scrub_slider.pack(side="left", fill="x", expand=True, padx=(6, 0))
+
+        self.token_preview_lbl = ctk.CTkLabel(
+            self.right_card,
+            text="",
+            font=ctk.CTkFont(family="Consolas", size=10),
+            text_color=t.accent,
+            anchor="w",
+            justify="left",
+        )
+        self.token_preview_lbl.pack(fill="x", padx=12, pady=(0, 4))
 
         self.preview_meta_lbl = ctk.CTkLabel(
             self.right_card,
@@ -308,29 +369,48 @@ class RecorderTab(ctk.CTkFrame):
             font=ctk.CTkFont(size=11),
             text_color=t.text_muted,
         )
-        self.preview_meta_lbl.pack(fill="x", padx=12, pady=(0, 10))
+        self.preview_meta_lbl.pack(fill="x", padx=12, pady=(0, 8))
+
+        btn_row = ctk.CTkFrame(self.right_card, fg_color="transparent")
+        btn_row.pack(fill="x", padx=12, pady=(0, 10))
 
         self.btn_open_sess = ctk.CTkButton(
-            self.right_card, text="Open Folder in Explorer", fg_color=t.bg_btn_secondary, hover_color=t.bg_btn_secondary_hover, command=self._open_selected
+            btn_row,
+            text="Open Folder",
+            fg_color=t.bg_btn_secondary,
+            hover_color=t.bg_btn_secondary_hover,
+            command=self._open_selected,
         )
-        self.btn_open_sess.pack(fill="x", padx=12, pady=(0, 6))
+        self.btn_open_sess.pack(side="left", fill="x", expand=True, padx=(0, 6))
         self.btn_replay_sess = ctk.CTkButton(
-            self.right_card, text="Send to 1:1 Replay", fg_color=t.accent, hover_color=t.accent_hover, text_color=t.accent_text, font=ctk.CTkFont(weight="bold"), command=self._send_to_replay
+            btn_row,
+            text="Send to Replay",
+            fg_color=t.accent,
+            hover_color=t.accent_hover,
+            text_color=t.accent_text,
+            font=ctk.CTkFont(weight="bold"),
+            command=self._send_to_replay,
         )
-        self.btn_replay_sess.pack(fill="x", padx=12, pady=(0, 6))
+        self.btn_replay_sess.pack(side="left", fill="x", expand=True, padx=(0, 6))
         ctk.CTkButton(
-            self.right_card,
-            text="Delete Session",
+            btn_row,
+            text="Delete",
+            width=68,
             fg_color=t.danger_bg,
             hover_color="#7f1d1d",
             text_color="#fca5a5",
             command=self._delete_selected,
-        ).pack(fill="x", padx=12, pady=(0, 10))
+        ).pack(side="right")
 
     def apply_theme(self, t: ThemePalette) -> None:
+        self.paned.configure(bg=t.border_card)
         self.top_card.configure(fg_color=t.bg_card, border_color=t.border_card)
         self.left_card.configure(fg_color=t.bg_card, border_color=t.border_card)
         self.right_card.configure(fg_color=t.bg_card, border_color=t.border_card)
+        self.preview_container.configure(fg_color=t.bg_well)
+        self.scrub_slider.configure(progress_color=t.accent)
+        self.token_preview_lbl.configure(text_color=t.accent)
+        self.btn_wide_preview.configure(fg_color=t.bg_btn_secondary, hover_color=t.bg_btn_secondary_hover)
         self.stats_box.configure(fg_color=t.bg_well, border_color=t.border_subtle)
         self.stats_label.configure(text_color=t.text_muted)
         self.btn_start.configure(fg_color=t.accent, hover_color=t.accent_hover, text_color=t.accent_text)
@@ -568,29 +648,110 @@ class RecorderTab(ctk.CTkFrame):
         idx = int(sel[0])
         return self._sessions[idx] if 0 <= idx < len(self._sessions) else None
 
+    def _toggle_wide_preview(self) -> None:
+        total_w = self.paned.winfo_width()
+        if total_w < 600:
+            return
+        self._wide_preview = not self._wide_preview
+        if self._wide_preview:
+            sash_x = max(420, int(total_w * 0.42))
+            self.btn_wide_preview.configure(text="⇄ Compact")
+        else:
+            sash_x = max(420, total_w - 380)
+            self.btn_wide_preview.configure(text="⇄ Wide")
+        try:
+            self.paned.sash_place(0, sash_x, 0)
+        except Exception:
+            pass
+
+    def _on_preview_resize(self, _event=None) -> None:
+        if self._current_preview_pil is None:
+            return
+        if self._resize_after_id is not None:
+            try:
+                self.after_cancel(self._resize_after_id)
+            except Exception:
+                pass
+        self._resize_after_id = self.after(60, self._render_current_preview)
+
+    def _render_current_preview(self) -> None:
+        self._resize_after_id = None
+        if self._current_preview_pil is None:
+            return
+        avail_w = max(220, self.preview_container.winfo_width() - 16)
+        avail_h = max(124, self.preview_container.winfo_height() - 16)
+        src_w, src_h = self._current_preview_pil.size
+        scale = min(avail_w / max(1, src_w), avail_h / max(1, src_h))
+        disp_w = max(160, int(src_w * scale))
+        disp_h = max(90, int(src_h * scale))
+        self._preview_img_ref = ctk.CTkImage(
+            light_image=self._current_preview_pil,
+            dark_image=self._current_preview_pil,
+            size=(disp_w, disp_h),
+        )
+        self.preview_img_lbl.configure(image=self._preview_img_ref, text="")
+
+    def _load_preview_frame_index(self, idx: int) -> None:
+        if not self._current_frames:
+            return
+        clamped = max(0, min(idx, len(self._current_frames) - 1))
+        fpath = self._current_frames[clamped]
+        try:
+            with Image.open(fpath) as im:
+                self._current_preview_pil = im.copy()
+            self._render_current_preview()
+        except Exception:
+            pass
+        self.scrub_lbl.configure(text=f"Frame {clamped + 1}/{len(self._current_frames)}")
+        if clamped < len(self._current_tokens):
+            tok = self._current_tokens[clamped].replace("<|action_start|>", "").replace("<|action_end|>", "").strip()
+            self.token_preview_lbl.configure(text=f"Action: {tok[:72]}")
+        else:
+            self.token_preview_lbl.configure(text="")
+
+    def _on_scrub_frame(self, value: float) -> None:
+        self._load_preview_frame_index(int(round(float(value))))
+
     def _on_session_selected(self, _event=None) -> None:
         sess = self._selected_session()
         if sess is None:
             return
         self.preview_meta_lbl.configure(
             text=(
-                f"Game: {sess.game}  •  Tag: {sess.tag or '—'}\n"
-                f"Session: {sess.stamp}\n"
-                f"Resolution: {sess.resolution}\n"
-                f"Duration: {sess.duration_s:.1f}s ({sess.windows} windows)\n"
-                f"Disk Size: {sess.size_mb:.1f} MB"
+                f"Game: {sess.game}  •  Tag: {sess.tag or '—'}  •  {sess.resolution}  •  "
+                f"{sess.duration_s:.1f}s ({sess.windows}w)  •  {sess.size_mb:.1f} MB"
             )
         )
-        thumb_path = sess.session_dir / "frames" / "000000.jpg"
-        if thumb_path.exists():
+        frames_dir = sess.session_dir / "frames"
+        self._current_frames = sorted(frames_dir.glob("*.jpg")) if frames_dir.exists() else []
+        self._current_tokens = []
+        ticks_path = sess.session_dir / "ticks.jsonl"
+        if ticks_path.exists():
             try:
-                pil_img = Image.open(thumb_path)
-                pil_img.thumbnail((244, 137))
-                self._preview_img_ref = ctk.CTkImage(light_image=pil_img, dark_image=pil_img, size=(244, 137))
-                self.preview_img_lbl.configure(image=self._preview_img_ref, text="")
-                return
+                with ticks_path.open("r", encoding="utf-8") as fp:
+                    for line in fp:
+                        line = line.strip()
+                        if line:
+                            self._current_tokens.append(str(json.loads(line).get("action_token", "")))
             except Exception:
                 pass
+
+        if self._current_frames:
+            max_idx = max(1, len(self._current_frames) - 1)
+            self.scrub_slider.configure(
+                from_=0,
+                to=max_idx,
+                number_of_steps=min(max_idx, 500),
+                state="normal" if len(self._current_frames) > 1 else "disabled",
+            )
+            self.scrub_slider.set(0)
+            self._load_preview_frame_index(0)
+            return
+
+        self._current_preview_pil = None
+        self.scrub_slider.configure(state="disabled")
+        self.scrub_lbl.configure(text="Frame: —")
+        self.token_preview_lbl.configure(text="")
         self.preview_img_lbl.configure(image=None, text="No preview frame")
 
     def _open_selected(self) -> None:
