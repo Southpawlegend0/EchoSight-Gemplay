@@ -1,4 +1,4 @@
-r"""Build standalone EchoSight.exe using PyInstaller.
+r"""Build standalone EchoSight.exe using PyInstaller (no UPX, minimal assets, CA bundle included).
 
 Usage:
     .\.venv\Scripts\python.exe scripts\build_exe.py
@@ -12,6 +12,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 ICON = ROOT / "assets" / "EchoSight.ico"
+MARK = ROOT / "assets" / "EchoSight_mark.png"
 
 
 def main() -> int:
@@ -21,6 +22,7 @@ def main() -> int:
         "PyInstaller",
         "--noconfirm",
         "--clean",
+        "--noupx",
         "--windowed",
         "--onefile",
         "--name",
@@ -33,11 +35,14 @@ def main() -> int:
         "pyaudiowpatch",
         "--collect-all",
         "customtkinter",
-        "--add-data",
-        f"{ROOT / 'assets'};assets",
+        "--collect-data",
+        "certifi",
     ]
     if ICON.exists():
         cmd.extend(["--icon", str(ICON)])
+        cmd.extend(["--add-data", f"{ICON};assets"])
+    if MARK.exists():
+        cmd.extend(["--add-data", f"{MARK};assets"])
     cmd.append(str(ROOT / "scripts" / "launch_hub.py"))
 
     print("Running:", " ".join(cmd))

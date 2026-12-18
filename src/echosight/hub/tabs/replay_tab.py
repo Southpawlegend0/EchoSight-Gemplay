@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, messagebox
@@ -118,6 +119,8 @@ class ReplayTab(ctk.CTkFrame):
         if self.ctx.recorder.is_recording:
             messagebox.showwarning("Busy", "Stop recording before starting replay.")
             return
+        if not self.ctx.check_online_safety(None):
+            return
         sess_path = Path(self.session_var.get().strip())
         if not sess_path.exists():
             messagebox.showwarning("Missing Session", "Select a valid recorded session folder first.")
@@ -127,6 +130,13 @@ class ReplayTab(ctk.CTkFrame):
             scale = float(self.scale_var.get())
         except ValueError:
             messagebox.showerror("Invalid Input", "Countdown and Mouse Scale must be numbers.")
+            return
+
+        if not (math.isfinite(countdown) and 0.0 <= countdown <= 60.0):
+            messagebox.showerror("Invalid Countdown", "Countdown must be a finite number between 0 and 60 seconds.")
+            return
+        if not (math.isfinite(scale) and 0.0 < scale <= 20.0):
+            messagebox.showerror("Invalid Mouse Scale", "Mouse Scale must be a finite number in (0, 20].")
             return
 
         ok = self.ctx.replayer.start(

@@ -1,8 +1,8 @@
-"""Semi-Guided First-Run Setup Wizard for Lumine 12B Control Hub.
+"""Semi-Guided First-Run Setup Wizard for EchoSight // Control Hub.
 
 Runs automatically on a fresh build (when setup_completed is False) and can be
 re-launched anytime from Settings. Covers:
-  1. Safety Guardrails & Environment Check
+  1. Safety Guardrails & Environment Check (requires explicit offline-only acknowledgment)
   2. Storage Root & Selectable WASAPI Audio Source
   3. Floating HUD Overlay & Hotkeys
   4. Inference Provider (Local Server vs OpenAI-Compatible API Key)
@@ -10,17 +10,23 @@ re-launched anytime from Settings. Covers:
 
 from __future__ import annotations
 
-import shutil
 import threading
 import tkinter as tk
+from collections.abc import Callable
 from pathlib import Path
 from tkinter import filedialog
-from typing import Callable
 
 import customtkinter as ctk
 
 from echosight.capture_audio import list_wasapi_loopback_devices
-from echosight.config import CAPTURE_RESOLUTION_PRESETS, DEFAULT_AUDIO_DEVICE, HubSettings
+from echosight.config import (
+    CAPTURE_RESOLUTION_PRESETS,
+    DEFAULT_AUDIO_DEVICE,
+    HubSettings,
+    safe_disk_usage_gb,
+    validate_endpoint_url,
+)
+from echosight.hub.theme import get_theme
 from echosight.win32_input import (
     apply_dark_title_bar,
     get_display_scaling_percent,
@@ -36,23 +42,32 @@ class SetupWizard(ctk.CTkToplevel):
         parent: ctk.CTk,
         settings: HubSettings,
         on_complete: Callable[[HubSettings], None],
+        post_ui: Callable[[Callable[[], None]], None] | None = None,
+        on_close: Callable[[], None] | None = None,
     ) -> None:
         super().__init__(parent)
         self.title("EchoSight // Control Hub — Guided Setup")
-        self.geometry("680x540")
+        self.geometry("680x590")
         self.resizable(False, False)
         self.transient(parent)
         self.grab_set()
+
+        self._theme = get_theme(settings.ui_theme)
+        self.configure(fg_color=self._theme.bg_root)
 
         self.update_idletasks()
         apply_dark_title_bar(self.winfo_id())
 
         self._settings = settings
         self._on_complete = on_complete
+        self._post_ui = post_ui
+        self._on_close_cb = on_close
         self._step = 0
 
-        # Working state variables
-        self.safety_ack_var = tk.BooleanVar(value=True)
+        # Working state variables (F-25: safety checkbox starts unchecked and gates Next/Skip)
+        self.safety_ack_var = tk.BooleanVar(value=False)
+        self.safety_guard_var = tk.BooleanVar(value=settings.online_safety_guard_enabled)
+        self.auto_exit_ac_var = tk.BooleanVar(value=settings.online_safety_auto_exit_on_anticheat)
         self.raw_dir_var = tk.StringVar(value=settings.raw_data_root)
         self.fmt_dir_var = tk.StringVar(value=settings.formatted_data_root)
         self.res_var = tk.StringVar(value=settings.capture_resolution)
@@ -75,22 +90,28 @@ class SetupWizard(ctk.CTkToplevel):
         self.api_key_var = tk.StringVar(value=settings.api_key)
         self.store_key_var = tk.BooleanVar(value=settings.store_api_key_in_config)
 
+        t = self._theme
         # Header
         hdr = ctk.CTkFrame(self, fg_color="transparent")
         hdr.pack(fill="x", padx=24, pady=(18, 8))
         ctk.CTkLabel(
-            hdr, text="Welcome to EchoSight // Control Hub", font=ctk.CTkFont(size=20, weight="bold")
+            hdr,
+            text="Welcome to EchoSight // Control Hub",
+            font=ctk.CTkFont(size=20, weight="bold"),
+            text_color=t.text_primary,
         ).pack(anchor="w")
         self.step_subtitle = ctk.CTkLabel(
-            hdr, text="Step 1 of 4 — Safety & Environment Check", text_color="#9aa6be"
+            hdr, text="Step 1 of 4 — Safety & Environment Check", text_color=t.text_muted
         )
         self.step_subtitle.pack(anchor="w", pady=(2, 0))
 
-        self.progress = ctk.CTkProgressBar(self, height=6)
+        self.progress = ctk.CTkProgressBar(self, height=6, progress_color=t.accent)
         self.progress.pack(fill="x", padx=24, pady=(4, 14))
 
         # Body container
-        self.body = ctk.CTkFrame(self, corner_radius=12)
+        self.body = ctk.CTkFrame(
+            self, corner_radius=12, fg_color=t.bg_card, border_width=1, border_color=t.border_card
+        )
         self.body.pack(fill="both", expand=True, padx=24, pady=(0, 14))
 
         # Footer buttons
@@ -98,23 +119,66 @@ class SetupWizard(ctk.CTkToplevel):
         footer.pack(fill="x", padx=24, pady=(0, 18))
 
         self.btn_skip = ctk.CTkButton(
-            footer, text="Skip (Use Defaults)", fg_color="#2a3142", hover_color="#364057", command=self._finish
+            footer,
+            text="Skip (Use Defaults)",
+            fg_color=t.bg_btn_secondary,
+            hover_color=t.bg_btn_secondary_hover,
+            command=self._finish,
         )
         self.btn_skip.pack(side="left")
 
-        self.btn_next = ctk.CTkButton(footer, text="Next →", width=110, command=self._next_step)
+        self.btn_next = ctk.CTkButton(
+            footer,
+            text="Next →",
+            width=110,
+            fg_color=t.accent,
+            hover_color=t.accent_hover,
+            text_color=t.accent_text,
+            command=self._next_step,
+        )
         self.btn_next.pack(side="right")
 
         self.btn_back = ctk.CTkButton(
-            footer, text="← Back", width=95, fg_color="#2a3142", hover_color="#364057", command=self._prev_step
+            footer,
+            text="← Back",
+            width=95,
+            fg_color=t.bg_btn_secondary,
+            hover_color=t.bg_btn_secondary_hover,
+            command=self._prev_step,
         )
         self.btn_back.pack(side="right", padx=(0, 8))
 
+        self.protocol("WM_DELETE_WINDOW", self._cancel_close)
         self._render_step()
+
+    def _notify_closed(self) -> None:
+        if self._on_close_cb is not None:
+            cb = self._on_close_cb
+            self._on_close_cb = None
+            cb()
+
+    def _cancel_close(self) -> None:
+        self._notify_closed()
+        self.destroy()
 
     def _clear_body(self) -> None:
         for child in self.body.winfo_children():
             child.destroy()
+
+    def _sync_nav_buttons(self) -> None:
+        t = self._theme
+        if self._step == 0:
+            acked = bool(self.safety_ack_var.get())
+            state = "normal" if acked else "disabled"
+            self.btn_next.configure(
+                state=state,
+                fg_color=t.accent if acked else t.bg_btn_secondary,
+                text_color=t.accent_text if acked else t.text_muted,
+            )
+            self.btn_skip.configure(state=state)
+        else:
+            self.btn_next.configure(state="normal", fg_color=t.accent, text_color=t.accent_text)
+            self.btn_skip.configure(state="normal")
 
     def _render_step(self) -> None:
         self._clear_body()
@@ -135,7 +199,10 @@ class SetupWizard(ctk.CTkToplevel):
             self.step_subtitle.configure(text="Step 4 of 4 — Model / API Provider (Local or OpenAI-Compatible)")
             self._build_step_provider()
 
+        self._sync_nav_buttons()
+
     def _build_step_safety(self) -> None:
+        t = self._theme
         pad = ctk.CTkFrame(self.body, fg_color="transparent")
         pad.pack(fill="both", expand=True, padx=18, pady=16)
 
@@ -143,7 +210,7 @@ class SetupWizard(ctk.CTkToplevel):
             pad,
             text="Strictly Single-Player Offline Titles & Windows User-Mode Only",
             font=ctk.CTkFont(size=14, weight="bold"),
-            text_color="#fca5a5",
+            text_color=t.danger,
         ).pack(anchor="w", pady=(0, 6))
         ctk.CTkLabel(
             pad,
@@ -154,7 +221,7 @@ class SetupWizard(ctk.CTkToplevel):
             ),
             wraplength=580,
             justify="left",
-            text_color="#cbd5e1",
+            text_color=t.text_primary,
         ).pack(anchor="w", pady=(0, 14))
 
         # Quick live OS checks
@@ -162,31 +229,73 @@ class SetupWizard(ctk.CTkToplevel):
         epp = is_enhance_pointer_precision_enabled()
         raw_path = Path(self.raw_dir_var.get())
         anchor = Path(raw_path.drive + "\\") if raw_path.drive else Path.home()
-        free_gb = shutil.disk_usage(anchor).free / (1024**3) if anchor.exists() else 0.0
+        usage = safe_disk_usage_gb(raw_path)
+        if usage is not None:
+            free_gb = usage[0]
+            disk_title = f"Target Drive ({anchor}): {free_gb:.1f} GB free"
+            disk_ok = free_gb >= 20.0
+        else:
+            disk_title = f"Target Drive ({anchor}): unavailable"
+            disk_ok = False
 
         checks = [
             (f"Windows Display Scaling: {scaling}%", scaling == 100, "Recommended: 100%"),
             (f"Enhance Pointer Precision: {'ON' if epp else 'OFF'}", not epp, "Must be OFF for 1:1 mouse replay"),
-            (f"Target Drive ({anchor}): {free_gb:.1f} GB free", free_gb >= 20.0, "1440p 5 Hz uses ~3–5 GB/hr"),
+            (disk_title, disk_ok, "1440p 5 Hz uses ~3–5 GB/hr"),
         ]
-        card = ctk.CTkFrame(pad, fg_color="#141824", corner_radius=8)
+        card = ctk.CTkFrame(pad, fg_color=t.bg_well, corner_radius=8)
         card.pack(fill="x", pady=(0, 14))
         for title, ok, hint in checks:
             row = ctk.CTkFrame(card, fg_color="transparent")
             row.pack(fill="x", padx=12, pady=6)
             badge = "PASS" if ok else "WARN"
-            clr = "#22c55e" if ok else "#f59e0b"
-            ctk.CTkLabel(row, text=badge, width=48, fg_color="#1e293b", text_color=clr, corner_radius=5, font=ctk.CTkFont(size=11, weight="bold")).pack(side="left", padx=(0, 10))
+            clr = t.success if ok else t.warn
+            ctk.CTkLabel(
+                row,
+                text=badge,
+                width=48,
+                fg_color=t.bg_btn_secondary,
+                text_color=clr,
+                corner_radius=5,
+                font=ctk.CTkFont(size=11, weight="bold"),
+            ).pack(side="left", padx=(0, 10))
             ctk.CTkLabel(row, text=title, font=ctk.CTkFont(weight="bold")).pack(side="left")
-            ctk.CTkLabel(row, text=hint, text_color="#94a3b8", font=ctk.CTkFont(size=11)).pack(side="right")
+            ctk.CTkLabel(row, text=hint, text_color=t.text_muted, font=ctk.CTkFont(size=11)).pack(side="right")
+
+        # Built-in Last-Chance Online / Anti-Cheat Safety Guard options
+        guard_card = ctk.CTkFrame(pad, fg_color=t.bg_well, corner_radius=8)
+        guard_card.pack(fill="x", pady=(0, 12))
+        gpad = ctk.CTkFrame(guard_card, fg_color="transparent")
+        gpad.pack(fill="x", padx=12, pady=8)
+        ctk.CTkSwitch(
+            gpad,
+            text="Enable Last-Chance Online / Anti-Cheat Safety Guard (recommended)",
+            variable=self.safety_guard_var,
+            command=self._sync_safety_switches,
+        ).pack(anchor="w", pady=(0, 6))
+        self.auto_exit_ac_switch = ctk.CTkSwitch(
+            gpad,
+            text="Auto-Exit EchoSight immediately if an anti-cheat runtime launches (recommended)",
+            variable=self.auto_exit_ac_var,
+        )
+        self.auto_exit_ac_switch.pack(anchor="w")
+        self._sync_safety_switches()
 
         ctk.CTkCheckBox(
             pad,
-            text="I understand EchoSight is for single-player offline titles only.",
+            text="I understand EchoSight is for single-player offline titles only (required to continue).",
             variable=self.safety_ack_var,
-        ).pack(anchor="w", pady=(4, 0))
+            command=self._sync_nav_buttons,
+        ).pack(anchor="w", pady=(2, 0))
+
+    def _sync_safety_switches(self) -> None:
+        if hasattr(self, "auto_exit_ac_switch") and self.auto_exit_ac_switch.winfo_exists():
+            self.auto_exit_ac_switch.configure(
+                state="normal" if self.safety_guard_var.get() else "disabled"
+            )
 
     def _build_step_storage_audio(self) -> None:
+        t = self._theme
         pad = ctk.CTkFrame(self.body, fg_color="transparent")
         pad.pack(fill="both", expand=True, padx=18, pady=16)
 
@@ -209,7 +318,7 @@ class SetupWizard(ctk.CTkToplevel):
         ctk.CTkLabel(
             pad,
             text="Select your game audio output (e.g., SteelSeries Sonar - Gaming) or Windows Default Output.",
-            text_color="#94a3b8",
+            text_color=t.text_muted,
             font=ctk.CTkFont(size=11),
         ).pack(anchor="w", pady=(0, 4))
 
@@ -234,6 +343,7 @@ class SetupWizard(ctk.CTkToplevel):
         ).pack(anchor="w", pady=2)
 
     def _build_step_overlay(self) -> None:
+        t = self._theme
         pad = ctk.CTkFrame(self.body, fg_color="transparent")
         pad.pack(fill="both", expand=True, padx=18, pady=16)
 
@@ -247,7 +357,7 @@ class SetupWizard(ctk.CTkToplevel):
             text="Displays recording status, frame/audio health, and disk space over Borderless Windowed games using a click-through desktop window (no DirectX/Vulkan hooking).",
             wraplength=580,
             justify="left",
-            text_color="#94a3b8",
+            text_color=t.text_muted,
         ).pack(anchor="w", pady=(0, 12))
 
         ctk.CTkSwitch(pad, text="Enable Floating Status Overlay", variable=self.overlay_on_var).pack(anchor="w", pady=4)
@@ -285,6 +395,7 @@ class SetupWizard(ctk.CTkToplevel):
         ).pack(side="left")
 
     def _build_step_provider(self) -> None:
+        t = self._theme
         pad = ctk.CTkFrame(self.body, fg_color="transparent")
         pad.pack(fill="both", expand=True, padx=18, pady=14)
 
@@ -311,13 +422,15 @@ class SetupWizard(ctk.CTkToplevel):
             command=self._render_provider_fields,
         ).pack(side="left")
 
-        self.provider_box = ctk.CTkFrame(pad, fg_color="#141824", corner_radius=8)
+        self.provider_box = ctk.CTkFrame(pad, fg_color=t.bg_well, corner_radius=8)
         self.provider_box.pack(fill="x", pady=(0, 10))
 
         test_row = ctk.CTkFrame(pad, fg_color="transparent")
         test_row.pack(fill="x")
         ctk.CTkButton(test_row, text="Test Connection", width=140, command=self._test_endpoint).pack(side="left")
-        self.ping_status = ctk.CTkLabel(test_row, text="You can finish setup now and configure a model later.", text_color="#94a3b8")
+        self.ping_status = ctk.CTkLabel(
+            test_row, text="You can finish setup now and configure a model later.", text_color=t.text_muted
+        )
         self.ping_status.pack(side="left", padx=(12, 0))
 
         self._render_provider_fields()
@@ -357,11 +470,40 @@ class SetupWizard(ctk.CTkToplevel):
             ).grid(row=3, column=0, columnspan=2, sticky="w", pady=(6, 0))
         inner.columnconfigure(1, weight=1)
 
+    def _schedule_ui(self, fn: Callable[[], None]) -> None:
+        def _safe() -> None:
+            if self.winfo_exists():
+                fn()
+
+        if self._post_ui is not None:
+            self._post_ui(_safe)
+        else:
+            try:
+                if self.winfo_exists():
+                    self.after(0, _safe)
+            except tk.TclError:
+                pass
+
     def _test_endpoint(self) -> None:
-        self.ping_status.configure(text="Testing connection...", text_color="#f59e0b")
+        t = self._theme
         is_local = self.provider_mode_var.get() == "local"
-        base_url = (self.local_url_var.get() if is_local else self.api_url_var.get()).rstrip("/")
+        raw_url = self.local_url_var.get() if is_local else self.api_url_var.get()
         api_key = (self.local_key_var.get() if is_local else self.api_key_var.get()).strip()
+
+        try:
+            base_url, insecure_remote_http = validate_endpoint_url(raw_url)
+        except ValueError as exc:
+            self.ping_status.configure(text=str(exc)[:70], text_color=t.danger)
+            return
+
+        if insecure_remote_http and api_key:
+            self.ping_status.configure(
+                text="Refusing to send API key over non-local http:// (use https://)",
+                text_color=t.danger,
+            )
+            return
+
+        self.ping_status.configure(text="Testing connection...", text_color=t.warn)
 
         def _worker() -> None:
             try:
@@ -370,14 +512,21 @@ class SetupWizard(ctk.CTkToplevel):
                 headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
                 resp = httpx.get(f"{base_url}/models", headers=headers, timeout=4.0)
                 if resp.status_code < 300:
-                    msg, clr = f"Connected (HTTP {resp.status_code})", "#22c55e"
+                    msg, clr = f"Connected (HTTP {resp.status_code})", t.success
                 else:
-                    msg, clr = f"HTTP {resp.status_code} (check URL/key)", "#f59e0b"
+                    msg, clr = f"HTTP {resp.status_code} (check URL/key)", t.warn
             except Exception as exc:
-                msg, clr = f"Not reachable ({type(exc).__name__})", "#94a3b8"
-            self.after(0, lambda: self.ping_status.configure(text=msg, text_color=clr))
+                msg, clr = f"Not reachable ({type(exc).__name__})", t.text_muted
 
-        threading.Thread(target=_worker, daemon=True).start()
+            self._schedule_ui(
+                lambda m=msg, c=clr: (
+                    self.ping_status.configure(text=m, text_color=c)
+                    if hasattr(self, "ping_status") and self.ping_status.winfo_exists()
+                    else None
+                )
+            )
+
+        threading.Thread(target=_worker, name="EchoSightWizardPing", daemon=True).start()
 
     def _pick_dir(self, target_var: tk.StringVar) -> None:
         chosen = filedialog.askdirectory(initialdir=target_var.get())
@@ -390,6 +539,8 @@ class SetupWizard(ctk.CTkToplevel):
             self._render_step()
 
     def _next_step(self) -> None:
+        if self._step == 0 and not self.safety_ack_var.get():
+            return
         if self._step < 3:
             self._step += 1
             self._render_step()
@@ -397,8 +548,12 @@ class SetupWizard(ctk.CTkToplevel):
             self._finish()
 
     def _finish(self) -> None:
+        if self._step == 0 and not self.safety_ack_var.get():
+            return
         s = self._settings
         s.setup_completed = True
+        s.online_safety_guard_enabled = bool(self.safety_guard_var.get())
+        s.online_safety_auto_exit_on_anticheat = bool(self.auto_exit_ac_var.get())
         s.raw_data_root = self.raw_dir_var.get().strip() or s.raw_data_root
         s.formatted_data_root = self.fmt_dir_var.get().strip() or s.formatted_data_root
         s.capture_resolution = self.res_var.get()
@@ -419,5 +574,6 @@ class SetupWizard(ctk.CTkToplevel):
         s.api_key = self.api_key_var.get().strip()
         s.store_api_key_in_config = bool(self.store_key_var.get())
 
+        self._notify_closed()
         self._on_complete(s)
         self.destroy()

@@ -1,17 +1,27 @@
-"""Canonical 1:1 SendInput replay service shared by CLI and Lumine Control Hub."""
+"""Canonical 1:1 SendInput replay service shared by CLI and EchoSight Control Hub."""
 
 from __future__ import annotations
 
 import json
+import logging
+import math
 import threading
 import time
+from collections.abc import Callable
 from pathlib import Path
-from typing import Callable
 
 from echosight.action_format import SubTick, parse_action_token
 from echosight.config import CaptureConfig
 from echosight.services.telemetry import TelemetryBus, TelemetrySnapshot
-from echosight.win32_input import HotkeyWatcher, InputInjector, play_chime, sleep_until
+from echosight.win32_input import (
+    HotkeyWatcher,
+    InputInjector,
+    play_chime,
+    release_all_active_injectors,
+    sleep_until,
+)
+
+logger = logging.getLogger(__name__)
 
 
 def load_replay_subticks(
@@ -29,7 +39,13 @@ def load_replay_subticks(
             line = line.strip()
             if not line:
                 continue
-            row = json.loads(line)
+            try:
+                row = json.loads(line)
+                if not isinstance(row, dict):
+                    continue
+            except json.JSONDecodeError as exc:
+                logger.warning("Skipping corrupt JSONL line %d in %s: %s", line_no, ticks_path, exc)
+                continue
             if not use_window_deltas and "subticks" in row:
                 for st in row["subticks"]:
                     result.append(SubTick.from_dict(st))
@@ -85,6 +101,10 @@ class ReplayService:
         use_window_deltas: bool = False,
         dry_run: bool = False,
     ) -> bool:
+        if not (math.isfinite(countdown_s) and 0.0 <= countdown_s <= 60.0):
+            raise ValueError(f"countdown_s must be finite and within [0, 60], got {countdown_s!r}")
+        if not (math.isfinite(mouse_scale) and 0.0 < mouse_scale <= 20.0):
+            raise ValueError(f"mouse_scale must be finite and within (0, 20], got {mouse_scale!r}")
         with self._lock:
             if self._running:
                 return False
@@ -94,7 +114,7 @@ class ReplayService:
         self._worker = threading.Thread(
             target=self._run,
             args=(session_dir, cfg, countdown_s, mouse_scale, use_window_deltas, dry_run),
-            name="LumineReplayEngine",
+            name="EchoSightReplayEngine",
             daemon=True,
         )
         self._worker.start()
@@ -143,6 +163,7 @@ class ReplayService:
                 f"scale={mouse_scale:.3f} | dry_run={dry_run}"
             )
 
+            toggle_enabled = bool(getattr(cfg, "toggle_hotkey_enabled", True))
             if countdown_s > 0:
                 self._on_log(f"[REPLAY] Focus game window — starting in {countdown_s:.0f}s...")
                 end_wait = time.perf_counter() + countdown_s
@@ -150,8 +171,8 @@ class ReplayService:
                     if self._stop_requested.is_set():
                         self._on_log("[REPLAY] Cancelled during countdown.")
                         return
-                    toggle_edge, kill_edge = hotkeys.poll()
-                    if toggle_edge or kill_edge:
+                    toggle_edge, kill_down = hotkeys.poll()
+                    if kill_down or (toggle_enabled and toggle_edge):
                         self._on_log("[REPLAY] Aborted via hotkey during countdown.")
                         return
                     time.sleep(0.02)
@@ -165,6 +186,9 @@ class ReplayService:
             frac_x = 0.0
             frac_y = 0.0
             executed = 0
+            killed_via_f10 = False
+            shortfall_events = 0
+            last_shortfall_log_t = -10.0
 
             for st in subticks:
                 next_tick += cfg.input_period_s
@@ -174,13 +198,20 @@ class ReplayService:
                     self._on_log("[REPLAY] Stopped by user.")
                     break
 
-                toggle_edge, kill_edge = hotkeys.poll()
-                if kill_edge:
+                toggle_edge, kill_down = hotkeys.poll()
+                if kill_down:
+                    killed_via_f10 = True
                     self._on_log("[REPLAY] F10 emergency kill-switch triggered!")
                     if cfg.audio_chimes_enabled:
                         play_chime("kill")
+                    injector.release_all()
+                    if injector.last_dispatch_shortfall > 0:
+                        self._on_log(
+                            "[WARN] F10 release_all had SendInput shortfall — escalating to force_os_poll."
+                        )
+                        release_all_active_injectors(force_os_poll=True)
                     break
-                if toggle_edge:
+                if toggle_enabled and toggle_edge:
                     self._on_log("[REPLAY] F9 pressed — stopping replay.")
                     break
 
@@ -192,10 +223,15 @@ class ReplayService:
                 frac_y = scaled_y - iy
 
                 injector.apply_tick(ix, iy, st.dz, st.keys)
-                if injector.last_dispatch_shortfall > 0 and executed == 0:
-                    self._on_log(
-                        "[WARN] SendInput blocked or partial (target window may be elevated / UIPI)."
-                    )
+                if injector.last_dispatch_shortfall > 0:
+                    shortfall_events += injector.last_dispatch_shortfall
+                    now = time.perf_counter()
+                    if now - last_shortfall_log_t >= 2.0:
+                        last_shortfall_log_t = now
+                        self._on_log(
+                            "[WARN] SendInput blocked or partial "
+                            f"(shortfall={injector.last_dispatch_shortfall}; target window may be elevated / UIPI)."
+                        )
                 executed += 1
 
                 if executed % 15 == 0:
@@ -204,7 +240,7 @@ class ReplayService:
                     self.telemetry.publish(
                         TelemetrySnapshot(
                             state="REPLAYING",
-                            health="OK",
+                            health="WARN" if shortfall_events > 0 else "OK",
                             health_note=f"Tick {executed}/{len(subticks)}",
                             session_dir=session_dir,
                             elapsed_s=elapsed,
@@ -215,11 +251,12 @@ class ReplayService:
 
             elapsed = time.perf_counter() - start_mono
             drift_ms = (elapsed - executed * cfg.input_period_s) * 1000.0
-            if cfg.audio_chimes_enabled:
+            if cfg.audio_chimes_enabled and not killed_via_f10:
                 play_chime("stop")
+            extra = f" (SendInput shortfall={shortfall_events})" if shortfall_events else ""
             self._on_log(
                 f"[REPLAY] Done: {executed}/{len(subticks)} ticks in {elapsed:.3f}s "
-                f"(drift {drift_ms:+.2f} ms). All keys released."
+                f"(drift {drift_ms:+.2f} ms){extra}. All keys released."
             )
         except Exception as exc:
             self._on_log(f"[ERROR] Replay failed: {exc}")

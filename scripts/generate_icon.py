@@ -1,7 +1,11 @@
-"""Generate a crisp multi-resolution EchoSight.ico app icon in assets/."""
+"""Generate a fallback multi-resolution EchoSight.ico placeholder icon in assets/.
+
+Guarded behind --force so running this script cannot accidentally overwrite the real brand logo.
+"""
 
 from __future__ import annotations
 
+import argparse
 from pathlib import Path
 
 from PIL import Image, ImageDraw
@@ -10,8 +14,16 @@ ROOT = Path(__file__).resolve().parent.parent
 ASSETS = ROOT / "assets"
 
 
-def build_icon() -> None:
+def build_icon(force: bool = False) -> None:
     ASSETS.mkdir(parents=True, exist_ok=True)
+    png_path = ASSETS / "EchoSight.png"
+    ico_path = ASSETS / "EchoSight.ico"
+    if (png_path.exists() or ico_path.exists()) and not force:
+        raise SystemExit(
+            "Refusing to overwrite existing assets/EchoSight.ico / EchoSight.png. "
+            "Pass --force if you intentionally want to replace the brand icon."
+        )
+
     size = 256
     img = Image.new("RGBA", (size, size), (0, 0, 0, 0))
     draw = ImageDraw.Draw(img)
@@ -31,12 +43,17 @@ def build_icon() -> None:
     draw.ellipse([(74, 74), (size - 74, size - 74)], outline=(226, 232, 240, 255), width=10)
     draw.ellipse([(108, 108), (size - 108, size - 108)], fill=(34, 197, 94, 255))
 
-    png_path = ASSETS / "EchoSight.png"
-    ico_path = ASSETS / "EchoSight.ico"
     img.save(png_path)
     img.save(ico_path, format="ICO", sizes=[(16, 16), (32, 32), (48, 48), (64, 64), (128, 128), (256, 256)])
     print(f"Generated {ico_path} and {png_path}")
 
 
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Generate fallback EchoSight placeholder icons.")
+    parser.add_argument("--force", action="store_true", help="Overwrite existing icon assets.")
+    args = parser.parse_args()
+    build_icon(force=args.force)
+
+
 if __name__ == "__main__":
-    build_icon()
+    main()

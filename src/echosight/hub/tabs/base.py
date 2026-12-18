@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable
 
 from echosight.config import HubSettings
 from echosight.hub.theme import ThemePalette
@@ -21,6 +21,7 @@ class HubContext:
     recorder: RecorderService
     replayer: ReplayService
     log: Callable[[str], None]
+    post_ui: Callable[[Callable[[], None]], None]
     save_settings: Callable[[], None]
     open_folder: Callable[[Path], None]
     send_to_replay: Callable[[Path], None]
@@ -28,3 +29,4 @@ class HubContext:
     apply_theme: Callable[[], None]
     refresh_disk: Callable[[], None]
     reopen_setup_wizard: Callable[[], None]
+    check_online_safety: Callable[[str | None], bool]

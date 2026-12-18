@@ -9,12 +9,16 @@ Example:
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Sequence
 
 ACTION_START = "<|action_start|>"
 ACTION_END = "<|action_end|>"
 NONE_KEY_TOKEN = "None"
+
+_INT32_MIN = -(2**31)
+_INT32_MAX = 2**31 - 1
+_WHEEL_MAX = 1000
 
 
 @dataclass(frozen=True)
@@ -91,13 +95,28 @@ def format_subticks_as_action_token(subticks: Sequence[SubTick]) -> str:
     return format_action_token(total_dx, total_dy, total_dz, [st.keys for st in subticks])
 
 
-def parse_action_token(token: str) -> ActionWindow:
-    """Parse a Lumine action token string back into mouse deltas and 6 key slices."""
+def parse_action_token(token: str, *, strict: bool = False) -> ActionWindow:
+    """Parse a Lumine action token string back into mouse deltas and 6 key slices.
+
+    When `strict=True`, requires exact `<|action_start|> ... <|action_end|>` delimiters
+    with no trailing garbage, validates every key name against `KEY_BY_NAME`, and enforces
+    int32 range bounds on `dx`/`dy` and wheel bounds on `dz`.
+    """
     text = token.strip()
-    if text.startswith(ACTION_START):
-        text = text[len(ACTION_START) :].strip()
-    if text.endswith(ACTION_END):
-        text = text[: -len(ACTION_END)].strip()
+    if strict:
+        if not text.startswith(ACTION_START) or not text.endswith(ACTION_END):
+            raise ValueError(
+                f"Strict mode requires leading {ACTION_START!r} and trailing {ACTION_END!r}: {token!r}"
+            )
+        inner = text[len(ACTION_START) : -len(ACTION_END)].strip()
+        if ACTION_START in inner or ACTION_END in inner:
+            raise ValueError(f"Unexpected nested action delimiters in token: {token!r}")
+        text = inner
+    else:
+        if text.startswith(ACTION_START):
+            text = text[len(ACTION_START) :].strip()
+        if text.endswith(ACTION_END):
+            text = text[: -len(ACTION_END)].strip()
 
     parts = [p.strip() for p in text.split(";")]
     if len(parts) != 7:
@@ -110,11 +129,28 @@ def parse_action_token(token: str) -> ActionWindow:
         raise ValueError(f"Expected 3 integer mouse deltas (dX dY dZ), got {parts[0]!r}")
     dx, dy, dz = int(delta_tokens[0]), int(delta_tokens[1]), int(delta_tokens[2])
 
+    if strict:
+        if not (_INT32_MIN <= dx <= _INT32_MAX and _INT32_MIN <= dy <= _INT32_MAX):
+            raise ValueError(f"Mouse deltas out of int32 range: dx={dx}, dy={dy}")
+        if not (-_WHEEL_MAX <= dz <= _WHEEL_MAX):
+            raise ValueError(f"Mouse wheel delta out of valid range [-{_WHEEL_MAX}, {_WHEEL_MAX}]: dz={dz}")
+
+    valid_keys = None
+    if strict:
+        from echosight.win32_input import KEY_BY_NAME
+
+        valid_keys = KEY_BY_NAME
+
     slices: list[tuple[str, ...]] = []
     for raw_slice in parts[1:]:
         if not raw_slice or raw_slice == NONE_KEY_TOKEN:
             slices.append(())
         else:
-            slices.append(tuple(raw_slice.split()))
+            names = tuple(raw_slice.split())
+            if strict and valid_keys is not None:
+                unknown = [k for k in names if k not in valid_keys]
+                if unknown:
+                    raise ValueError(f"Unknown key name(s) in strict mode: {unknown!r}")
+            slices.append(names)
 
     return ActionWindow(dx=dx, dy=dy, dz=dz, slices=tuple(slices))

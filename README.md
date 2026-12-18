@@ -22,7 +22,7 @@ Large-scale game-agent research (such as ByteDance Seed's Lumine recipe) relies 
 * **Native Audio + Vision (Causal, Zero Label Leakage):** Captures non-blocking, timestamped DXGI frames at **5 Hz** paired with the *preceding* **200 ms** of silence-aligned WASAPI loopback audio (normalized 7.1/5.1 &rarr; stereo fold-down, windowed-sinc anti-aliased to 16 kHz mono for training).
 * **Decoupled 5 Hz / 30 Hz Control Loop:** Logs 30 Hz relative mouse deltas (`WM_INPUT`) and ANSI hardware scan-code key states (6 &times; 33.33 ms slices per 200 ms window) and replays them 1:1 via user-mode `SendInput` (`<1 ms` drift).
 * **Raw-Data-First A/B Discipline:** Keeps raw captures untouched on disk (variable capture resolution up to native 1440p + stereo audio + 30 Hz sub-ticks) and decouples formatting into a streaming, low-RAM `format_dataset.py` so Phase 2 experiments require **zero re-recording**.
-* **Strictly Windows User-Mode (No Kernel Drivers or Game Hooking):** Zero kernel drivers, zero game memory reads, and zero DirectX/Vulkan hooking. The floating HUD overlay uses a click-through desktop window (`WS_EX_TRANSPARENT | WS_EX_NOACTIVATE`) with `WDA_EXCLUDEFROMCAPTURE` so it never appears in training frames.
+* **Strictly Windows User-Mode (No Kernel Drivers or Game Hooking):** Zero kernel drivers, zero game memory reads, and zero DirectX/Vulkan hooking. The floating HUD overlay uses a click-through desktop window (`WS_EX_TRANSPARENT | WS_EX_NOACTIVATE`) with `WDA_EXCLUDEFROMCAPTURE` (Borderless Windowed on Windows 10 2004+ / Windows 11) so it stays hidden from training frames, backed by a read-only **Last-Chance Online/Anti-Cheat Safety Guard**.
 
 ---
 
@@ -32,9 +32,9 @@ Large-scale game-agent research (such as ByteDance Seed's Lumine recipe) relies 
 
 1. **1. Recorder (Passive Capture):** Captures variable-resolution frames (`native` 1440p, 1080p, 720p, or 540p via `dxcam`), selectable WASAPI loopback audio (e.g., *SteelSeries Sonar*, *Windows Default Output*) with a live VU meter, and 30 Hz K&amp;M events into structured session folders (`D:\EchoSightData\raw` if `D:` exists, else `~/EchoSightData/raw`).
 2. **2. Replay (1:1 Calibration):** Executes 1:1 hardware scan-code `SendInput` replay with countdown, sub-pixel mouse scaling, 5 Hz window-token verification mode, and a level-triggered **`F10` emergency kill-switch** + `atexit` key release.
-3. **3. Dataset Formatter (`format_dataset.py`):** Streams raw sessions (<1 MB RAM) into clean Control-baseline datasets (`1280&times;720` JPEGs + causally aligned `200 ms` `16 kHz` mono PCM WAVs + `dataset.jsonl`), ready for Unsloth LoRA fine-tuning and future Phase 2 A/B upgrades.
-4. **4. GemPlay (Live Agent &mdash; Milestone 5 Preview):** Configures local **Gemma 4 12B Unified** (`Unsloth Studio` / `llama-server`) or any **OpenAI-compatible API** (with optional Windows DPAPI-encrypted Bearer token or `ECHOSIGHT_API_KEY` env var), runs `/v1/models` RTT latency health checks (`<250 ms` target), displays `enable_thinking` / MTP status, and provides 1-click **Pause / Take Over (`F10`)**.
-5. **5. Health &amp; 6. Settings:** Built-in OS readiness dashboard (100% DPI scaling, Enhance Pointer Precision OFF, DXGI, WASAPI, `WM_INPUT`) and live overlay/theme controls.
+3. **3. Dataset Formatter (`format_dataset.py`):** Streams audio slices directly from disk (atomic `dataset.jsonl.tmp` swap, sample-rate-adaptive anti-alias FIR filtering for 44.1–192 kHz) into clean Control-baseline datasets (`1280&times;720` JPEGs + causally aligned `200 ms` `16 kHz` mono PCM WAVs + `dataset.jsonl`), ready for Unsloth LoRA fine-tuning and future Phase 2 A/B upgrades.
+4. **4. GemPlay (Live Agent &mdash; Milestone 5 Stub):** Configures local **Gemma 4 12B Unified** (`Unsloth Studio` / `llama-server`, using optional `ECHOSIGHT_LOCAL_API_KEY`) or any **OpenAI-compatible API** (with fail-closed Windows DPAPI encryption or `ECHOSIGHT_API_KEY` env var), runs `/v1/models` HTTP metadata RTT health checks (note: measures endpoint metadata RTT, not full token inference latency), displays `enable_thinking` / MTP status, and provides 1-click **Pause / Take Over (`F10`)**.
+5. **5. Health &amp; 6. Settings:** Built-in OS readiness dashboard (100% DPI scaling, Enhance Pointer Precision OFF, `WDA_EXCLUDEFROMCAPTURE` OS support, DXGI, WASAPI, `WM_INPUT`), live overlay/theme controls, and the **Last-Chance Online/Anti-Cheat Safety Guard** toggle.
 
 ### Control Hub Walkthrough (All 6 Tabs)
 
@@ -46,9 +46,74 @@ Large-scale game-agent research (such as ByteDance Seed's Lumine recipe) relies 
 | :---: | :---: |
 | ![3. Dataset Formatter](assets/screenshots/tab3_formatter.png) | ![4. GemPlay](assets/screenshots/tab4_gemplay.png) |
 
-| 5. Environment Health Dashboard | 6. Settings, Themes &amp; Overlay |
+| 5. Environment Health Dashboard | 6. Settings, Overlay &amp; Safety Guard |
 | :---: | :---: |
-| ![5. Health](assets/screenshots/tab5_health.png) | ![6. Settings &amp; Overlay](assets/screenshots/tab6_settings.png) |
+| ![5. Health](assets/screenshots/tab5_health.png) | ![6. Settings &amp; Safety Guard](assets/screenshots/tab6_settings.png) |
+
+---
+
+## Online &amp; Anti-Cheat Last-Chance Safety Guard
+
+EchoSight includes a built-in, **pure Windows user-mode** safety net (enabled by default in both the **First-Run Setup Wizard** and **Tab 6: Settings &amp; Overlay**) in case you forget to close `EchoSight.exe` before launching an online or anti-cheat-protected game:
+
+* **Zero Invasive APIs:** Polls every **1 second** using strictly read-only `CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS)` (executable names only — **zero `OpenProcess` calls**) and `EnumWindows` / `GetWindowTextW` (ignoring browsers, VS Code, terminals, Discord, Steam, and EchoSight itself to avoid false positives).
+* **Auto-Exit on Anti-Cheat (Toggleable, Default ON):** If an active per-session anti-cheat runtime launches, EchoSight immediately halts any recording/replay, releases all held keys, logs the trigger to `%APPDATA%\EchoSight\logs\echosight.log`, and **closes `EchoSight.exe` automatically**.
+* **Last-Chance Alert on Protected Titles:** If a protected online game window or `.exe` opens (or Auto-Exit is toggled OFF), EchoSight immediately halts capture/replay, releases all held keys, and pops a top-most warning dialog with a 1-click **"Close EchoSight Now (Recommended)"** button.
+* **Configurable Watchlist:** Inspect all monitored entries via the dropdown in **Tab 6 (`Settings & Overlay`)**, add custom `.exe` / window titles, override entries *(not recommended)*, or restore built-in defaults in one click.
+
+<p align="center">
+  <img src="assets/screenshots/setup_wizard_safety.png" alt="EchoSight Setup Wizard — Safety Guard & Offline Gate" width="540" />
+</p>
+
+<details>
+<summary><strong>Default Monitored Anti-Cheat Runtimes &amp; Protected Online Games (53 Built-in Entries — Click to Expand)</strong></summary>
+
+#### Active Anti-Cheat Runtimes (15 — Trigger Auto-Exit When Enabled)
+| Executable | Anti-Cheat System |
+| :--- | :--- |
+| `easyanticheat.exe`, `easyanticheat_eos.exe` | Easy Anti-Cheat / EOS |
+| `beservice.exe`, `beclient_x64.exe` | BattlEye |
+| `eaanticheat.gameservicelauncher.exe`, `eaanticheat.gameservice.exe` | EA Anti-Cheat |
+| `gamemon.des`, `gamemon64.des`, `gameguard.des` | nProtect GameGuard |
+| `sguard64.exe`, `sguardsvc64.exe` | ACE Anti-Cheat |
+| `faceitclient.exe`, `eseaclient.exe` | FACEIT / ESEA |
+| `pnkbstra.exe`, `pnkbstrb.exe` | PunkBuster |
+
+*(Always-on idle background trays like Steam or `vgtray.exe` are intentionally excluded so offline single-player games do not false-positive.)*
+
+#### Protected Online / Multiplayer Games (38 Executables + Window Titles)
+| Title | Monitored Executable(s) |
+| :--- | :--- |
+| **ARC Raiders** | `pioneergame.exe`, `arcraiders.exe`, `arcraiders-win64-shipping.exe` |
+| **Helldivers 2** | `helldivers2.exe` |
+| **WARDOGS** | `wardogs.exe`, `wardogs-win64-shipping.exe` |
+| **EA SPORTS WRC** | `wrc.exe` |
+| **Bodycam** | `bodycam.exe`, `bodycam-win64-shipping.exe` |
+| **Rust** | `rustclient.exe`, `rust.exe` |
+| **SMITE 2** | `smite2.exe`, `hem-win64-shipping.exe` |
+| **F1 23 / 24 / 25** | `f1_23.exe`, `f1_24.exe`, `f1_25.exe` |
+| **No More Room in Hell 2** | `nmrih2.exe`, `nmrih2-win64-shipping.exe` |
+| **The Outlast Trials** | `totclient-win64-shipping.exe` |
+| **GTA V / GTA Online** | `gta5.exe`, `gta5_enhanced.exe` |
+| **VALORANT** | `valorant-win64-shipping.exe` |
+| **Counter-Strike 2** | `cs2.exe` |
+| **Apex Legends** | `r5apex.exe` |
+| **Fortnite** | `fortniteclient-win64-shipping.exe` |
+| **Call of Duty** | `cod.exe` |
+| **Escape from Tarkov** | `escapefromtarkov.exe` |
+| **PUBG: BATTLEGROUNDS** | `tslgame.exe` |
+| **Destiny 2** | `destiny2.exe` |
+| **Dead by Daylight** | `deadbydaylight-win64-shipping.exe` |
+| **Rainbow Six Siege** | `rainbowsix.exe`, `rainbowsix_vulkan.exe`, `rainbowsix_be.exe` |
+| **Overwatch 2** | `overwatch.exe` |
+| **Marvel Rivals** | `marvel-win64-shipping.exe` |
+| **THE FINALS** | `discovery.exe` |
+| **Delta Force** | `deltaforceclient-win64-shipping.exe` |
+| **League of Legends** | `league of legends.exe` |
+
+> **Note:** The Safety Guard is a last-chance safety net, not a guarantee against anti-cheat detection. Always close `EchoSight.exe` manually before launching online or competitive titles.
+
+</details>
 
 ---
 
@@ -107,8 +172,9 @@ python -m echosight.hub
 ### Option B: Build Standalone `EchoSight.exe`
 ```powershell
 .\.venv\Scripts\python.exe scripts\build_exe.py
-# Output: dist\EchoSight.exe
+# Output: dist\EchoSight.exe (built with --noupx, certifi CA bundle, and rotating crash logs)
 ```
+> **Note on Windows SmartScreen:** Locally built `EchoSight.exe` binaries are unsigned (`codesign_identity=None`), so Windows SmartScreen may show an "Unknown publisher" prompt on another machine. Build locally from source (or run directly via `python -m echosight.hub`) if you prefer transparent Python execution. Runtime logs and unhandled tracebacks are written to `%APPDATA%\EchoSight\logs\echosight.log`.
 
 ### Headless CLI Tools
 ```powershell

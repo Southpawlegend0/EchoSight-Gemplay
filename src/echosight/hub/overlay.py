@@ -7,21 +7,16 @@ WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE. Zero DirectX/Vulkan hooking, zero focus ste
 from __future__ import annotations
 
 import tkinter as tk
-from typing import Callable
+from collections.abc import Callable
 
 from echosight.config import HubSettings
-from echosight.hub.theme import get_theme
+from echosight.hub.theme import ThemePalette, get_theme
 from echosight.services.telemetry import TelemetrySnapshot
-from echosight.win32_input import keep_window_topmost, set_window_click_through
-
-BG_HUD = "#0f141e"
-BORDER_HUD = "#2b3850"
-FG_MAIN = "#eef2f8"
-FG_DIM = "#8e9bb5"
-CLR_OK = "#22c55e"
-CLR_REC = "#ef4444"
-CLR_BLUE = "#3b82f6"
-CLR_WARN = "#f59e0b"
+from echosight.win32_input import (
+    get_virtual_screen_bounds,
+    keep_window_topmost,
+    set_window_click_through,
+)
 
 
 class StatusOverlay:
@@ -35,36 +30,44 @@ class StatusOverlay:
         parent: tk.Misc,
         settings: HubSettings,
         on_position_dragged: Callable[[int, int], None] | None = None,
+        on_capture_exclusion_failed: Callable[[], None] | None = None,
     ) -> None:
         self._parent = parent
         self._settings = settings
+        self._theme: ThemePalette = get_theme(settings.ui_theme)
         self._on_position_dragged = on_position_dragged
+        self._on_capture_exclusion_failed = on_capture_exclusion_failed
         self._drag_x = 0
         self._drag_y = 0
+        self._dragging = False
+        self._drag_save_after_id: str | None = None
+        self._exclusion_warned = False
+        self.capture_exclusion_ok: bool = True
 
+        t = self._theme
         self.win = tk.Toplevel(parent)
         self.win.overrideredirect(True)
         self.win.attributes("-topmost", True)
-        self.win.configure(bg=BORDER_HUD)
+        self.win.configure(bg=t.hud_border)
         self.win.withdraw()
 
-        self._inner = tk.Frame(self.win, bg=BG_HUD, padx=10, pady=7)
+        self._inner = tk.Frame(self.win, bg=t.hud_bg, padx=10, pady=7)
         self._inner.pack(fill=tk.BOTH, expand=True, padx=1, pady=1)
 
         # Row 1: State dot + Title + State pill + Health pill
-        self._r1 = tk.Frame(self._inner, bg=BG_HUD)
+        self._r1 = tk.Frame(self._inner, bg=t.hud_bg)
         self._r1.pack(fill=tk.X)
 
-        self.dot_label = tk.Label(self._r1, text="●", bg=BG_HUD, fg=CLR_OK, font=("Segoe UI", 11, "bold"))
+        self.dot_label = tk.Label(self._r1, text="●", bg=t.hud_bg, fg=t.success, font=("Segoe UI", 11, "bold"))
         self.dot_label.pack(side=tk.LEFT, padx=(0, 5))
 
         self.state_label = tk.Label(
-            self._r1, text="ECHOSIGHT  IDLE", bg=BG_HUD, fg=FG_MAIN, font=("Segoe UI", 9, "bold")
+            self._r1, text="ECHOSIGHT  IDLE", bg=t.hud_bg, fg=t.text_primary, font=("Segoe UI", 9, "bold")
         )
         self.state_label.pack(side=tk.LEFT)
 
         self.health_label = tk.Label(
-            self._r1, text="OK", bg="#143322", fg=CLR_OK, font=("Consolas", 8, "bold"), padx=6, pady=1
+            self._r1, text="OK", bg=t.success_bg, fg=t.success, font=("Consolas", 8, "bold"), padx=6, pady=1
         )
         self.health_label.pack(side=tk.RIGHT)
 
@@ -72,26 +75,26 @@ class StatusOverlay:
         self.metrics_label = tk.Label(
             self._inner,
             text="0.0s  •  0.0 Hz  •  0f (0 drop)",
-            bg=BG_HUD,
-            fg=FG_DIM,
+            bg=t.hud_bg,
+            fg=t.text_muted,
             font=("Consolas", 8),
             anchor=tk.W,
         )
         self.metrics_label.pack(fill=tk.X, pady=(3, 4))
 
         # Row 3: Stereo L/R mini VU meter + Note
-        self._r3 = tk.Frame(self._inner, bg=BG_HUD)
+        self._r3 = tk.Frame(self._inner, bg=t.hud_bg)
         self._r3.pack(fill=tk.X)
 
-        self._aud_lbl = tk.Label(self._r3, text="AUD", bg=BG_HUD, fg=FG_DIM, font=("Consolas", 7, "bold"))
+        self._aud_lbl = tk.Label(self._r3, text="AUD", bg=t.hud_bg, fg=t.text_muted, font=("Consolas", 7, "bold"))
         self._aud_lbl.pack(side=tk.LEFT, padx=(0, 5))
-        self.vu_canvas = tk.Canvas(self._r3, width=96, height=10, bg="#192131", highlightthickness=0)
+        self.vu_canvas = tk.Canvas(self._r3, width=96, height=10, bg=t.bg_btn_secondary, highlightthickness=0)
         self.vu_canvas.pack(side=tk.LEFT, pady=1)
-        self._bar_l = self.vu_canvas.create_rectangle(0, 1, 0, 4, fill=CLR_OK, width=0)
-        self._bar_r = self.vu_canvas.create_rectangle(0, 6, 0, 9, fill=CLR_BLUE, width=0)
+        self._bar_l = self.vu_canvas.create_rectangle(0, 1, 0, 4, fill=t.success, width=0)
+        self._bar_r = self.vu_canvas.create_rectangle(0, 6, 0, 9, fill=t.accent, width=0)
 
         self.note_label = tk.Label(
-            self._r3, text="Ready", bg=BG_HUD, fg=FG_DIM, font=("Segoe UI", 8), anchor=tk.E
+            self._r3, text="Ready", bg=t.hud_bg, fg=t.text_muted, font=("Segoe UI", 8), anchor=tk.E
         )
         self.note_label.pack(side=tk.RIGHT, fill=tk.X, expand=True)
 
@@ -99,6 +102,7 @@ class StatusOverlay:
         for widget in (self.win, self._inner, self._r1, self._r3, self.state_label, self.metrics_label, self.note_label):
             widget.bind("<ButtonPress-1>", self._start_drag)
             widget.bind("<B1-Motion>", self._do_drag)
+            widget.bind("<ButtonRelease-1>", self._end_drag)
 
         self.apply_settings(settings)
         self._alive = True
@@ -114,9 +118,30 @@ class StatusOverlay:
         except Exception:
             pass
 
+    def _apply_click_through(self) -> None:
+        ok = set_window_click_through(
+            self.win.winfo_id(),
+            bool(self._settings.overlay_click_through),
+            exclude_from_capture=True,
+        )
+        self.capture_exclusion_ok = ok
+        if not ok and not self._exclusion_warned:
+            self._exclusion_warned = True
+            if self._on_capture_exclusion_failed is not None:
+                self._on_capture_exclusion_failed()
+
+    def set_opacity_live(self, opacity: float) -> None:
+        """Apply overlay alpha immediately without triggering disk I/O."""
+        alpha = max(0.20, min(1.0, float(opacity)))
+        try:
+            self.win.attributes("-alpha", alpha)
+        except Exception:
+            pass
+
     def apply_settings(self, settings: HubSettings, current_state: str = "IDLE") -> None:
         self._settings = settings
         t = get_theme(settings.ui_theme)
+        self._theme = t
         self.win.configure(bg=t.hud_border)
         for w in (self._inner, self._r1, self._r3, self.dot_label, self.state_label, self.metrics_label, self._aud_lbl, self.note_label):
             w.configure(bg=t.hud_bg)
@@ -128,8 +153,7 @@ class StatusOverlay:
         self.vu_canvas.itemconfig(self._bar_l, fill=t.success)
         self.vu_canvas.itemconfig(self._bar_r, fill=t.accent)
 
-        alpha = max(0.20, min(1.0, float(settings.overlay_opacity)))
-        self.win.attributes("-alpha", alpha)
+        self.set_opacity_live(settings.overlay_opacity)
         self._position_window()
 
         should_show = bool(settings.overlay_enabled)
@@ -139,7 +163,7 @@ class StatusOverlay:
         if should_show:
             self.win.deiconify()
             self.win.update_idletasks()
-            set_window_click_through(self.win.winfo_id(), bool(settings.overlay_click_through))
+            self._apply_click_through()
         else:
             self.win.withdraw()
 
@@ -152,22 +176,21 @@ class StatusOverlay:
                 if self.win.state() == "withdrawn":
                     self.win.deiconify()
                     self.win.update_idletasks()
-                    set_window_click_through(
-                        self.win.winfo_id(), bool(self._settings.overlay_click_through)
-                    )
+                    self._apply_click_through()
         else:
             self.win.withdraw()
             return
 
+        t = self._theme
         state_colors = {
-            "IDLE": CLR_OK,
-            "RECORDING": CLR_REC,
-            "STOPPING": CLR_WARN,
-            "REPLAYING": CLR_BLUE,
-            "FORMATTING": CLR_WARN,
-            "AGENT_LIVE": CLR_BLUE,
+            "IDLE": t.success,
+            "RECORDING": t.danger,
+            "STOPPING": t.warn,
+            "REPLAYING": t.accent,
+            "FORMATTING": t.warn,
+            "AGENT_LIVE": t.accent,
         }
-        dot_clr = state_colors.get(snap.state, FG_DIM)
+        dot_clr = state_colors.get(snap.state, t.text_muted)
         self.dot_label.configure(fg=dot_clr)
         tag = f"ECHOSIGHT  {snap.state}"
         if snap.state == "AGENT_LIVE":
@@ -178,11 +201,11 @@ class StatusOverlay:
         self.state_label.configure(text=tag)
 
         if snap.health == "OK":
-            self.health_label.configure(text="OK", bg="#143322", fg=CLR_OK)
+            self.health_label.configure(text="OK", bg=t.success_bg, fg=t.success)
         elif snap.health == "WARN":
-            self.health_label.configure(text="WARN", bg="#3b2b12", fg=CLR_WARN)
+            self.health_label.configure(text="WARN", bg=t.warn_bg, fg=t.warn)
         else:
-            self.health_label.configure(text="ERR", bg="#3b1616", fg=CLR_REC)
+            self.health_label.configure(text="ERR", bg=t.danger_bg, fg=t.danger)
 
         if snap.state == "RECORDING":
             metrics = (
@@ -203,9 +226,18 @@ class StatusOverlay:
         self.vu_canvas.coords(self._bar_r, 0, 6, w_r, 9)
 
         note = snap.health_note or "Ready"
-        if snap.state == "RECORDING" and not snap.audio_active:
+        # Do not let "Audio silent" hide active WARN / ERROR health diagnostics
+        if snap.state == "RECORDING" and snap.health == "OK" and not snap.audio_active:
             note = "Audio silent"
         self.note_label.configure(text=note[:18])
+
+    def _clamp_to_virtual_screen(self, x: int, y: int) -> tuple[int, int]:
+        vx, vy, vw, vh = get_virtual_screen_bounds()
+        max_x = vx + max(0, vw - self.WIDTH)
+        max_y = vy + max(0, vh - self.HEIGHT)
+        clamped_x = max(vx, min(int(x), max_x))
+        clamped_y = max(vy, min(int(y), max_y))
+        return clamped_x, clamped_y
 
     def _position_window(self) -> None:
         sw = self.win.winfo_screenwidth()
@@ -213,7 +245,10 @@ class StatusOverlay:
         margin = 18
         pos = self._settings.overlay_position
         if pos == "custom" and self._settings.overlay_custom_x is not None and self._settings.overlay_custom_y is not None:
-            x, y = int(self._settings.overlay_custom_x), int(self._settings.overlay_custom_y)
+            x, y = self._clamp_to_virtual_screen(
+                int(self._settings.overlay_custom_x),
+                int(self._settings.overlay_custom_y),
+            )
         elif pos == "top-left":
             x, y = margin, margin
         elif pos == "bottom-left":
@@ -227,20 +262,47 @@ class StatusOverlay:
     def _start_drag(self, event: tk.Event) -> None:
         if self._settings.overlay_click_through:
             return
+        self._dragging = True
         self._drag_x = event.x
         self._drag_y = event.y
 
     def _do_drag(self, event: tk.Event) -> None:
-        if self._settings.overlay_click_through:
+        if self._settings.overlay_click_through or not self._dragging:
             return
-        x = self.win.winfo_x() + (event.x - self._drag_x)
-        y = self.win.winfo_y() + (event.y - self._drag_y)
+        raw_x = self.win.winfo_x() + (event.x - self._drag_x)
+        raw_y = self.win.winfo_y() + (event.y - self._drag_y)
+        x, y = self._clamp_to_virtual_screen(raw_x, raw_y)
         self.win.geometry(f"+{x}+{y}")
+
+    def _end_drag(self, _event: tk.Event) -> None:
+        if not self._dragging:
+            return
+        self._dragging = False
+        if self._settings.overlay_click_through or self._on_position_dragged is None:
+            return
+        x, y = self._clamp_to_virtual_screen(self.win.winfo_x(), self.win.winfo_y())
+        if self._drag_save_after_id is not None:
+            try:
+                self.win.after_cancel(self._drag_save_after_id)
+            except Exception:
+                pass
+        self._drag_save_after_id = self.win.after(
+            120, lambda cx=x, cy=y: self._commit_drag_position(cx, cy)
+        )
+
+    def _commit_drag_position(self, x: int, y: int) -> None:
+        self._drag_save_after_id = None
         if self._on_position_dragged is not None:
             self._on_position_dragged(x, y)
 
     def destroy(self) -> None:
         self._alive = False
+        if self._drag_save_after_id is not None:
+            try:
+                self.win.after_cancel(self._drag_save_after_id)
+            except Exception:
+                pass
+            self._drag_save_after_id = None
         try:
             self.win.destroy()
         except Exception:

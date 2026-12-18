@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import shutil
+import threading
 import tkinter as tk
 from pathlib import Path
 from tkinter import messagebox, ttk
@@ -29,7 +30,8 @@ class RecorderTab(ctk.CTkFrame):
         self._preview_img_ref: ctk.CTkImage | None = None
         self._current_preview_pil: Image.Image | None = None
         self._current_frames: list[Path] = []
-        self._current_tokens: list[str] = []
+        self._current_tokens_by_idx: dict[int, str] = {}
+        self._selection_seq: int = 0
         self._resize_after_id: str | None = None
         self._wide_preview = False
         self._audio_monitor: AudioLevelMonitor | None = None
@@ -548,8 +550,10 @@ class RecorderTab(ctk.CTkFrame):
         if self.ctx.replayer.is_running:
             messagebox.showwarning("Busy", "Stop replay before starting a recording.")
             return
-        self._stop_audio_monitor()
         self._on_config_changed()
+        if not self.ctx.check_online_safety(self.ctx.settings.last_game):
+            return
+        self._stop_audio_monitor()
         cfg = self.ctx.settings.to_capture_config()
         if self.ctx.recorder.start(
             game=self.ctx.settings.last_game,
@@ -599,7 +603,7 @@ class RecorderTab(ctk.CTkFrame):
             self._audio_monitor = AudioLevelMonitor(device_name=self.audio_dev_var.get())
             info = self._audio_monitor.start()
             self._monitoring_audio = True
-            self.btn_vu.configure(text="Stop Test", fg_color="#1d4ed8")
+            self.btn_vu.configure(text="Stop Test", fg_color=self.ctx.theme.accent, text_color=self.ctx.theme.accent_text)
             self.ctx.log(f"[AUDIO] Monitoring live levels on: {info.name}")
         except Exception as exc:
             self.ctx.log(f"[AUDIO] Monitor failed: {exc}")
@@ -613,7 +617,11 @@ class RecorderTab(ctk.CTkFrame):
                 pass
             self._audio_monitor = None
         self._monitoring_audio = False
-        self.btn_vu.configure(text="Test Audio", fg_color="#263044")
+        self.btn_vu.configure(
+            text="Test Audio",
+            fg_color=self.ctx.theme.bg_btn_secondary,
+            text_color=self.ctx.theme.text_primary,
+        )
         self._draw_vu(0.0, 0.0)
 
     def _poll_idle_vu(self) -> None:
@@ -703,8 +711,14 @@ class RecorderTab(ctk.CTkFrame):
         except Exception:
             pass
         self.scrub_lbl.configure(text=f"Frame {clamped + 1}/{len(self._current_frames)}")
-        if clamped < len(self._current_tokens):
-            tok = self._current_tokens[clamped].replace("<|action_start|>", "").replace("<|action_end|>", "").strip()
+        raw_tok = ""
+        try:
+            win_idx = int(fpath.stem)
+            raw_tok = self._current_tokens_by_idx.get(win_idx, "")
+        except ValueError:
+            raw_tok = ""
+        if raw_tok:
+            tok = raw_tok.replace("<|action_start|>", "").replace("<|action_end|>", "").strip()
             self.token_preview_lbl.configure(text=f"Action: {tok[:72]}")
         else:
             self.token_preview_lbl.configure(text="")
@@ -712,10 +726,24 @@ class RecorderTab(ctk.CTkFrame):
     def _on_scrub_frame(self, value: float) -> None:
         self._load_preview_frame_index(int(round(float(value))))
 
+    def _clear_preview_state(self, message: str = "Select a session\nto inspect") -> None:
+        self._selection_seq += 1
+        self._current_frames = []
+        self._current_tokens_by_idx = {}
+        self._current_preview_pil = None
+        self._preview_img_ref = None
+        self.scrub_slider.configure(state="disabled")
+        self.scrub_slider.set(0)
+        self.scrub_lbl.configure(text="Frame: —")
+        self.token_preview_lbl.configure(text="")
+        self.preview_img_lbl.configure(image=None, text=message)
+
     def _on_session_selected(self, _event=None) -> None:
         sess = self._selected_session()
         if sess is None:
             return
+        self._selection_seq += 1
+        seq = self._selection_seq
         self.preview_meta_lbl.configure(
             text=(
                 f"Game: {sess.game}  •  Tag: {sess.tag or '—'}  •  {sess.resolution}  •  "
@@ -724,17 +752,7 @@ class RecorderTab(ctk.CTkFrame):
         )
         frames_dir = sess.session_dir / "frames"
         self._current_frames = sorted(frames_dir.glob("*.jpg")) if frames_dir.exists() else []
-        self._current_tokens = []
-        ticks_path = sess.session_dir / "ticks.jsonl"
-        if ticks_path.exists():
-            try:
-                with ticks_path.open("r", encoding="utf-8") as fp:
-                    for line in fp:
-                        line = line.strip()
-                        if line:
-                            self._current_tokens.append(str(json.loads(line).get("action_token", "")))
-            except Exception:
-                pass
+        self._current_tokens_by_idx = {}
 
         if self._current_frames:
             max_idx = max(1, len(self._current_frames) - 1)
@@ -746,13 +764,44 @@ class RecorderTab(ctk.CTkFrame):
             )
             self.scrub_slider.set(0)
             self._load_preview_frame_index(0)
-            return
+        else:
+            self._current_preview_pil = None
+            self.scrub_slider.configure(state="disabled")
+            self.scrub_lbl.configure(text="Frame: —")
+            self.token_preview_lbl.configure(text="")
+            self.preview_img_lbl.configure(image=None, text="No preview frame")
 
-        self._current_preview_pil = None
-        self.scrub_slider.configure(state="disabled")
-        self.scrub_lbl.configure(text="Frame: —")
-        self.token_preview_lbl.configure(text="")
-        self.preview_img_lbl.configure(image=None, text="No preview frame")
+        ticks_path = sess.session_dir / "ticks.jsonl"
+        if ticks_path.exists():
+
+            def _load_tokens_worker() -> None:
+                tokens_by_idx: dict[int, str] = {}
+                try:
+                    with ticks_path.open("r", encoding="utf-8") as fp:
+                        for line in fp:
+                            line = line.strip()
+                            if not line:
+                                continue
+                            try:
+                                row = json.loads(line)
+                            except json.JSONDecodeError:
+                                continue
+                            if isinstance(row, dict) and "window_idx" in row:
+                                tokens_by_idx[int(row["window_idx"])] = str(row.get("action_token", ""))
+                except OSError:
+                    pass
+
+                def _apply_tokens() -> None:
+                    if not self.winfo_exists() or seq != self._selection_seq:
+                        return
+                    self._current_tokens_by_idx = tokens_by_idx
+                    if self._current_frames:
+                        cur_idx = int(round(float(self.scrub_slider.get())))
+                        self._load_preview_frame_index(cur_idx)
+
+                self.ctx.post_ui(_apply_tokens)
+
+            threading.Thread(target=_load_tokens_worker, name="EchoSightTokenPreview", daemon=True).start()
 
     def _open_selected(self) -> None:
         sess = self._selected_session()
@@ -770,6 +819,17 @@ class RecorderTab(ctk.CTkFrame):
         sess = self._selected_session()
         if sess is None:
             return
+        active_dir = self.ctx.recorder.last_session_dir
+        if (
+            self.ctx.recorder.is_recording
+            and active_dir is not None
+            and sess.session_dir.resolve() == active_dir.resolve()
+        ):
+            messagebox.showwarning(
+                "Active Session",
+                "Cannot delete a session while it is actively being recorded. Stop recording first.",
+            )
+            return
         if messagebox.askyesno(
             "Delete Session",
             f"Permanently delete recorded session?\n\n{sess.session_dir}\n({sess.size_mb:.1f} MB)",
@@ -777,9 +837,9 @@ class RecorderTab(ctk.CTkFrame):
             try:
                 shutil.rmtree(sess.session_dir)
                 self.ctx.log(f"[HUB] Deleted session: {sess.session_dir}")
+                self._clear_preview_state()
+                self.preview_meta_lbl.configure(text="No session selected")
                 self.refresh_sessions()
                 self.ctx.refresh_disk()
-                self.preview_img_lbl.configure(image=None, text="Select a session\nto inspect")
-                self.preview_meta_lbl.configure(text="No session selected")
             except Exception as exc:
                 messagebox.showerror("Delete Failed", str(exc))

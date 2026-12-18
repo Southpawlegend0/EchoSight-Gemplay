@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import queue
 import threading
 import time
@@ -11,6 +12,10 @@ from typing import Any
 import cv2
 import numpy as np
 
+logger = logging.getLogger(__name__)
+
+_MAX_STORED_ERRORS = 50
+
 
 class AsyncFrameWriter:
     """Writes BGR NumPy frames to JPEG files on a background thread without stalling capture."""
@@ -18,19 +23,22 @@ class AsyncFrameWriter:
     def __init__(
         self,
         jpeg_quality: int = 90,
-        max_queue_size: int = 64,
+        max_queue_size: int = 24,
         target_size: tuple[int, int] | None = None,
     ) -> None:
-        self.jpeg_quality = int(jpeg_quality)
+        self.jpeg_quality = max(1, min(100, int(jpeg_quality)))
         self.target_size = target_size
         self._queue: queue.Queue[tuple[Path, np.ndarray] | None] = queue.Queue(
-            maxsize=max_queue_size
+            maxsize=max(1, int(max_queue_size))
         )
+        self._stop_event = threading.Event()
+        self._err_lock = threading.Lock()
         self._thread: threading.Thread | None = None
         self._written = 0
         self._dropped = 0
         self._bytes_written = 0
         self._errors: list[str] = []
+        self._error_count = 0
 
     @property
     def written_count(self) -> int:
@@ -45,18 +53,34 @@ class AsyncFrameWriter:
         return self._bytes_written
 
     @property
+    def error_count(self) -> int:
+        with self._err_lock:
+            return self._error_count
+
+    @property
     def errors(self) -> tuple[str, ...]:
-        return tuple(self._errors)
+        with self._err_lock:
+            return tuple(self._errors)
+
+    def _record_error(self, msg: str) -> None:
+        with self._err_lock:
+            self._error_count += 1
+            if len(self._errors) < _MAX_STORED_ERRORS:
+                self._errors.append(msg)
 
     def start(self) -> None:
         if self._thread is not None and self._thread.is_alive():
             return
+        self._stop_event.clear()
         self._thread = threading.Thread(
-            target=self._worker, name="LumineFrameWriter", daemon=True
+            target=self._worker, name="EchoSightFrameWriter", daemon=True
         )
         self._thread.start()
 
     def enqueue(self, path: Path, frame_bgr: np.ndarray) -> bool:
+        if self._stop_event.is_set():
+            self._dropped += 1
+            return False
         try:
             self._queue.put_nowait((path, frame_bgr))
             return True
@@ -67,14 +91,26 @@ class AsyncFrameWriter:
     def stop(self, timeout: float = 10.0) -> None:
         if self._thread is None:
             return
-        self._queue.put(None)
+        self._stop_event.set()
+        try:
+            self._queue.put(None, timeout=1.0)
+        except queue.Full:
+            logger.warning("AsyncFrameWriter queue full on stop; signaling worker via stop_event.")
         self._thread.join(timeout=timeout)
-        self._thread = None
+        if self._thread.is_alive():
+            logger.warning("AsyncFrameWriter thread did not finish within %.1fs timeout.", timeout)
+        else:
+            self._thread = None
 
     def _worker(self) -> None:
         encode_params = [int(cv2.IMWRITE_JPEG_QUALITY), self.jpeg_quality]
         while True:
-            item = self._queue.get()
+            try:
+                item = self._queue.get(timeout=0.1)
+            except queue.Empty:
+                if self._stop_event.is_set():
+                    break
+                continue
             if item is None:
                 self._queue.task_done()
                 break
@@ -85,17 +121,17 @@ class AsyncFrameWriter:
                     tw, th = self.target_size
                     if frame.shape[1] != tw or frame.shape[0] != th:
                         frame = cv2.resize(frame, (tw, th), interpolation=cv2.INTER_AREA)
-                ok = cv2.imwrite(str(path), frame, encode_params)
+                # Use imencode + write_bytes so non-ASCII Windows paths work reliably
+                ok, encoded = cv2.imencode(".jpg", frame, encode_params)
                 if ok:
+                    raw_bytes = encoded.tobytes()
+                    path.write_bytes(raw_bytes)
                     self._written += 1
-                    try:
-                        self._bytes_written += path.stat().st_size
-                    except OSError:
-                        pass
+                    self._bytes_written += len(raw_bytes)
                 else:
-                    self._errors.append(f"cv2.imwrite returned False for {path}")
+                    self._record_error(f"cv2.imencode returned False for {path}")
             except Exception as exc:  # pragma: no cover
-                self._errors.append(f"Failed writing {path}: {exc}")
+                self._record_error(f"Failed writing {path}: {exc}")
             finally:
                 self._queue.task_done()
 
@@ -117,6 +153,8 @@ class ScreenCapturer:
         self._lock = threading.Lock()
         self._last_frame: np.ndarray | None = None
         self._last_frame_mono: float = 0.0
+        self._last_dxgi_ts: float | None = None
+        self._supports_timestamp: bool = True
 
     def start(self) -> None:
         if self._running:
@@ -133,6 +171,8 @@ class ScreenCapturer:
         self._running = True
         self._last_frame = None
         self._last_frame_mono = 0.0
+        self._last_dxgi_ts = None
+        self._supports_timestamp = True
         self._grab_thread = threading.Thread(
             target=self._grab_loop, name="EchoSightFrameGrabber", daemon=True
         )
@@ -141,12 +181,27 @@ class ScreenCapturer:
     def _grab_loop(self) -> None:
         while not self._stop_event.is_set() and self._camera is not None:
             try:
-                frame = self._camera.get_latest_frame()
+                dxgi_ts: float | None = None
+                if self._supports_timestamp:
+                    try:
+                        result = self._camera.get_latest_frame(with_timestamp=True)
+                        if isinstance(result, tuple) and len(result) == 2:
+                            frame, raw_ts = result
+                            dxgi_ts = float(raw_ts) if raw_ts is not None else None
+                        else:
+                            frame = result
+                    except TypeError:
+                        self._supports_timestamp = False
+                        frame = self._camera.get_latest_frame()
+                else:
+                    frame = self._camera.get_latest_frame()
+
                 if frame is not None:
                     now = time.perf_counter()
                     with self._lock:
                         self._last_frame = frame
                         self._last_frame_mono = now
+                        self._last_dxgi_ts = dxgi_ts
             except Exception:
                 if self._stop_event.is_set():
                     break
@@ -156,6 +211,11 @@ class ScreenCapturer:
         """Return (latest_frame_bgr, monotonic_timestamp) immediately without blocking."""
         with self._lock:
             return self._last_frame, self._last_frame_mono
+
+    def peek_latest_frame_with_dxgi(self) -> tuple[np.ndarray | None, float, float | None]:
+        """Return (latest_frame_bgr, monotonic_timestamp, dxgi_timestamp_or_None)."""
+        with self._lock:
+            return self._last_frame, self._last_frame_mono, self._last_dxgi_ts
 
     def get_latest_frame(self) -> np.ndarray | None:
         """Return the latest captured frame (waits briefly on cold start for first frame)."""
@@ -177,15 +237,24 @@ class ScreenCapturer:
                 if self._running:
                     self._camera.stop()
             finally:
+                thread_alive = False
                 if self._grab_thread is not None:
                     self._grab_thread.join(timeout=1.5)
-                    self._grab_thread = None
-                try:
-                    self._camera.release()
-                except Exception:
-                    pass
+                    thread_alive = self._grab_thread.is_alive()
+                    if not thread_alive:
+                        self._grab_thread = None
+                if not thread_alive:
+                    try:
+                        self._camera.release()
+                    except Exception:
+                        pass
+                else:
+                    logger.warning(
+                        "ScreenCapturer grab thread did not exit before timeout; skipping camera.release() to avoid COM race."
+                    )
                 self._camera = None
                 self._running = False
                 with self._lock:
                     self._last_frame = None
                     self._last_frame_mono = 0.0
+                    self._last_dxgi_ts = None

@@ -1,7 +1,7 @@
-"""CLI wrapper for the canonical Lumine passive recorder service.
+"""CLI wrapper for the canonical EchoSight passive recorder service.
 
 Usage:
-    python -m echosight.recorder --game schedule_i
+    python -m echosight.recorder --game Palworld
 """
 
 from __future__ import annotations
@@ -12,6 +12,7 @@ import time
 from pathlib import Path
 
 from echosight.config import DEFAULT_AUDIO_DEVICE, PROTECTED_TITLES_WARNING, CaptureConfig
+from echosight.safety_guard import check_game_name_safety, scan_for_protected_activity
 from echosight.services.recorder_service import RecorderService
 from echosight.win32_input import HotkeyWatcher, enable_dpi_awareness
 
@@ -32,6 +33,16 @@ def run_recorder(
     print(f"Audio source  : {cfg.audio_device_name} ({cfg.audio_channel_mode})")
     print("Controls      : [F9] Start / Stop session  |  [F10] Emergency Stop & Exit")
     print()
+
+    name_hit = check_game_name_safety(game)
+    active_hits = scan_for_protected_activity()
+    if name_hit is not None or active_hits:
+        print("[SAFETY GUARD] Protected online game or active anti-cheat detected — refusing to record:")
+        if name_hit is not None:
+            print(f"  - {name_hit.detail}")
+        for hit in active_hits:
+            print(f"  - {hit.detail}")
+        return
 
     service = RecorderService(on_log=print)
     hotkeys = HotkeyWatcher(toggle_vk=cfg.toggle_hotkey_vk, kill_vk=cfg.kill_hotkey_vk)
@@ -65,7 +76,7 @@ def run_recorder(
 def build_arg_parser() -> argparse.ArgumentParser:
     defaults = CaptureConfig()
     parser = argparse.ArgumentParser(
-        description="Lumine 5 Hz visual / 200 ms WASAPI audio / 30 Hz input passive recorder."
+        description="EchoSight 5 Hz visual / 200 ms WASAPI audio / 30 Hz input passive recorder."
     )
     parser.add_argument("--game", required=True, help="Single-player offline game tag (e.g. Palworld)")
     parser.add_argument(

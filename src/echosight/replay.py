@@ -1,7 +1,7 @@
 """CLI wrapper for the canonical 1:1 SendInput replay service.
 
 Usage:
-    python -m echosight.replay --session D:\\LumineData\\raw\\schedule_i\\20261216_190000 --countdown 5
+    python -m echosight.replay --session D:\\EchoSightData\\raw\\Palworld\\2026-12-18_palworld_exploration_01 --countdown 5
 """
 
 from __future__ import annotations
@@ -11,6 +11,7 @@ import sys
 from pathlib import Path
 
 from echosight.config import PROTECTED_TITLES_WARNING, CaptureConfig
+from echosight.safety_guard import scan_for_protected_activity
 from echosight.services.replay_service import ReplayService, load_replay_subticks
 from echosight.win32_input import enable_dpi_awareness
 
@@ -29,6 +30,12 @@ def run_replay(
     print("=" * 76)
     print(PROTECTED_TITLES_WARNING)
     print("=" * 76)
+    active_hits = scan_for_protected_activity()
+    if active_hits:
+        print("[SAFETY GUARD] Protected online game or active anti-cheat detected — refusing to replay:")
+        for hit in active_hits:
+            print(f"  - {hit.detail}")
+        return
     service = ReplayService(on_log=print)
     service.start(
         session_dir=session_dir,
@@ -48,7 +55,7 @@ def run_replay(
 
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Lumine 1:1 SendInput replay harness (hardware scan codes + relative mouse)."
+        description="EchoSight 1:1 SendInput replay harness (hardware scan codes + relative mouse)."
     )
     parser.add_argument("--session", type=Path, required=True)
     parser.add_argument("--countdown", type=float, default=5.0)

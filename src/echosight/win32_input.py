@@ -8,11 +8,17 @@ from __future__ import annotations
 
 import atexit
 import ctypes
+import itertools
+import logging
+import signal
+import sys
 import threading
 import time
+from collections.abc import Iterable, Sequence
 from ctypes import wintypes
 from dataclasses import dataclass
-from typing import Iterable, Sequence
+
+logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
 # Win32 Constants & Key / Scan-Code Tables
@@ -23,6 +29,8 @@ WHEEL_DELTA = 120
 # Raw Input constants
 WM_INPUT = 0x00FF
 WM_DESTROY = 0x0002
+WM_APP = 0x8000
+_WM_STOP_LOOP = WM_APP + 1
 RID_INPUT = 0x10000003
 RIM_TYPEMOUSE = 0
 RIDEV_INPUTSINK = 0x00000100
@@ -69,6 +77,14 @@ SWP_NOMOVE = 0x0002
 SWP_NOACTIVATE = 0x0010
 SWP_FRAMECHANGED = 0x0020
 SWP_SHOWWINDOW = 0x0040
+
+SM_XVIRTUALSCREEN = 76
+SM_YVIRTUALSCREEN = 77
+SM_CXVIRTUALSCREEN = 78
+SM_CYVIRTUALSCREEN = 79
+
+# Process-wide lock serializing live hardware probes (HealthTab) vs RecorderService start
+CAPTURE_PROBE_LOCK = threading.Lock()
 
 # Global hotkey virtual-key codes (never recorded as gameplay inputs)
 VK_F9 = 0x78
@@ -312,6 +328,16 @@ class INPUT(ctypes.Structure):
 
 user32 = ctypes.WinDLL("user32", use_last_error=True)
 kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+try:
+    dwmapi = ctypes.WinDLL("dwmapi", use_last_error=True)
+except OSError:
+    dwmapi = None  # type: ignore[assignment]
+try:
+    shcore = ctypes.WinDLL("shcore", use_last_error=True)
+except OSError:
+    shcore = None  # type: ignore[assignment]
+
+HANDLER_ROUTINE = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.DWORD)
 
 user32.GetAsyncKeyState.argtypes = [ctypes.c_int]
 user32.GetAsyncKeyState.restype = wintypes.SHORT
@@ -362,6 +388,9 @@ user32.CreateWindowExW.restype = wintypes.HWND
 user32.RegisterClassExW.argtypes = [ctypes.POINTER(WNDCLASSEXW)]
 user32.RegisterClassExW.restype = wintypes.ATOM
 
+user32.UnregisterClassW.argtypes = [wintypes.LPCWSTR, wintypes.HINSTANCE]
+user32.UnregisterClassW.restype = wintypes.BOOL
+
 user32.DestroyWindow.argtypes = [wintypes.HWND]
 user32.DestroyWindow.restype = wintypes.BOOL
 
@@ -390,8 +419,66 @@ user32.DispatchMessageW.restype = LRESULT
 user32.PostQuitMessage.argtypes = [ctypes.c_int]
 user32.PostQuitMessage.restype = None
 
+if hasattr(user32, "SetProcessDpiAwarenessContext"):
+    user32.SetProcessDpiAwarenessContext.argtypes = [ctypes.c_void_p]
+    user32.SetProcessDpiAwarenessContext.restype = wintypes.BOOL
+
+if hasattr(user32, "GetDpiForSystem"):
+    user32.GetDpiForSystem.argtypes = []
+    user32.GetDpiForSystem.restype = wintypes.UINT
+
+user32.SystemParametersInfoW.argtypes = [
+    wintypes.UINT,
+    wintypes.UINT,
+    ctypes.c_void_p,
+    wintypes.UINT,
+]
+user32.SystemParametersInfoW.restype = wintypes.BOOL
+
+user32.GetParent.argtypes = [wintypes.HWND]
+user32.GetParent.restype = wintypes.HWND
+
+user32.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
+user32.GetWindowLongW.restype = wintypes.LONG
+
+user32.SetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int, wintypes.LONG]
+user32.SetWindowLongW.restype = wintypes.LONG
+
+user32.SetWindowPos.argtypes = [
+    wintypes.HWND,
+    wintypes.HWND,
+    ctypes.c_int,
+    ctypes.c_int,
+    ctypes.c_int,
+    ctypes.c_int,
+    wintypes.UINT,
+]
+user32.SetWindowPos.restype = wintypes.BOOL
+
+user32.SetWindowDisplayAffinity.argtypes = [wintypes.HWND, wintypes.DWORD]
+user32.SetWindowDisplayAffinity.restype = wintypes.BOOL
+
+user32.GetSystemMetrics.argtypes = [ctypes.c_int]
+user32.GetSystemMetrics.restype = ctypes.c_int
+
 kernel32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
 kernel32.GetModuleHandleW.restype = wintypes.HMODULE
+
+kernel32.SetConsoleCtrlHandler.argtypes = [HANDLER_ROUTINE, wintypes.BOOL]
+kernel32.SetConsoleCtrlHandler.restype = wintypes.BOOL
+
+if dwmapi is not None and hasattr(dwmapi, "DwmSetWindowAttribute"):
+    dwmapi.DwmSetWindowAttribute.argtypes = [
+        wintypes.HWND,
+        wintypes.DWORD,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+    ]
+    dwmapi.DwmSetWindowAttribute.restype = ctypes.c_long
+
+if shcore is not None and hasattr(shcore, "SetProcessDpiAwareness"):
+    shcore.SetProcessDpiAwareness.argtypes = [ctypes.c_int]
+    shcore.SetProcessDpiAwareness.restype = ctypes.c_long
 
 
 # ---------------------------------------------------------------------------
@@ -403,14 +490,39 @@ def enable_dpi_awareness() -> None:
     """Enable Per-Monitor V2 DPI awareness so UI and display metrics are razor-sharp."""
     try:
         # DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = -4
-        user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
-        return
+        if user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4)):
+            return
     except Exception:
         pass
     try:
-        ctypes.windll.shcore.SetProcessDpiAwareness(2)
+        if shcore is not None:
+            shcore.SetProcessDpiAwareness(2)
     except Exception:
         pass
+
+
+def get_virtual_screen_bounds() -> tuple[int, int, int, int]:
+    """Return (x, y, width, height) of the full Windows virtual desktop across all monitors."""
+    try:
+        vx = int(user32.GetSystemMetrics(SM_XVIRTUALSCREEN))
+        vy = int(user32.GetSystemMetrics(SM_YVIRTUALSCREEN))
+        vw = int(user32.GetSystemMetrics(SM_CXVIRTUALSCREEN))
+        vh = int(user32.GetSystemMetrics(SM_CYVIRTUALSCREEN))
+        if vw > 0 and vh > 0:
+            return vx, vy, vw, vh
+    except Exception:
+        pass
+    return 0, 0, 1920, 1080
+
+
+def is_capture_exclusion_supported() -> bool:
+    """Return True if the host OS supports WDA_EXCLUDEFROMCAPTURE (Windows 10 build 19041+)."""
+    if sys.platform != "win32":
+        return False
+    try:
+        return int(sys.getwindowsversion().build) >= 19041
+    except Exception:
+        return False
 
 
 def get_display_scaling_percent() -> int:
@@ -444,9 +556,10 @@ def _resolve_top_hwnd(hwnd: int) -> int:
 
 def apply_dark_title_bar(hwnd: int) -> None:
     """Enable Windows 11 / Win10 immersive dark mode title bar on a Tk top-level window."""
+    if dwmapi is None:
+        return
     try:
         top_hwnd = _resolve_top_hwnd(hwnd)
-        dwmapi = ctypes.windll.dwmapi
         value = ctypes.c_int(1)
         dwmapi.DwmSetWindowAttribute(
             wintypes.HWND(top_hwnd),
@@ -475,8 +588,13 @@ def keep_window_topmost(hwnd: int) -> None:
         pass
 
 
-def set_window_click_through(hwnd: int, click_through: bool, exclude_from_capture: bool = True) -> None:
-    """Configure a borderless Tk Toplevel as a click-through, capture-excluded desktop HUD."""
+def set_window_click_through(hwnd: int, click_through: bool, exclude_from_capture: bool = True) -> bool:
+    """Configure a borderless Tk Toplevel as a click-through, capture-excluded desktop HUD.
+
+    Returns True when capture exclusion succeeded (or was not requested), False if
+    SetWindowDisplayAffinity failed or the OS build does not support WDA_EXCLUDEFROMCAPTURE.
+    """
+    excluded_ok = not exclude_from_capture
     try:
         top_hwnd = _resolve_top_hwnd(hwnd)
         style = user32.GetWindowLongW(wintypes.HWND(top_hwnd), GWL_EXSTYLE)
@@ -496,11 +614,25 @@ def set_window_click_through(hwnd: int, click_through: bool, exclude_from_captur
             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW,
         )
         if exclude_from_capture:
-            user32.SetWindowDisplayAffinity(
+            if not is_capture_exclusion_supported():
+                logger.warning(
+                    "WDA_EXCLUDEFROMCAPTURE requires Windows 10 2004 (build 19041+); overlay may appear in frames."
+                )
+                return False
+            res = user32.SetWindowDisplayAffinity(
                 wintypes.HWND(top_hwnd), wintypes.DWORD(WDA_EXCLUDEFROMCAPTURE)
             )
-    except Exception:
-        pass
+            excluded_ok = bool(res)
+            if not excluded_ok:
+                err = ctypes.get_last_error()
+                logger.warning(
+                    "SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE) failed (err=%s); overlay may appear in captures.",
+                    err,
+                )
+    except Exception as exc:
+        logger.warning("set_window_click_through failed: %s", exc)
+        return False
+    return excluded_ok
 
 
 def play_chime(kind: str) -> None:
@@ -518,10 +650,16 @@ def play_chime(kind: str) -> None:
                 winsound.Beep(360, 90)
                 time.sleep(0.05)
                 winsound.Beep(300, 120)
+            elif kind == "alert":
+                winsound.Beep(980, 110)
+                time.sleep(0.05)
+                winsound.Beep(740, 140)
+                time.sleep(0.05)
+                winsound.Beep(980, 160)
         except Exception:
             pass
 
-    threading.Thread(target=_beep, name="LumineChime", daemon=True).start()
+    threading.Thread(target=_beep, name="EchoSightChime", daemon=True).start()
 
 
 # ---------------------------------------------------------------------------
@@ -586,6 +724,28 @@ class HotkeyWatcher:
         self._prev_kill = cur_kill
         return toggle_edge, cur_kill
 
+    def poll_idle(self) -> tuple[bool, bool]:
+        """Return (toggle_pressed_edge, kill_pressed_edge) for idle polling without log flooding."""
+        now = time.perf_counter()
+        cur_toggle = is_vk_down(self.toggle_vk)
+        cur_kill = is_vk_down(self.kill_vk)
+
+        toggle_edge = (
+            cur_toggle
+            and not self._prev_toggle
+            and (now - self._last_toggle_t) >= self.debounce_s
+        )
+        if toggle_edge:
+            self._last_toggle_t = now
+
+        kill_edge = cur_kill and not self._prev_kill
+        if kill_edge:
+            self._last_kill_t = now
+
+        self._prev_toggle = cur_toggle
+        self._prev_kill = cur_kill
+        return toggle_edge, kill_edge
+
 
 # ---------------------------------------------------------------------------
 # Raw Mouse Listener (WM_INPUT on a hidden HWND_MESSAGE window)
@@ -594,6 +754,7 @@ class HotkeyWatcher:
 
 _RAW_MOUSE_LOCK = threading.Lock()
 _RAW_MOUSE_ACTIVE_COUNT = 0
+_RAW_MOUSE_CLASS_COUNTER = itertools.count(1)
 
 
 class RawMouseListener:
@@ -631,14 +792,21 @@ class RawMouseListener:
         self._ready.clear()
         self._error = None
         self._thread = threading.Thread(
-            target=self._run_message_loop, name="LumineRawMouse", daemon=True
+            target=self._run_message_loop, name="EchoSightRawMouse", daemon=True
         )
         self._thread.start()
         if not self._ready.wait(timeout=5.0):
-            self._release_slot()
+            # Only release slot if thread already exited; otherwise stop() will clean up safely
+            if self._thread is None or not self._thread.is_alive():
+                self._release_slot()
             raise TimeoutError("Timed out starting Win32 RawMouseListener window.")
         if self._error is not None:
-            self._release_slot()
+            if self._thread is not None:
+                self._thread.join(timeout=2.0)
+                if not self._thread.is_alive():
+                    self._thread = None
+            if self._thread is None:
+                self._release_slot()
             raise self._error
 
     def _release_slot(self) -> None:
@@ -651,12 +819,18 @@ class RawMouseListener:
     def stop(self) -> None:
         hwnd = self._hwnd
         if hwnd:
-            user32.PostMessageW(hwnd, WM_DESTROY, 0, 0)
+            user32.PostMessageW(hwnd, _WM_STOP_LOOP, 0, 0)
+        still_alive = False
         if self._thread is not None:
-            self._thread.join(timeout=2.0)
-            self._thread = None
-        self._hwnd = None
-        self._release_slot()
+            self._thread.join(timeout=3.0)
+            still_alive = self._thread.is_alive()
+            if not still_alive:
+                self._thread = None
+        if not still_alive:
+            self._hwnd = None
+            self._release_slot()
+        else:
+            logger.warning("RawMouseListener thread did not exit within timeout; retaining active slot.")
 
     def reset_deltas(self) -> None:
         with self._lock:
@@ -677,75 +851,87 @@ class RawMouseListener:
 
     def _run_message_loop(self) -> None:
         hinstance = kernel32.GetModuleHandleW(None)
-        class_name = f"LumineRawMouseWnd_{id(self)}"
+        seq = next(_RAW_MOUSE_CLASS_COUNTER)
+        class_name = f"EchoSightRawMouseWnd_{id(self)}_{seq}_{time.monotonic_ns()}"
+        class_registered = False
+        raw_registered = False
+        hwnd: int | None = None
 
-        def wndproc(hwnd: int, msg: int, wparam: int, lparam: int) -> int:
+        def wndproc(hwnd_arg: int, msg: int, wparam: int, lparam: int) -> int:
             if msg == WM_INPUT:
                 self._handle_wm_input(lparam)
                 return 0
-            if msg == WM_DESTROY:
+            if msg == _WM_STOP_LOOP or msg == WM_DESTROY:
                 user32.PostQuitMessage(0)
                 return 0
-            return user32.DefWindowProcW(hwnd, msg, wparam, lparam)
+            return user32.DefWindowProcW(hwnd_arg, msg, wparam, lparam)
 
         self._wndproc_ref = WNDPROC(wndproc)
 
-        wc = WNDCLASSEXW()
-        wc.cbSize = ctypes.sizeof(WNDCLASSEXW)
-        wc.lpfnWndProc = self._wndproc_ref
-        wc.hInstance = hinstance
-        wc.lpszClassName = class_name
+        try:
+            wc = WNDCLASSEXW()
+            wc.cbSize = ctypes.sizeof(WNDCLASSEXW)
+            wc.lpfnWndProc = self._wndproc_ref
+            wc.hInstance = hinstance
+            wc.lpszClassName = class_name
 
-        if not user32.RegisterClassExW(ctypes.byref(wc)):
-            err = ctypes.get_last_error()
-            if err != 1410:
+            if not user32.RegisterClassExW(ctypes.byref(wc)):
+                err = ctypes.get_last_error()
                 self._error = OSError(f"RegisterClassExW failed with error {err}")
                 self._ready.set()
                 return
+            class_registered = True
 
-        hwnd_message = ctypes.c_void_p(-3)
-        hwnd = user32.CreateWindowExW(
-            0, class_name, "LumineRawMouse", 0, 0, 0, 0, 0, hwnd_message, None, hinstance, None
-        )
-        if not hwnd:
-            err = ctypes.get_last_error()
-            self._error = OSError(f"CreateWindowExW failed with error {err}")
+            hwnd_message = ctypes.c_void_p(-3)
+            hwnd = user32.CreateWindowExW(
+                0, class_name, "EchoSightRawMouse", 0, 0, 0, 0, 0, hwnd_message, None, hinstance, None
+            )
+            if not hwnd:
+                err = ctypes.get_last_error()
+                self._error = OSError(f"CreateWindowExW failed with error {err}")
+                self._ready.set()
+                return
+
+            rid = RAWINPUTDEVICE(
+                usUsagePage=HID_USAGE_PAGE_GENERIC,
+                usUsage=HID_USAGE_GENERIC_MOUSE,
+                dwFlags=RIDEV_INPUTSINK,
+                hwndTarget=hwnd,
+            )
+            if not user32.RegisterRawInputDevices(
+                ctypes.byref(rid), 1, ctypes.sizeof(RAWINPUTDEVICE)
+            ):
+                err = ctypes.get_last_error()
+                self._error = OSError(f"RegisterRawInputDevices failed with error {err}")
+                self._ready.set()
+                return
+            raw_registered = True
+
+            self._hwnd = hwnd
             self._ready.set()
-            return
 
-        rid = RAWINPUTDEVICE(
-            usUsagePage=HID_USAGE_PAGE_GENERIC,
-            usUsage=HID_USAGE_GENERIC_MOUSE,
-            dwFlags=RIDEV_INPUTSINK,
-            hwndTarget=hwnd,
-        )
-        if not user32.RegisterRawInputDevices(
-            ctypes.byref(rid), 1, ctypes.sizeof(RAWINPUTDEVICE)
-        ):
-            err = ctypes.get_last_error()
-            user32.DestroyWindow(hwnd)
-            self._error = OSError(f"RegisterRawInputDevices failed with error {err}")
-            self._ready.set()
-            return
-
-        self._hwnd = hwnd
-        self._ready.set()
-
-        msg = wintypes.MSG()
-        while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
-            user32.TranslateMessage(ctypes.byref(msg))
-            user32.DispatchMessageW(ctypes.byref(msg))
-
-        rid_remove = RAWINPUTDEVICE(
-            usUsagePage=HID_USAGE_PAGE_GENERIC,
-            usUsage=HID_USAGE_GENERIC_MOUSE,
-            dwFlags=RIDEV_REMOVE,
-            hwndTarget=None,
-        )
-        user32.RegisterRawInputDevices(
-            ctypes.byref(rid_remove), 1, ctypes.sizeof(RAWINPUTDEVICE)
-        )
-        user32.DestroyWindow(hwnd)
+            msg = wintypes.MSG()
+            while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+                user32.TranslateMessage(ctypes.byref(msg))
+                user32.DispatchMessageW(ctypes.byref(msg))
+        finally:
+            if raw_registered:
+                rid_remove = RAWINPUTDEVICE(
+                    usUsagePage=HID_USAGE_PAGE_GENERIC,
+                    usUsage=HID_USAGE_GENERIC_MOUSE,
+                    dwFlags=RIDEV_REMOVE,
+                    hwndTarget=None,
+                )
+                user32.RegisterRawInputDevices(
+                    ctypes.byref(rid_remove), 1, ctypes.sizeof(RAWINPUTDEVICE)
+                )
+            if hwnd:
+                user32.DestroyWindow(hwnd)
+            self._hwnd = None
+            if class_registered:
+                user32.UnregisterClassW(class_name, hinstance)
+            # Only release the WNDPROC trampoline AFTER DestroyWindow + UnregisterClassW complete
+            self._wndproc_ref = None
 
     def _handle_wm_input(self, lparam: int) -> None:
         size = wintypes.UINT(0)
@@ -754,20 +940,23 @@ class RawMouseListener:
             ctypes.c_void_p(lparam), RID_INPUT, None, ctypes.byref(size), header_size
         ) != 0:
             return
-        if size.value == 0:
+        if size.value < header_size:
             return
 
         buf = ctypes.create_string_buffer(size.value)
         written = user32.GetRawInputData(
             ctypes.c_void_p(lparam), RID_INPUT, buf, ctypes.byref(size), header_size
         )
-        if written == 0 or written == 0xFFFFFFFF:
+        if written == 0xFFFFFFFF or written < header_size:
+            return
+
+        header = ctypes.cast(buf, ctypes.POINTER(RAWINPUTHEADER)).contents
+        if header.dwType != RIM_TYPEMOUSE:
+            return
+        if written < ctypes.sizeof(RAWINPUT_MOUSE_PACKET):
             return
 
         packet = ctypes.cast(buf, ctypes.POINTER(RAWINPUT_MOUSE_PACKET)).contents
-        if packet.header.dwType != RIM_TYPEMOUSE:
-            return
-
         mouse = packet.mouse
         dx = 0
         dy = 0
@@ -844,10 +1033,11 @@ _ACTIVE_INJECTORS: set[InputInjector] = set()
 
 
 class InputInjector:
-    """User-mode SendInput dispatcher with state tracking, atexit safety, and release_all()."""
+    """User-mode SendInput dispatcher with thread-safe state tracking, partial-send recovery, and atexit safety."""
 
     def __init__(self, dry_run: bool = False) -> None:
         self.dry_run = dry_run
+        self._lock = threading.Lock()
         self._held: set[str] = set()
         self.last_dispatch_shortfall: int = 0
         with _INJECTOR_REGISTRY_LOCK:
@@ -855,7 +1045,8 @@ class InputInjector:
 
     @property
     def held_keys(self) -> frozenset[str]:
-        return frozenset(self._held)
+        with self._lock:
+            return frozenset(self._held)
 
     def apply_tick(
         self,
@@ -864,55 +1055,85 @@ class InputInjector:
         dz_notches: int,
         target_keys: Iterable[str],
     ) -> int:
-        desired = {k for k in target_keys if k in KEY_BY_NAME}
-        to_release = self._held - desired
-        to_press = desired - self._held
+        with self._lock:
+            desired = {k for k in target_keys if k in KEY_BY_NAME}
+            to_release = self._held - desired
+            to_press = desired - self._held
 
-        events: list[INPUT] = []
-        if dx != 0 or dy != 0 or dz_notches != 0:
-            events.append(_build_mouse_move_input(dx, dy, dz_notches))
+            # Each entry: (INPUT, key_name_or_None, is_key_up)
+            staged: list[tuple[INPUT, str | None, bool]] = []
+            if dx != 0 or dy != 0 or dz_notches != 0:
+                staged.append((_build_mouse_move_input(dx, dy, dz_notches), None, False))
 
-        for name in sorted(to_release):
-            spec = KEY_BY_NAME[name]
-            events.append(
-                _build_mouse_button_input(spec, key_up=True)
-                if spec.is_mouse
-                else _build_key_input(spec, key_up=True)
-            )
+            for name in sorted(to_release):
+                spec = KEY_BY_NAME[name]
+                inp = (
+                    _build_mouse_button_input(spec, key_up=True)
+                    if spec.is_mouse
+                    else _build_key_input(spec, key_up=True)
+                )
+                staged.append((inp, name, True))
 
-        for name in sorted(to_press):
-            spec = KEY_BY_NAME[name]
-            events.append(
-                _build_mouse_button_input(spec, key_up=False)
-                if spec.is_mouse
-                else _build_key_input(spec, key_up=False)
-            )
+            for name in sorted(to_press):
+                spec = KEY_BY_NAME[name]
+                inp = (
+                    _build_mouse_button_input(spec, key_up=False)
+                    if spec.is_mouse
+                    else _build_key_input(spec, key_up=False)
+                )
+                staged.append((inp, name, False))
 
-        self._held = desired
-        if not events or self.dry_run:
-            return len(events)
+            if not staged:
+                self.last_dispatch_shortfall = 0
+                return 0
 
-        sent = self._dispatch(events)
-        self.last_dispatch_shortfall = max(0, len(events) - sent)
-        return sent
+            if self.dry_run:
+                self._held = desired
+                self.last_dispatch_shortfall = 0
+                return len(staged)
+
+            events = [item[0] for item in staged]
+            sent = max(0, min(len(events), self._dispatch(events)))
+            self.last_dispatch_shortfall = max(0, len(events) - sent)
+
+            # Only commit state transitions for events that SendInput actually accepted.
+            # Failed key-downs are NOT added; failed key-ups STAY in _held so they are retried.
+            for _inp, key_name, is_key_up in staged[:sent]:
+                if key_name is None:
+                    continue
+                if is_key_up:
+                    self._held.discard(key_name)
+                else:
+                    self._held.add(key_name)
+            return sent
 
     def release_all(self) -> int:
-        if not self._held:
-            return 0
-        events: list[INPUT] = []
-        for name in sorted(self._held):
-            spec = KEY_BY_NAME[name]
-            events.append(
-                _build_mouse_button_input(spec, key_up=True)
-                if spec.is_mouse
-                else _build_key_input(spec, key_up=True)
-            )
-        self._held.clear()
-        if self.dry_run:
-            return len(events)
-        sent = self._dispatch(events)
-        self.last_dispatch_shortfall = max(0, len(events) - sent)
-        return sent
+        with self._lock:
+            if not self._held:
+                self.last_dispatch_shortfall = 0
+                return 0
+            staged: list[tuple[INPUT, str]] = []
+            for name in sorted(self._held):
+                spec = KEY_BY_NAME[name]
+                inp = (
+                    _build_mouse_button_input(spec, key_up=True)
+                    if spec.is_mouse
+                    else _build_key_input(spec, key_up=True)
+                )
+                staged.append((inp, name))
+
+            if self.dry_run:
+                self._held.clear()
+                self.last_dispatch_shortfall = 0
+                return len(staged)
+
+            events = [item[0] for item in staged]
+            sent = max(0, min(len(events), self._dispatch(events)))
+            self.last_dispatch_shortfall = max(0, len(events) - sent)
+
+            for _inp, key_name in staged[:sent]:
+                self._held.discard(key_name)
+            return sent
 
     def close(self) -> None:
         self.release_all()
@@ -950,7 +1171,54 @@ def release_all_active_injectors(force_os_poll: bool = False) -> int:
     return total
 
 
-atexit.register(release_all_active_injectors)
+def _on_console_ctrl(_ctrl_type: int) -> bool:
+    try:
+        release_all_active_injectors()
+    except Exception:
+        pass
+    # Return False so default Windows console/signal termination continues
+    return False
+
+
+# Keep module-level reference alive so ctypes callback is never garbage-collected
+_CONSOLE_CTRL_HANDLER_REF = HANDLER_ROUTINE(_on_console_ctrl)
+
+
+def _install_process_safety_handlers() -> None:
+    atexit.register(release_all_active_injectors)
+    if sys.platform == "win32":
+        try:
+            kernel32.SetConsoleCtrlHandler(_CONSOLE_CTRL_HANDLER_REF, True)
+        except Exception:
+            pass
+    if threading.current_thread() is threading.main_thread():
+        for sig_name in ("SIGTERM", "SIGINT"):
+            sig = getattr(signal, sig_name, None)
+            if sig is None:
+                continue
+            try:
+                prev_handler = signal.getsignal(sig)
+
+                def _make_handler(previous: object, sig_num: int):
+                    def _handler(signum: int, frame: object) -> None:
+                        try:
+                            release_all_active_injectors()
+                        except Exception:
+                            pass
+                        if callable(previous):
+                            previous(signum, frame)
+                        elif previous == signal.SIG_DFL:
+                            raise SystemExit(128 + sig_num)
+
+                    return _handler
+
+                if prev_handler != signal.SIG_IGN:
+                    signal.signal(sig, _make_handler(prev_handler, int(sig)))
+            except Exception:
+                pass
+
+
+_install_process_safety_handlers()
 
 
 def sleep_until(target_monotonic: float) -> None:

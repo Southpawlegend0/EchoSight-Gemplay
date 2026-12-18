@@ -1,71 +1,206 @@
-"""Central configuration and JSON settings persistence for Lumine 12B Control Hub."""
+"""Central configuration, DPAPI secret storage, URL/slug validation, and JSON persistence."""
 
 from __future__ import annotations
 
 import base64
 import ctypes
 import json
+import logging
 import os
+import re
+import shutil
+import tempfile
 from ctypes import wintypes
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
+from urllib.parse import urlsplit, urlunsplit
+
+logger = logging.getLogger(__name__)
 
 DPAPI_PREFIX = "dpapi:"
+
+_WINDOWS_RESERVED_NAMES = frozenset(
+    {
+        "CON",
+        "PRN",
+        "AUX",
+        "NUL",
+        *(f"COM{i}" for i in range(1, 10)),
+        *(f"LPT{i}" for i in range(1, 10)),
+    }
+)
+_SLUG_SAFE_RE = re.compile(r"[^A-Za-z0-9_-]+")
+_LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 
 
 class _DATA_BLOB(ctypes.Structure):
     _fields_ = [("cbData", wintypes.DWORD), ("pbData", ctypes.POINTER(ctypes.c_char))]
 
 
+if os.name == "nt":
+    _crypt32 = ctypes.WinDLL("crypt32", use_last_error=True)
+    _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+    _crypt32.CryptProtectData.argtypes = [
+        ctypes.POINTER(_DATA_BLOB),
+        wintypes.LPCWSTR,
+        ctypes.POINTER(_DATA_BLOB),
+        wintypes.LPVOID,
+        wintypes.LPVOID,
+        wintypes.DWORD,
+        ctypes.POINTER(_DATA_BLOB),
+    ]
+    _crypt32.CryptProtectData.restype = wintypes.BOOL
+
+    _crypt32.CryptUnprotectData.argtypes = [
+        ctypes.POINTER(_DATA_BLOB),
+        ctypes.POINTER(wintypes.LPWSTR),
+        ctypes.POINTER(_DATA_BLOB),
+        wintypes.LPVOID,
+        wintypes.LPVOID,
+        wintypes.DWORD,
+        ctypes.POINTER(_DATA_BLOB),
+    ]
+    _crypt32.CryptUnprotectData.restype = wintypes.BOOL
+
+    _kernel32.LocalFree.argtypes = [wintypes.HLOCAL]
+    _kernel32.LocalFree.restype = wintypes.HLOCAL
+else:  # pragma: no cover
+    _crypt32 = None
+    _kernel32 = None
+
+
 def protect_secret(plaintext: str) -> str:
-    """Encrypt a secret string using Windows DPAPI (tied to current Windows user login)."""
+    """Encrypt a secret string using Windows DPAPI (fail-closed; never falls back to plaintext)."""
     if not plaintext:
         return ""
     if plaintext.startswith(DPAPI_PREFIX):
         return plaintext
+    if os.name != "nt" or _crypt32 is None or _kernel32 is None:
+        raise RuntimeError("DPAPI encryption is only available on Windows; refusing to save API key in plaintext.")
+
+    raw = plaintext.encode("utf-8")
+    buf = ctypes.create_string_buffer(raw, len(raw))
+    blob_in = _DATA_BLOB(len(raw), buf)
+    blob_out = _DATA_BLOB()
+    ok = _crypt32.CryptProtectData(
+        ctypes.byref(blob_in),
+        "EchoSightSecret",
+        None,
+        None,
+        None,
+        0,
+        ctypes.byref(blob_out),
+    )
+    if not ok:
+        err = ctypes.get_last_error()
+        raise RuntimeError(f"DPAPI encryption failed (err={err}); refusing to save API key in plaintext.")
     try:
-        crypt32 = ctypes.windll.crypt32
-        kernel32 = ctypes.windll.kernel32
-        raw = plaintext.encode("utf-8")
-        buf = ctypes.create_string_buffer(raw, len(raw))
-        blob_in = _DATA_BLOB(len(raw), buf)
-        blob_out = _DATA_BLOB()
-        if crypt32.CryptProtectData(
-            ctypes.byref(blob_in), "EchoSightSecret", None, None, None, 0, ctypes.byref(blob_out)
-        ):
-            try:
-                encrypted = ctypes.string_at(blob_out.pbData, blob_out.cbData)
-                return DPAPI_PREFIX + base64.b64encode(encrypted).decode("ascii")
-            finally:
-                kernel32.LocalFree(blob_out.pbData)
-    except Exception:
-        pass
-    return plaintext
+        encrypted = ctypes.string_at(blob_out.pbData, blob_out.cbData)
+        return DPAPI_PREFIX + base64.b64encode(encrypted).decode("ascii")
+    finally:
+        if blob_out.pbData:
+            _kernel32.LocalFree(ctypes.cast(blob_out.pbData, wintypes.HLOCAL))
 
 
-def unprotect_secret(stored: str) -> str:
-    """Decrypt a Windows DPAPI-protected secret string."""
+def unprotect_secret(stored: str | None) -> str:
+    """Decrypt a Windows DPAPI-protected secret string; returns '' on empty/invalid input."""
     if not stored:
         return ""
-    if not stored.startswith(DPAPI_PREFIX):
-        return stored
+    text = str(stored)
+    if not text.startswith(DPAPI_PREFIX):
+        return text
+    if os.name != "nt" or _crypt32 is None or _kernel32 is None:
+        return ""
     try:
-        crypt32 = ctypes.windll.crypt32
-        kernel32 = ctypes.windll.kernel32
-        raw = base64.b64decode(stored[len(DPAPI_PREFIX) :])
+        raw = base64.b64decode(text[len(DPAPI_PREFIX) :])
         buf = ctypes.create_string_buffer(raw, len(raw))
         blob_in = _DATA_BLOB(len(raw), buf)
         blob_out = _DATA_BLOB()
-        if crypt32.CryptUnprotectData(
-            ctypes.byref(blob_in), None, None, None, None, 0, ctypes.byref(blob_out)
+        if _crypt32.CryptUnprotectData(
+            ctypes.byref(blob_in),
+            None,
+            None,
+            None,
+            None,
+            0,
+            ctypes.byref(blob_out),
         ):
             try:
                 return ctypes.string_at(blob_out.pbData, blob_out.cbData).decode("utf-8")
             finally:
-                kernel32.LocalFree(blob_out.pbData)
-    except Exception:
+                if blob_out.pbData:
+                    _kernel32.LocalFree(ctypes.cast(blob_out.pbData, wintypes.HLOCAL))
+    except Exception as exc:
+        logger.warning("DPAPI decryption failed: %s", exc)
         return ""
     return ""
+
+
+def sanitize_slug(text: str, fallback: str = "untitled", max_len: int = 40) -> str:
+    """Produce a safe, ASCII-only Windows filesystem slug with reserved-name protection."""
+    raw = str(text or "").strip()
+    ascii_only = raw.encode("ascii", errors="ignore").decode("ascii")
+    cleaned = _SLUG_SAFE_RE.sub("_", ascii_only)
+    while "__" in cleaned:
+        cleaned = cleaned.replace("__", "_")
+    cleaned = cleaned.strip(" _.-")
+    if max_len > 0 and len(cleaned) > max_len:
+        cleaned = cleaned[:max_len].rstrip(" _.-")
+    if not cleaned:
+        cleaned = fallback
+    stem = cleaned.split(".")[0].upper()
+    if stem in _WINDOWS_RESERVED_NAMES:
+        cleaned = f"game_{cleaned}"
+        if max_len > 0 and len(cleaned) > max_len:
+            cleaned = cleaned[:max_len].rstrip(" _.-")
+    return cleaned or fallback
+
+
+def validate_endpoint_url(url: str) -> tuple[str, bool]:
+    """Validate an inference endpoint URL.
+
+    Returns (normalized_url_without_trailing_slash, is_insecure_remote_http).
+    Raises ValueError for non-http(s) schemes or missing hostnames.
+    """
+    cleaned = str(url or "").strip().rstrip("/")
+    parsed = urlsplit(cleaned)
+    scheme = parsed.scheme.lower()
+    if scheme not in ("http", "https") or not parsed.netloc or not parsed.hostname:
+        raise ValueError(f"Invalid endpoint URL {url!r}: must use http:// or https:// with a host.")
+    host = parsed.hostname.lower()
+    insecure_remote_http = scheme == "http" and host not in _LOOPBACK_HOSTS
+    return cleaned, insecure_remote_http
+
+
+def redact_url(url: str) -> str:
+    """Strip userinfo (user:pass@), query parameters, and fragments from a URL before logging."""
+    try:
+        parsed = urlsplit(str(url or "").strip())
+        if not parsed.scheme or not parsed.netloc:
+            return str(url or "")
+        host = parsed.hostname or ""
+        if ":" in host and not host.startswith("["):
+            host = f"[{host}]"
+        netloc = f"{host}:{parsed.port}" if parsed.port is not None else host
+        return urlunsplit((parsed.scheme, netloc, parsed.path, "", ""))
+    except Exception:
+        return "<invalid-url>"
+
+
+def safe_disk_usage_gb(path: Path) -> tuple[float, float] | None:
+    """Return (free_gb, total_gb) for the drive containing `path`, or None if unavailable/unready."""
+    try:
+        anchor = Path(path.drive + "\\") if path.drive else path
+        if not anchor.exists():
+            return None
+        usage = shutil.disk_usage(anchor)
+        if usage.total <= 0:
+            return None
+        return (usage.free / (1024**3), usage.total / (1024**3))
+    except OSError:
+        return None
+
 
 DEFAULT_AUDIO_DEVICE = "Windows Default Output"
 CAPTURE_RESOLUTION_PRESETS: tuple[str, ...] = (
@@ -94,9 +229,10 @@ def parse_resolution(spec: str | None) -> tuple[int, int] | None:
 
 
 def default_data_root() -> Path:
-    """Auto-select D:\\EchoSightData if Drive D: exists, otherwise ~/EchoSightData for OSS portability."""
+    """Auto-select D:\\EchoSightData if Drive D: is ready with >0 total space, else ~/EchoSightData."""
     drive_d = Path("D:\\")
-    if drive_d.exists():
+    usage = safe_disk_usage_gb(drive_d)
+    if usage is not None and usage[1] > 0.0:
         return drive_d / "EchoSightData"
     return Path.home() / "EchoSightData"
 
@@ -135,7 +271,8 @@ class CaptureConfig:
 
     # Global fail-safe hotkeys (Windows Virtual-Key codes)
     toggle_hotkey_vk: int = 0x78  # F9: Start / Stop recording or replay
-    kill_hotkey_vk: int = 0x79    # F10: Emergency kill-switch (releases all held inputs)
+    kill_hotkey_vk: int = 0x79    # F10: Emergency kill-switch (always enabled)
+    toggle_hotkey_enabled: bool = True
     audio_chimes_enabled: bool = True
 
     # Storage roots
@@ -153,7 +290,7 @@ class CaptureConfig:
 
 @dataclass
 class HubSettings:
-    """Persistent user preferences for the Lumine Control Hub GUI & Setup Wizard."""
+    """Persistent user preferences for the EchoSight Control Hub GUI & Setup Wizard."""
 
     setup_completed: bool = False
 
@@ -186,9 +323,13 @@ class HubSettings:
     audio_device_name: str = DEFAULT_AUDIO_DEVICE
     audio_channel_mode: str = "stereo"  # "stereo" | "raw"
 
-    # Hotkeys & feedback
+    # Hotkeys, safety & feedback
     global_hotkeys_enabled: bool = True
     audio_chimes_enabled: bool = True
+    online_safety_guard_enabled: bool = True
+    online_safety_auto_exit_on_anticheat: bool = True
+    online_safety_custom_blocklist: list[str] = field(default_factory=list)
+    online_safety_ignored_entries: list[str] = field(default_factory=list)
 
     # Floating HUD Overlay
     overlay_enabled: bool = True
@@ -244,11 +385,12 @@ class HubSettings:
         return CaptureConfig(
             raw_data_root=Path(self.raw_data_root),
             formatted_data_root=Path(self.formatted_data_root),
-            monitor_idx=int(self.monitor_idx),
+            monitor_idx=max(0, int(self.monitor_idx)),
             capture_resolution=self.capture_resolution or "native",
-            jpeg_quality=int(self.jpeg_quality),
+            jpeg_quality=max(1, min(100, int(self.jpeg_quality))),
             audio_device_name=self.audio_device_name or DEFAULT_AUDIO_DEVICE,
             audio_channel_mode=self.audio_channel_mode if self.audio_channel_mode in ("stereo", "raw") else "stereo",
+            toggle_hotkey_enabled=bool(self.global_hotkeys_enabled),
             audio_chimes_enabled=bool(self.audio_chimes_enabled),
         )
 
@@ -256,49 +398,159 @@ class HubSettings:
         """Return (base_url, model_name, api_key) for the currently selected provider mode."""
         if self.provider_mode == "openai_compatible":
             key = self.api_key.strip()
-            if not key and self.api_key_env_var:
-                key = os.environ.get(self.api_key_env_var, "").strip()
-            if not key:
+            env_name = self.api_key_env_var.strip()
+            if not key and env_name:
+                key = os.environ.get(env_name, "").strip()
+            if not key and (not env_name or env_name == "OPENAI_API_KEY"):
                 key = os.environ.get("OPENAI_API_KEY", "").strip()
-            return self.api_base_url.rstrip("/"), self.api_model_name.strip(), key
+            return self.api_base_url.strip().rstrip("/"), self.api_model_name.strip(), key
 
+        # Local mode: NEVER leak cloud ECHOSIGHT_API_KEY into local endpoints
         local_key = self.local_api_key.strip()
-        if not local_key and self.api_key_env_var:
-            local_key = os.environ.get(self.api_key_env_var, "").strip()
-        return self.local_endpoint_url.rstrip("/"), self.local_model_name.strip(), local_key
+        if not local_key:
+            local_key = os.environ.get("ECHOSIGHT_LOCAL_API_KEY", "").strip()
+        return self.local_endpoint_url.strip().rstrip("/"), self.local_model_name.strip(), local_key
+
+
+def _clamp_settings(settings: HubSettings) -> HubSettings:
+    defaults = HubSettings()
+    try:
+        settings.jpeg_quality = max(1, min(100, int(settings.jpeg_quality)))
+    except (TypeError, ValueError):
+        settings.jpeg_quality = defaults.jpeg_quality
+    try:
+        settings.overlay_opacity = round(max(0.20, min(1.0, float(settings.overlay_opacity))), 2)
+    except (TypeError, ValueError):
+        settings.overlay_opacity = defaults.overlay_opacity
+    try:
+        settings.monitor_idx = max(0, int(settings.monitor_idx))
+    except (TypeError, ValueError):
+        settings.monitor_idx = 0
+    if not isinstance(settings.game_presets, list) or not all(isinstance(x, str) for x in settings.game_presets):
+        settings.game_presets = list(defaults.game_presets)
+    if not isinstance(settings.tag_presets, list) or not all(isinstance(x, str) for x in settings.tag_presets):
+        settings.tag_presets = list(defaults.tag_presets)
+    if not isinstance(settings.online_safety_custom_blocklist, list) or not all(
+        isinstance(x, str) for x in settings.online_safety_custom_blocklist
+    ):
+        settings.online_safety_custom_blocklist = []
+    if not isinstance(settings.online_safety_ignored_entries, list) or not all(
+        isinstance(x, str) for x in settings.online_safety_ignored_entries
+    ):
+        settings.online_safety_ignored_entries = []
+    if settings.audio_channel_mode not in ("stereo", "raw"):
+        settings.audio_channel_mode = "stereo"
+    if settings.provider_mode not in ("local", "openai_compatible"):
+        settings.provider_mode = "local"
+    return settings
 
 
 class ConfigStore:
-    """Loads and persists HubSettings cleanly to JSON without leaking opted-out API keys."""
+    """Atomically loads and persists HubSettings to JSON without leaking opted-out API keys."""
 
     def __init__(self, path: Path | None = None) -> None:
         self.path = path or default_config_path()
+        self.last_load_warning: str | None = None
+        self._preserved_encrypted: dict[str, str] = {}
+
+    def _backup_corrupt_file(self) -> None:
+        try:
+            bak_path = self.path.with_name(f"{self.path.name}.corrupt.bak")
+            shutil.copy2(self.path, bak_path)
+            self.last_load_warning = f"Corrupt config backed up to {bak_path.name}; defaults restored."
+            logger.warning("%s", self.last_load_warning)
+        except OSError as exc:
+            logger.warning("Could not back up corrupt config %s: %s", self.path, exc)
 
     def load(self) -> HubSettings:
+        self.last_load_warning = None
+        self._preserved_encrypted = {}
         if not self.path.exists():
             return HubSettings()
         try:
             raw = json.loads(self.path.read_text(encoding="utf-8"))
-            valid_fields = {f for f in HubSettings.__dataclass_fields__}
+            if not isinstance(raw, dict):
+                self._backup_corrupt_file()
+                return HubSettings()
+
+            valid_fields = set(HubSettings.__dataclass_fields__)
             filtered = {k: v for k, v in raw.items() if k in valid_fields}
-            if "api_key" in filtered:
-                filtered["api_key"] = unprotect_secret(str(filtered["api_key"]))
-            if "local_api_key" in filtered:
-                filtered["local_api_key"] = unprotect_secret(str(filtered["local_api_key"]))
-            return HubSettings(**filtered)
-        except Exception:
+
+            for secret_field in ("api_key", "local_api_key"):
+                if secret_field in filtered:
+                    raw_val = filtered[secret_field]
+                    if raw_val is None:
+                        filtered[secret_field] = ""
+                    else:
+                        raw_str = str(raw_val)
+                        decrypted = unprotect_secret(raw_str)
+                        if raw_str.startswith(DPAPI_PREFIX) and not decrypted:
+                            self._preserved_encrypted[secret_field] = raw_str
+                            self.last_load_warning = (
+                                f"Could not decrypt stored '{secret_field}' via DPAPI "
+                                "(preserving encrypted blob until replaced)."
+                            )
+                            logger.warning("%s", self.last_load_warning)
+                        filtered[secret_field] = decrypted
+
+            return _clamp_settings(HubSettings(**filtered))
+        except Exception as exc:
+            logger.warning("Failed loading config %s: %s", self.path, exc)
+            self._backup_corrupt_file()
             return HubSettings()
 
     def save(self, settings: HubSettings) -> None:
+        _clamp_settings(settings)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         payload = asdict(settings)
+        encrypt_error: RuntimeError | None = None
+
         if not settings.store_api_key_in_config:
             payload["api_key"] = ""
             payload["local_api_key"] = ""
+            self._preserved_encrypted.clear()
         else:
-            payload["api_key"] = protect_secret(settings.api_key)
-            payload["local_api_key"] = protect_secret(settings.local_api_key)
-        self.path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+            for secret_field, plain_val in (
+                ("api_key", settings.api_key),
+                ("local_api_key", settings.local_api_key),
+            ):
+                if not plain_val and secret_field in self._preserved_encrypted:
+                    payload[secret_field] = self._preserved_encrypted[secret_field]
+                    continue
+                try:
+                    payload[secret_field] = protect_secret(plain_val)
+                    self._preserved_encrypted.pop(secret_field, None)
+                except RuntimeError as exc:
+                    # Never write plaintext on DPAPI failure
+                    payload[secret_field] = ""
+                    encrypt_error = exc
+
+        serialized = json.dumps(payload, indent=2)
+        tmp_path: Path | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                dir=str(self.path.parent),
+                prefix=f".{self.path.stem}.",
+                suffix=".tmp",
+                delete=False,
+            ) as tmp:
+                tmp_path = Path(tmp.name)
+                tmp.write(serialized)
+                tmp.flush()
+                os.fsync(tmp.fileno())
+            os.replace(tmp_path, self.path)
+            tmp_path = None
+        finally:
+            if tmp_path is not None and tmp_path.exists():
+                try:
+                    tmp_path.unlink()
+                except OSError:
+                    pass
+
+        if encrypt_error is not None:
+            raise encrypt_error
 
 
 # Single-player offline safety reminder list (from GEMINI.md / lumine-guide V2.md)

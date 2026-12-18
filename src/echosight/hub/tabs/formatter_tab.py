@@ -48,7 +48,7 @@ class FormatterTab(ctk.CTkFrame):
         ).pack(anchor="w", pady=(0, 4))
         ctk.CTkLabel(
             pad,
-            text="Streams audio directly from disk (<1 MB RAM even for multi-hour captures) with anti-alias FIR filtering, never modifying your raw recordings.",
+            text="Streams audio slices directly from disk with sample-rate-adaptive anti-alias FIR filtering, never modifying your raw recordings.",
             text_color=t.text_muted,
         ).pack(anchor="w", pady=(0, 14))
 
@@ -70,7 +70,10 @@ class FormatterTab(ctk.CTkFrame):
         ctk.CTkEntry(r3, textvariable=self.width_var, width=68).pack(side="left")
         ctk.CTkLabel(r3, text="×").pack(side="left", padx=6)
         ctk.CTkEntry(r3, textvariable=self.height_var, width=68).pack(side="left", padx=(0, 18))
-        ctk.CTkLabel(r3, text="Audio Target: 200 ms • 16 kHz Mono PCM WAV", text_color="#94a3b8").pack(side="left")
+        self.audio_target_lbl = ctk.CTkLabel(
+            r3, text="Audio Target: 200 ms • 16 kHz Mono PCM WAV", text_color=t.text_muted
+        )
+        self.audio_target_lbl.pack(side="left")
 
         self.bar = ctk.CTkFrame(
             pad, fg_color=t.bg_well, corner_radius=8, border_width=1, border_color=t.border_subtle
@@ -117,6 +120,7 @@ class FormatterTab(ctk.CTkFrame):
         self.btn_open_out.configure(fg_color=t.bg_btn_secondary, hover_color=t.bg_btn_secondary_hover)
         self.progress_bar.configure(progress_color=t.accent)
         self.progress_lbl.configure(text_color=t.text_muted)
+        self.audio_target_lbl.configure(text_color=t.text_muted)
 
     def sync_from_settings(self) -> None:
         self.src_var.set(self.ctx.settings.raw_data_root)
@@ -126,6 +130,9 @@ class FormatterTab(ctk.CTkFrame):
         chosen = filedialog.askdirectory(initialdir=var.get())
         if chosen:
             var.set(chosen)
+
+    def cancel(self) -> None:
+        self._cancel_event.set()
 
     def _cancel(self) -> None:
         self._cancel_event.set()
@@ -144,6 +151,9 @@ class FormatterTab(ctk.CTkFrame):
         except ValueError:
             messagebox.showerror("Invalid Resolution", "Width and height must be integers.")
             return
+        if w < 160 or h < 90:
+            messagebox.showerror("Invalid Resolution", "Target width must be >= 160 and height >= 90.")
+            return
 
         self._running = True
         self._cancel_event.clear()
@@ -155,7 +165,11 @@ class FormatterTab(ctk.CTkFrame):
 
         def _on_prog(idx: int, total: int, label: str) -> None:
             frac = idx / max(1, total)
-            self.after(0, lambda: self._set_progress(frac, f"[{idx}/{total}] {label}"))
+            self.ctx.post_ui(
+                lambda f=frac, txt=f"[{idx}/{total}] {label}": (
+                    self._set_progress(f, txt) if self.winfo_exists() else None
+                )
+            )
 
         def _worker() -> None:
             try:
@@ -168,20 +182,24 @@ class FormatterTab(ctk.CTkFrame):
                     on_progress=_on_prog,
                     cancel_event=self._cancel_event,
                 )
-                msg = "Cancelled" if self._cancel_event.is_set() else f"Completed: {manifest}"
+                msg = "Cancelled (previous manifest preserved)" if self._cancel_event.is_set() else f"Completed: {manifest}"
                 final_frac = 1.0 if not self._cancel_event.is_set() else 0.0
                 self.ctx.log(f"[FMT] {msg}")
-                self.after(0, lambda m=msg, f=final_frac: self._set_progress(f, m))
+                self.ctx.post_ui(
+                    lambda m=msg, f=final_frac: self._set_progress(f, m) if self.winfo_exists() else None
+                )
             except Exception as exc:
                 err_msg = f"Error: {exc}"
                 self.ctx.log(f"[ERROR] Formatter failed: {exc}")
-                self.after(0, lambda m=err_msg: self._set_progress(0.0, m))
+                self.ctx.post_ui(
+                    lambda m=err_msg: self._set_progress(0.0, m) if self.winfo_exists() else None
+                )
             finally:
                 self._running = False
                 self.ctx.telemetry.publish(TelemetrySnapshot(state="IDLE", health="OK", health_note="Ready"))
-                self.after(0, self._on_finished)
+                self.ctx.post_ui(lambda: self._on_finished() if self.winfo_exists() else None)
 
-        threading.Thread(target=_worker, name="LumineFormatter", daemon=True).start()
+        threading.Thread(target=_worker, name="EchoSightFormatter", daemon=True).start()
 
     def _set_progress(self, frac: float, text: str) -> None:
         self.progress_bar.set(frac)

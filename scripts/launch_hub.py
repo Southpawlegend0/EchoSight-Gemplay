@@ -1,4 +1,4 @@
-"""Standalone PyInstaller entry point for LumineHub.exe."""
+"""Standalone PyInstaller entry point for EchoSight.exe."""
 
 from __future__ import annotations
 

@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import os
 import threading
 import time
 import tkinter as tk
 
 import customtkinter as ctk
 
+from echosight.config import redact_url, validate_endpoint_url
 from echosight.hub.tabs.base import HubContext
 from echosight.hub.theme import ThemePalette
 from echosight.services.telemetry import TelemetrySnapshot
@@ -53,7 +55,7 @@ class AgentTab(ctk.CTkFrame):
         top_row.pack(fill="x", pady=(0, 8))
 
         ctk.CTkLabel(
-            top_row, text="GemPlay // Live Agent Runner (Milestone 5 Preview)", font=ctk.CTkFont(size=15, weight="bold")
+            top_row, text="GemPlay // Live Agent Runner (Milestone 5 Stub)", font=ctk.CTkFont(size=15, weight="bold")
         ).pack(side="left")
 
         self.reflex_badge = ctk.CTkLabel(
@@ -75,7 +77,7 @@ class AgentTab(ctk.CTkFrame):
 
         self.gemplay_switch = ctk.CTkSwitch(
             self.ctrl_row,
-            text="GemPlay Mode (Standby — M5 Preview)",
+            text="GemPlay Mode (Stub — M5 not active yet)",
             variable=self.gemplay_active_var,
             font=ctk.CTkFont(size=12, weight="bold"),
             progress_color=t.success,
@@ -88,7 +90,7 @@ class AgentTab(ctk.CTkFrame):
             text="⏸  Pause / Take Over (F10)",
             fg_color=t.danger_bg,
             hover_color="#7f1d1d",
-            text_color="#fca5a5",
+            text_color=t.danger,
             height=32,
             command=self._pause_takeover,
         )
@@ -96,7 +98,7 @@ class AgentTab(ctk.CTkFrame):
 
         self.latency_lbl = ctk.CTkLabel(
             self.ctrl_row,
-            text="RTT Latency: — ms  (target < 250 ms)",
+            text="Metadata RTT: — ms  (target < 250 ms)",
             font=ctk.CTkFont(family="Consolas", size=11),
             text_color=t.text_muted,
         )
@@ -149,18 +151,26 @@ class AgentTab(ctk.CTkFrame):
 
         bar = ctk.CTkFrame(pad, fg_color="transparent")
         bar.pack(fill="x")
-        ctk.CTkButton(bar, text="Save Provider Settings", width=175, command=self._save).pack(
-            side="left", padx=(0, 10)
+        self.btn_save = ctk.CTkButton(
+            bar,
+            text="Save Provider Settings",
+            width=175,
+            fg_color=t.accent,
+            hover_color=t.accent_hover,
+            text_color=t.accent_text,
+            command=self._save,
         )
-        ctk.CTkButton(
+        self.btn_save.pack(side="left", padx=(0, 10))
+        self.btn_ping = ctk.CTkButton(
             bar,
             text="Health Check (/v1/models)",
             width=195,
-            fg_color="#1e2638",
-            hover_color="#2b364f",
+            fg_color=t.bg_btn_secondary,
+            hover_color=t.bg_btn_secondary_hover,
             command=self._ping,
-        ).pack(side="left", padx=(0, 12))
-        self.ping_lbl = ctk.CTkLabel(bar, text="Not checked yet", text_color="#94a3b8")
+        )
+        self.btn_ping.pack(side="left", padx=(0, 12))
+        self.ping_lbl = ctk.CTkLabel(bar, text="Not checked yet", text_color=t.text_muted)
         self.ping_lbl.pack(side="left")
 
         self._render_fields()
@@ -201,7 +211,7 @@ class AgentTab(ctk.CTkFrame):
             ).grid(row=2, column=2, pady=4, sticky="w")
             ctk.CTkCheckBox(
                 inner,
-                text="Persist token/key in local user config (unchecked = session / ECHOSIGHT_API_KEY env var only)",
+                text="Persist token/key in local user config (unchecked = session / ECHOSIGHT_LOCAL_API_KEY env var only)",
                 variable=self.store_key_var,
             ).grid(row=3, column=0, columnspan=3, pady=(6, 0), sticky="w")
         else:
@@ -249,22 +259,26 @@ class AgentTab(ctk.CTkFrame):
             self._key_entry.configure(show="" if self.show_key_var.get() else "*")
 
     def _update_reflex_badge(self) -> None:
+        t = self.ctx.theme
         think = "true" if self.thinking_var.get() else "false"
         mtp = "ON" if self.mtp_var.get() else "OFF"
-        clr = "#38bdf8" if not self.thinking_var.get() else "#f59e0b"
+        clr = t.accent if not self.thinking_var.get() else t.warn
         self.reflex_badge.configure(text=f"Reflex: enable_thinking={think} • MTP {mtp}", text_color=clr)
 
     def _toggle_gemplay_mode(self) -> None:
         if self.gemplay_active_var.get():
-            self.gemplay_switch.configure(text="GemPlay Mode (Armed)")
+            if not self.ctx.check_online_safety(None):
+                self.gemplay_active_var.set(False)
+                return
+            self.gemplay_switch.configure(text="GemPlay Mode (Stub Armed — M5 preview)")
             self.ctx.telemetry.publish(
                 TelemetrySnapshot(
                     state="AGENT_LIVE",
                     health="OK",
-                    health_note="GemPlay armed",
+                    health_note="GemPlay stub armed",
                 )
             )
-            self.ctx.log("[GEMPLAY] GemPlay Mode armed (Milestone 5 closed-loop runner ready for endpoint).")
+            self.ctx.log("[GEMPLAY] GemPlay Mode stub armed (Milestone 5 closed-loop runner not active yet).")
         else:
             self._pause_takeover()
 
@@ -273,17 +287,26 @@ class AgentTab(ctk.CTkFrame):
         self.ctrl_row.configure(fg_color=t.bg_well, border_color=t.border_subtle)
         self.provider_card.configure(fg_color=t.bg_card, border_color=t.border_card)
         self.fields_box.configure(fg_color=t.bg_well, border_color=t.border_subtle)
-        self.reflex_badge.configure(fg_color=t.accent_soft_bg, text_color=t.accent)
+        self.reflex_badge.configure(fg_color=t.accent_soft_bg)
+        self._update_reflex_badge()
+        self.btn_takeover.configure(fg_color=t.danger_bg, text_color=t.danger)
+        self.btn_save.configure(fg_color=t.accent, hover_color=t.accent_hover, text_color=t.accent_text)
+        self.btn_ping.configure(fg_color=t.bg_btn_secondary, hover_color=t.bg_btn_secondary_hover)
+        self.latency_lbl.configure(text_color=t.text_muted)
+        self.ping_lbl.configure(text_color=t.text_muted)
         self.mode_seg.configure(
             selected_color="#0e7490" if t.key == "echosight" else t.accent,
             selected_hover_color=t.accent_hover,
         )
 
     def _pause_takeover(self) -> None:
+        was_active = bool(self.gemplay_active_var.get()) or self.ctx.replayer.is_running
         self.gemplay_active_var.set(False)
-        self.gemplay_switch.configure(text="GemPlay Mode (Standby — M5 Preview)")
-        self.ctx.replayer.stop()
-        released = release_all_active_injectors(force_os_poll=True)
+        self.gemplay_switch.configure(text="GemPlay Mode (Stub — M5 not active yet)")
+        if self.ctx.replayer.is_running:
+            self.ctx.replayer.stop()
+        # Avoid injecting global OS-poll keyups when completely idle
+        released = release_all_active_injectors(force_os_poll=was_active)
         self.ctx.telemetry.publish(TelemetrySnapshot(state="IDLE", health="OK", health_note="Ready"))
         self.ctx.log(f"[GEMPLAY] Paused / Human Takeover — released {released} active key/button event(s).")
 
@@ -320,11 +343,48 @@ class AgentTab(ctk.CTkFrame):
         self._update_reflex_badge()
         self.ctx.log(f"[GEMPLAY] Saved provider config ({s.provider_mode}).")
 
+    def _resolve_draft_endpoint(self) -> tuple[str, str]:
+        """Read current draft widget values without implicitly saving to disk."""
+        mode = self.mode_var.get()
+        if mode == "openai_compatible":
+            raw_url = self.api_url_var.get().strip()
+            key = self.api_key_var.get().strip()
+            env_name = self.api_env_var.get().strip()
+            if not key and env_name:
+                key = os.environ.get(env_name, "").strip()
+            if not key and (not env_name or env_name == "OPENAI_API_KEY"):
+                key = os.environ.get("OPENAI_API_KEY", "").strip()
+            return raw_url, key
+
+        raw_url = self.local_url_var.get().strip()
+        key = self.local_key_var.get().strip()
+        if not key:
+            key = os.environ.get("ECHOSIGHT_LOCAL_API_KEY", "").strip()
+        return raw_url, key
+
     def _ping(self) -> None:
-        self._save()
-        base_url, _model, api_key = self.ctx.settings.resolve_active_endpoint()
+        t = self.ctx.theme
+        raw_url, api_key = self._resolve_draft_endpoint()
+        try:
+            base_url, insecure_remote_http = validate_endpoint_url(raw_url)
+        except ValueError as exc:
+            self.ping_lbl.configure(text=str(exc)[:68], text_color=t.danger)
+            self.ctx.log(f"[GEMPLAY] Rejected invalid endpoint URL: {exc}")
+            return
+
+        if insecure_remote_http and api_key:
+            self.ping_lbl.configure(
+                text="Blocked: refusing to send API key over non-local http://",
+                text_color=t.danger,
+            )
+            self.ctx.log(
+                f"[GEMPLAY] Blocked insecure remote http:// request with API key to {redact_url(base_url)}"
+            )
+            return
+
         url = f"{base_url}/models"
-        self.ping_lbl.configure(text=f"Checking {url}...", text_color="#f59e0b")
+        safe_url = redact_url(url)
+        self.ping_lbl.configure(text=f"Checking {safe_url}...", text_color=t.warn)
 
         def _worker() -> None:
             t0 = time.perf_counter()
@@ -335,17 +395,21 @@ class AgentTab(ctk.CTkFrame):
                 resp = httpx.get(url, headers=headers, timeout=4.0)
                 rtt_ms = (time.perf_counter() - t0) * 1000.0
                 if resp.status_code < 300:
-                    txt, clr = f"Healthy (HTTP {resp.status_code})", "#22c55e"
+                    txt, clr = f"Healthy (HTTP {resp.status_code})", t.success
                 else:
-                    txt, clr = f"HTTP {resp.status_code} — verify URL / API key", "#f59e0b"
-                lat_clr = "#22c55e" if rtt_ms < 250.0 else "#f59e0b"
-                lat_txt = f"RTT Latency: {rtt_ms:5.1f} ms  ({'OK' if rtt_ms < 250.0 else '> 250 ms'})"
+                    txt, clr = f"HTTP {resp.status_code} — verify URL / API key", t.warn
+                lat_clr = t.success if rtt_ms < 250.0 else t.warn
+                lat_txt = f"Metadata RTT: {rtt_ms:5.1f} ms  ({'OK' if rtt_ms < 250.0 else '> 250 ms'})"
             except Exception as exc:
-                txt, clr = f"Unreachable ({type(exc).__name__})", "#94a3b8"
-                lat_txt, lat_clr = "RTT Latency: — ms  (offline)", "#94a3b8"
+                txt, clr = f"Unreachable ({type(exc).__name__})", t.text_muted
+                lat_txt, lat_clr = "Metadata RTT: — ms  (offline)", t.text_muted
 
-            self.ctx.log(f"[GEMPLAY] Health check {url} -> {txt}")
-            self.after(0, lambda: self._set_ping_ui(txt, clr, lat_txt, lat_clr))
+            self.ctx.log(f"[GEMPLAY] Health check {safe_url} -> {txt}")
+            self.ctx.post_ui(
+                lambda a=txt, b=clr, c=lat_txt, d=lat_clr: (
+                    self._set_ping_ui(a, b, c, d) if self.winfo_exists() else None
+                )
+            )
 
         threading.Thread(target=_worker, name="EchoSightAgentPing", daemon=True).start()
 
