@@ -90,7 +90,11 @@ from echosight.win32_input import (
 
 
 def test_version_synced_with_pyproject() -> None:
-    assert echosight.__version__ == "0.2.2"
+    import tomllib
+
+    pyproject_path = Path(__file__).resolve().parent.parent / "pyproject.toml"
+    pyproject = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
+    assert echosight.__version__ == pyproject["project"]["version"]
 
 
 def test_action_token_round_trip() -> None:
