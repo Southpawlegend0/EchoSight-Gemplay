@@ -37,19 +37,23 @@ Large-scale game-agent research (such as ByteDance Seed's Lumine recipe) relies 
 5. **GemPlay (Live Agent — Milestone 5 Stub):** Configures local **Gemma 4 12B Unified** (`Unsloth Studio` / `llama-server`, using optional `ECHOSIGHT_LOCAL_API_KEY`) or any **OpenAI-compatible API** (with fail-closed Windows DPAPI encryption or `ECHOSIGHT_API_KEY` env var), runs `/v1/models` HTTP metadata RTT health checks (note: measures endpoint metadata RTT, not full token inference latency), displays `enable_thinking` / MTP status, and provides 1-click **Pause / Take Over (`F10`)**.
 6. **Health &amp; Settings (Tabs 6–7):** Built-in OS readiness dashboard (100% DPI scaling, Enhance Pointer Precision OFF, `WDA_EXCLUDEFROMCAPTURE` OS support, DXGI, WASAPI, `WM_INPUT`, plus optional Distillation toolchain checks), live overlay/theme controls, and the configurable **Last-Chance Online/Anti-Cheat Safety Guard**.
 
-### Control Hub Walkthrough (All 6 Tabs)
+### Control Hub Walkthrough (All 7 Tabs)
 
 | 1. Recorder &amp; Session Preview | 2. 1:1 SendInput Replay |
 | :---: | :---: |
 | ![1. Recorder](assets/screenshots/tab1_recorder.png) | ![2. Replay](assets/screenshots/tab2_replay.png) |
 
-| 3. Streaming Dataset Formatter | 4. GemPlay (Live Agent / API) |
+| 3. Gemini Batch Distillation | 4. Dataset Formatter (Control &amp; Distill Merge) |
 | :---: | :---: |
-| ![3. Dataset Formatter](assets/screenshots/tab3_formatter.png) | ![4. GemPlay](assets/screenshots/tab4_gemplay.png) |
+| ![3. Distill](assets/screenshots/tab3_distill.png) | ![4. Dataset Formatter](assets/screenshots/tab4_formatter.png) |
 
-| 5. Environment Health Dashboard | 6. Settings, Overlay &amp; Safety Guard |
+| 5. GemPlay (Live Agent / API) | 6. Environment Health Dashboard |
 | :---: | :---: |
-| ![5. Health](assets/screenshots/tab5_health.png) | ![6. Settings &amp; Safety Guard](assets/screenshots/tab6_settings.png) |
+| ![5. GemPlay](assets/screenshots/tab5_gemplay.png) | ![6. Health](assets/screenshots/tab6_health.png) |
+
+| 7. Settings, Overlay &amp; Safety Guard |
+| :---: |
+| ![7. Settings &amp; Safety Guard](assets/screenshots/tab7_settings.png) |
 
 ---
 
