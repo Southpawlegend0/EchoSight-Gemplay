@@ -25,6 +25,8 @@ class HubContext:
     save_settings: Callable[[], None]
     open_folder: Callable[[Path], None]
     send_to_replay: Callable[[Path], None]
+    send_to_distill: Callable[[Path], None]
+    send_to_formatter: Callable[[Path, Path | None], None]
     apply_overlay_settings: Callable[[], None]
     apply_theme: Callable[[], None]
     refresh_disk: Callable[[], None]

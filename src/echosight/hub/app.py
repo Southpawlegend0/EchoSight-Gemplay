@@ -5,7 +5,7 @@ Features:
   - User-mode non-hooking floating HUD overlay with variable transparency & real-time TelemetryBus hooks
   - Last-Chance Online/Anti-Cheat Safety Guard (auto-halts hooks and prompts immediate exit)
   - 4-step Semi-Guided First-Run Setup Wizard (Local Server OR OpenAI-Compatible API Key)
-  - 6 modular tabs: Recorder, Replay, Dataset Formatter, GemPlay (Live Agent), Health, Settings & Overlay
+  - 7 modular tabs: Recorder, Replay, Distill, Dataset Formatter, GemPlay, Health, Settings
 """
 
 from __future__ import annotations
@@ -31,6 +31,7 @@ from echosight.hub.overlay import StatusOverlay
 from echosight.hub.setup_wizard import SetupWizard
 from echosight.hub.tabs.agent_tab import AgentTab
 from echosight.hub.tabs.base import HubContext
+from echosight.hub.tabs.distill_tab import DistillTab
 from echosight.hub.tabs.formatter_tab import FormatterTab
 from echosight.hub.tabs.health_tab import HealthTab
 from echosight.hub.tabs.recorder_tab import RecorderTab
@@ -179,8 +180,8 @@ class EchoSightHubApp:
         self._acknowledged_safety_sigs: set[str] = set()
 
         self.root.title("EchoSight // Control Hub")
-        self.root.geometry("1120x780")
-        self.root.minsize(980, 680)
+        self.root.geometry("1160x800")
+        self.root.minsize(1100, 760)
         self.root.configure(fg_color=self.theme.bg_root)
 
         self.root.update_idletasks()
@@ -218,6 +219,8 @@ class EchoSightHubApp:
             save_settings=self._save_settings,
             open_folder=open_in_explorer,
             send_to_replay=self._send_to_replay,
+            send_to_distill=self._send_to_distill,
+            send_to_formatter=self._send_to_formatter,
             apply_overlay_settings=self._apply_overlay_settings,
             apply_theme=self._apply_theme,
             refresh_disk=self._refresh_disk_info,
@@ -364,16 +367,20 @@ class EchoSightHubApp:
 
         t_rec = self.tabview.add("1. Recorder")
         t_rep = self.tabview.add("2. Replay")
-        t_fmt = self.tabview.add("3. Dataset Formatter")
-        t_agt = self.tabview.add("4. GemPlay (Live Agent)")
-        t_hlt = self.tabview.add("5. Health")
-        t_set = self.tabview.add("6. Settings & Overlay")
+        t_dst = self.tabview.add("3. Distill")
+        t_fmt = self.tabview.add("4. Dataset Formatter")
+        t_agt = self.tabview.add("5. GemPlay")
+        t_hlt = self.tabview.add("6. Health")
+        t_set = self.tabview.add("7. Settings")
 
         self.recorder_tab = RecorderTab(t_rec, self.ctx)
         self.recorder_tab.pack(fill="both", expand=True, padx=6, pady=6)
 
         self.replay_tab = ReplayTab(t_rep, self.ctx)
         self.replay_tab.pack(fill="both", expand=True, padx=6, pady=6)
+
+        self.distill_tab = DistillTab(t_dst, self.ctx)
+        self.distill_tab.pack(fill="both", expand=True, padx=6, pady=6)
 
         self.formatter_tab = FormatterTab(t_fmt, self.ctx)
         self.formatter_tab.pack(fill="both", expand=True, padx=6, pady=6)
@@ -431,6 +438,16 @@ class EchoSightHubApp:
         self.tabview.set("2. Replay")
         self._append_log(f"[HUB] Sent session to Replay tab: {session_dir}")
 
+    def _send_to_distill(self, session_dir: Path) -> None:
+        self.distill_tab.set_session(session_dir)
+        self.tabview.set("3. Distill")
+        self._append_log(f"[HUB] Sent session to Distill tab: {session_dir}")
+
+    def _send_to_formatter(self, raw_dir: Path, distill_dir: Path | None = None) -> None:
+        self.formatter_tab.set_sources(raw_dir, distill_dir)
+        self.tabview.set("4. Dataset Formatter")
+        self._append_log(f"[HUB] Sent session to Dataset Formatter: {raw_dir}")
+
     def _apply_overlay_settings(self) -> None:
         self.overlay.apply_settings(self.settings, current_state=self.telemetry.latest().state)
 
@@ -474,6 +491,7 @@ class EchoSightHubApp:
         self.agent_tab.apply_theme(t)
         self.health_tab.apply_theme(t)
         self.settings_tab.apply_theme(t)
+        self.distill_tab.apply_theme(t)
         self._apply_overlay_settings()
 
     def _on_overlay_dragged(self, x: int, y: int) -> None:
@@ -508,6 +526,7 @@ class EchoSightHubApp:
         self.formatter_tab.sync_from_settings()
         self.agent_tab.sync_from_settings()
         self.settings_tab.sync_from_settings()
+        self.distill_tab.sync_from_settings()
         self._apply_theme()
         self._refresh_disk_info()
         self._append_log("[SETUP] Guided setup completed and saved.")
@@ -735,6 +754,7 @@ class EchoSightHubApp:
                 and self.settings.global_hotkeys_enabled
                 and not self._wizard_open
                 and not getattr(self.formatter_tab, "_running", False)
+                and not getattr(self.distill_tab, "_running", False)
                 and self._safety_alert_dialog is None
             ):
                 self._append_log("[HOTKEY] F9 detected — starting recording.")
@@ -785,6 +805,7 @@ class EchoSightHubApp:
             "STOPPING": ("  ● STOPPING  ", t.warn_bg, t.warn),
             "REPLAYING": ("  ● REPLAYING  ", t.accent_soft_bg, t.accent),
             "FORMATTING": ("  ● FORMATTING  ", t.warn_bg, t.warn),
+            "DISTILLING": ("  ● DISTILLING  ", t.accent_soft_bg, t.accent),
             "AGENT_LIVE": ("  ● GEMPLAY ACTIVE  ", t.accent_soft_bg, t.accent),
         }
         text, bg, fg = styles.get(snap.state, (f"  ● {snap.state}  ", t.bg_btn_secondary, t.text_primary))
@@ -852,6 +873,7 @@ class EchoSightHubApp:
             return
         self._closing = True
         self.formatter_tab.cancel()
+        self.distill_tab.cancel()
         self.recorder_tab.shutdown()
         if self.recorder.is_recording:
             self.recorder.stop()

@@ -1,8 +1,10 @@
-"""Tab 5: Live Environment Health & Diagnostics Dashboard."""
+"""Tab 6: Live Environment Health & Diagnostics Dashboard."""
 
 from __future__ import annotations
 
 import ctypes
+import importlib.util
+import shutil
 import threading
 from pathlib import Path
 
@@ -193,6 +195,55 @@ class HealthTab(ctk.CTkFrame):
             finally:
                 if acquired:
                     CAPTURE_PROBE_LOCK.release()
+
+            # 8. Distillation Toolchain (Optional — Tab 3 / echosight_pipeline.py)
+            ffmpeg_path = shutil.which("ffmpeg")
+            if not ffmpeg_path:
+                import os
+
+                local_app = os.environ.get("LOCALAPPDATA", "").strip()
+                if local_app:
+                    winget_link = Path(local_app) / "Microsoft" / "WinGet" / "Links" / "ffmpeg.exe"
+                    if winget_link.exists():
+                        ffmpeg_path = str(winget_link)
+                    else:
+                        pkg_root = Path(local_app) / "Microsoft" / "WinGet" / "Packages"
+                        if pkg_root.exists():
+                            found_cand = next(
+                                iter(sorted(pkg_root.glob("Gyan.FFmpeg*/*/bin/ffmpeg.exe"), reverse=True)),
+                                None,
+                            )
+                            if found_cand is not None:
+                                ffmpeg_path = str(found_cand)
+            genai_ok = importlib.util.find_spec("google.genai") is not None
+            pydantic_ok = importlib.util.find_spec("pydantic") is not None
+            missing_tools = [
+                name
+                for name, ok in (
+                    ("ffmpeg", ffmpeg_path is not None),
+                    ("google-genai", genai_ok),
+                    ("pydantic", pydantic_ok),
+                )
+                if not ok
+            ]
+            if not missing_tools:
+                results.append(
+                    (
+                        "PASS",
+                        "Distillation Toolchain (ffmpeg, google-genai, pydantic)",
+                        f"All installed ({ffmpeg_path})",
+                        "Ready for Tab 3 (Distill) & echosight_pipeline.py",
+                    )
+                )
+            else:
+                results.append(
+                    (
+                        "WARN",
+                        "Distillation Toolchain (Optional)",
+                        f"Missing: {', '.join(missing_tools)}",
+                        "Only required for Gemini Batch distillation; Control Formatter works without them",
+                    )
+                )
 
             self.ctx.post_ui(lambda r=results: self._render_results(r) if self.winfo_exists() else None)
 

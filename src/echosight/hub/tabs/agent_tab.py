@@ -1,4 +1,4 @@
-"""Tab 4: GemPlay (Live Agent) — Gemma 4 12B Unified / OpenAI-Compatible Runner & Controls."""
+"""Tab 5: GemPlay (Live Agent) — Gemma 4 12B Unified / OpenAI-Compatible Runner & Controls."""
 
 from __future__ import annotations
 

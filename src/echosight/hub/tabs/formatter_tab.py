@@ -1,4 +1,4 @@
-"""Tab 3: Streaming Raw-to-Control Dataset Formatter with live progress bar."""
+"""Tab 4: Streaming Dataset Formatter (Control Baseline + Optional Distill Merge)."""
 
 from __future__ import annotations
 
@@ -25,9 +25,12 @@ class FormatterTab(ctk.CTkFrame):
         self._cancel_event = threading.Event()
 
         self.src_var = tk.StringVar(value=ctx.settings.raw_data_root)
+        self.distill_var = tk.StringVar(value="")
         self.out_var = tk.StringVar(value=ctx.settings.formatted_data_root)
         self.width_var = tk.StringVar(value="1280")
         self.height_var = tk.StringVar(value="720")
+        self.skip_stale_var = tk.BooleanVar(value=True)
+        self.distill_only_var = tk.BooleanVar(value=False)
 
         self._build_ui()
 
@@ -43,29 +46,50 @@ class FormatterTab(ctk.CTkFrame):
 
         ctk.CTkLabel(
             pad,
-            text="Streaming Control Dataset Formatter (Raw → 720p + 16 kHz Mono)",
+            text="Dataset Formatter — Final Training Package (Raw → 720p + 16 kHz Mono)",
             font=ctk.CTkFont(size=15, weight="bold"),
         ).pack(anchor="w", pady=(0, 4))
         ctk.CTkLabel(
             pad,
-            text="Streams audio slices directly from disk with sample-rate-adaptive anti-alias FIR filtering, never modifying your raw recordings.",
+            text="Run standalone on raw captures for Control-baseline training, or attach a Distill folder to merge <thought> annotations before training.",
             text_color=t.text_muted,
         ).pack(anchor="w", pady=(0, 14))
 
         r1 = ctk.CTkFrame(pad, fg_color="transparent")
         r1.pack(fill="x", pady=(0, 8))
-        ctk.CTkLabel(r1, text="Raw Source Folder:", width=135, anchor="w").pack(side="left")
+        ctk.CTkLabel(r1, text="Raw Source Folder:", width=155, anchor="w").pack(side="left")
         ctk.CTkEntry(r1, textvariable=self.src_var).pack(side="left", fill="x", expand=True, padx=(0, 8))
         ctk.CTkButton(r1, text="Browse", width=85, command=lambda: self._pick(self.src_var)).pack(side="right")
 
+        r_dst = ctk.CTkFrame(pad, fg_color="transparent")
+        r_dst.pack(fill="x", pady=(0, 8))
+        ctk.CTkLabel(r_dst, text="Distill Folder (Optional):", width=155, anchor="w").pack(side="left")
+        ctk.CTkEntry(
+            r_dst,
+            textvariable=self.distill_var,
+            placeholder_text="Leave blank for Control-baseline only (no <thought> merge)",
+        ).pack(side="left", fill="x", expand=True, padx=(0, 8))
+        self.btn_clear_distill = ctk.CTkButton(
+            r_dst,
+            text="Clear",
+            width=60,
+            fg_color=t.bg_btn_secondary,
+            hover_color=t.bg_btn_secondary_hover,
+            command=lambda: self.distill_var.set(""),
+        )
+        self.btn_clear_distill.pack(side="right")
+        ctk.CTkButton(
+            r_dst, text="Browse", width=85, command=lambda: self._pick(self.distill_var)
+        ).pack(side="right", padx=(0, 6))
+
         r2 = ctk.CTkFrame(pad, fg_color="transparent")
         r2.pack(fill="x", pady=(0, 12))
-        ctk.CTkLabel(r2, text="Output Folder:", width=135, anchor="w").pack(side="left")
+        ctk.CTkLabel(r2, text="Output Folder:", width=155, anchor="w").pack(side="left")
         ctk.CTkEntry(r2, textvariable=self.out_var).pack(side="left", fill="x", expand=True, padx=(0, 8))
         ctk.CTkButton(r2, text="Browse", width=85, command=lambda: self._pick(self.out_var)).pack(side="right")
 
         r3 = ctk.CTkFrame(pad, fg_color="transparent")
-        r3.pack(fill="x", pady=(0, 14))
+        r3.pack(fill="x", pady=(0, 10))
         ctk.CTkLabel(r3, text="Model Resolution:").pack(side="left", padx=(0, 8))
         ctk.CTkEntry(r3, textvariable=self.width_var, width=68).pack(side="left")
         ctk.CTkLabel(r3, text="×").pack(side="left", padx=6)
@@ -75,18 +99,27 @@ class FormatterTab(ctk.CTkFrame):
         )
         self.audio_target_lbl.pack(side="left")
 
+        r4 = ctk.CTkFrame(pad, fg_color="transparent")
+        r4.pack(fill="x", pady=(0, 14))
+        ctk.CTkSwitch(
+            r4, text="Skip stale DXGI frames (recommended)", variable=self.skip_stale_var
+        ).pack(side="left", padx=(0, 20))
+        ctk.CTkSwitch(
+            r4, text="Distilled rows only (skip unannotated windows)", variable=self.distill_only_var
+        ).pack(side="left")
+
         self.bar = ctk.CTkFrame(
             pad, fg_color=t.bg_well, corner_radius=8, border_width=1, border_color=t.border_subtle
         )
         self.bar.pack(fill="x", pady=(0, 10))
         self.btn_run = ctk.CTkButton(
             self.bar,
-            text="⚙  Build Control Dataset",
+            text="⚙  Build Training Dataset",
             fg_color=t.accent,
             hover_color=t.accent_hover,
             text_color=t.accent_text,
             height=38,
-            width=200,
+            width=210,
             font=ctk.CTkFont(size=13, weight="bold"),
             command=self._start_format,
         )
@@ -119,6 +152,7 @@ class FormatterTab(ctk.CTkFrame):
         self.btn_run.configure(fg_color=t.accent, hover_color=t.accent_hover, text_color=t.accent_text)
         self.btn_cancel.configure(fg_color=t.danger_bg)
         self.btn_open_out.configure(fg_color=t.bg_btn_secondary, hover_color=t.bg_btn_secondary_hover)
+        self.btn_clear_distill.configure(fg_color=t.bg_btn_secondary, hover_color=t.bg_btn_secondary_hover)
         self.progress_bar.configure(progress_color=t.accent)
         self.progress_lbl.configure(text_color=t.text_muted)
         self.audio_target_lbl.configure(text_color=t.text_muted)
@@ -126,6 +160,14 @@ class FormatterTab(ctk.CTkFrame):
     def sync_from_settings(self) -> None:
         self.src_var.set(self.ctx.settings.raw_data_root)
         self.out_var.set(self.ctx.settings.formatted_data_root)
+
+    def set_sources(self, raw_dir: Path, distill_dir: Path | None = None) -> None:
+        """Populate raw source and optional distill directory handed off from DistillTab."""
+        self.src_var.set(str(raw_dir))
+        self.distill_var.set(str(distill_dir) if distill_dir is not None else "")
+        if distill_dir is not None:
+            suggested_out = Path(self.ctx.settings.formatted_data_root) / "packaged" / raw_dir.name
+            self.out_var.set(str(suggested_out))
 
     def _open_output_folder(self) -> None:
         try:
@@ -148,10 +190,29 @@ class FormatterTab(ctk.CTkFrame):
     def _start_format(self) -> None:
         if self._running:
             return
+        if self.ctx.recorder.is_recording or self.ctx.replayer.is_running:
+            messagebox.showwarning(
+                "Capture/Replay Active",
+                "Stop active recording or replay before formatting datasets.",
+            )
+            return
         raw_dir = Path(self.src_var.get().strip())
         out_dir = Path(self.out_var.get().strip())
+        distill_str = self.distill_var.get().strip()
+        distill_dir = Path(distill_str) if distill_str else None
+        skip_stale = bool(self.skip_stale_var.get())
+        distill_only = bool(self.distill_only_var.get())
         if not raw_dir.exists():
             messagebox.showwarning("Missing Source", f"Raw folder does not exist:\n{raw_dir}")
+            return
+        if distill_dir is not None and not distill_dir.exists():
+            messagebox.showwarning("Missing Distill Folder", f"Distill folder does not exist:\n{distill_dir}")
+            return
+        if distill_only and distill_dir is None:
+            messagebox.showwarning(
+                "Missing Distill Folder",
+                "Select a Distill Folder or turn off 'Distilled rows only'.",
+            )
             return
         try:
             w, h = int(self.width_var.get()), int(self.height_var.get())
@@ -188,6 +249,9 @@ class FormatterTab(ctk.CTkFrame):
                     jpeg_quality=int(self.ctx.settings.jpeg_quality),
                     on_progress=_on_prog,
                     cancel_event=self._cancel_event,
+                    skip_stale_dxgi=skip_stale,
+                    distill_dir=distill_dir,
+                    distill_only=distill_only,
                 )
                 msg = "Cancelled (previous manifest preserved)" if self._cancel_event.is_set() else f"Completed: {manifest}"
                 final_frac = 1.0 if not self._cancel_event.is_set() else 0.0
@@ -202,7 +266,6 @@ class FormatterTab(ctk.CTkFrame):
                     lambda m=err_msg: self._set_progress(0.0, m) if self.winfo_exists() else None
                 )
             finally:
-                self._running = False
                 self.ctx.telemetry.publish(TelemetrySnapshot(state="IDLE", health="OK", health_note="Ready"))
                 self.ctx.post_ui(lambda: self._on_finished() if self.winfo_exists() else None)
 
@@ -213,6 +276,7 @@ class FormatterTab(ctk.CTkFrame):
         self.progress_lbl.configure(text=text)
 
     def _on_finished(self) -> None:
+        self._running = False
         self.btn_run.configure(state="normal")
         self.btn_cancel.configure(state="disabled")
         self.ctx.refresh_disk()

@@ -358,6 +358,10 @@ class HubSettings:
     enable_thinking: bool = False
     mtp_speculative_enabled: bool = True
 
+    # Gemini Distillation Pipeline (Batch API)
+    gemini_api_key: str = ""
+    distill_model: str = "gemini-3.8-flash"
+
     def add_game_preset(self, name: str) -> str:
         """Add a custom game tag to game_presets (case-insensitive dedup) and set as last_game."""
         cleaned = name.strip()
@@ -525,7 +529,7 @@ class ConfigStore:
             filtered = {k: v for k, v in raw.items() if k in valid_fields}
             warnings: list[str] = []
 
-            for secret_field in ("api_key", "local_api_key"):
+            for secret_field in ("api_key", "local_api_key", "gemini_api_key"):
                 if secret_field in filtered:
                     raw_val = filtered[secret_field]
                     if raw_val is None:
@@ -563,11 +567,13 @@ class ConfigStore:
         if not settings.store_api_key_in_config:
             payload["api_key"] = ""
             payload["local_api_key"] = ""
+            payload["gemini_api_key"] = ""
             self._preserved_encrypted.clear()
         else:
             for secret_field, plain_val in (
                 ("api_key", settings.api_key),
                 ("local_api_key", settings.local_api_key),
+                ("gemini_api_key", settings.gemini_api_key),
             ):
                 if not plain_val and secret_field in self._preserved_encrypted:
                     payload[secret_field] = self._preserved_encrypted[secret_field]

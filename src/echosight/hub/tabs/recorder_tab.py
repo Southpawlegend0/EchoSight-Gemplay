@@ -491,19 +491,10 @@ class RecorderTab(ctk.CTkFrame):
         )
         self.preview_meta_lbl.pack(fill="x", padx=12, pady=(0, 8))
 
-        btn_row = ctk.CTkFrame(self.right_card, fg_color="transparent")
-        btn_row.pack(fill="x", padx=12, pady=(0, 10))
-
-        self.btn_open_sess = ctk.CTkButton(
-            btn_row,
-            text="Open Folder",
-            fg_color=t.bg_btn_secondary,
-            hover_color=t.bg_btn_secondary_hover,
-            command=self._open_selected,
-        )
-        self.btn_open_sess.pack(side="left", fill="x", expand=True, padx=(0, 6))
+        btn_row_top = ctk.CTkFrame(self.right_card, fg_color="transparent")
+        btn_row_top.pack(fill="x", padx=12, pady=(0, 6))
         self.btn_replay_sess = ctk.CTkButton(
-            btn_row,
+            btn_row_top,
             text="Send to Replay",
             fg_color=t.accent,
             hover_color=t.accent_hover,
@@ -512,10 +503,30 @@ class RecorderTab(ctk.CTkFrame):
             command=self._send_to_replay,
         )
         self.btn_replay_sess.pack(side="left", fill="x", expand=True, padx=(0, 6))
+        self.btn_distill_sess = ctk.CTkButton(
+            btn_row_top,
+            text="Send to Distill",
+            fg_color=t.bg_btn_secondary,
+            hover_color=t.bg_btn_secondary_hover,
+            font=ctk.CTkFont(weight="bold"),
+            command=self._send_to_distill,
+        )
+        self.btn_distill_sess.pack(side="left", fill="x", expand=True)
+
+        btn_row_bot = ctk.CTkFrame(self.right_card, fg_color="transparent")
+        btn_row_bot.pack(fill="x", padx=12, pady=(0, 10))
+        self.btn_open_sess = ctk.CTkButton(
+            btn_row_bot,
+            text="Open Folder",
+            fg_color=t.bg_btn_secondary,
+            hover_color=t.bg_btn_secondary_hover,
+            command=self._open_selected,
+        )
+        self.btn_open_sess.pack(side="left", fill="x", expand=True, padx=(0, 6))
         ctk.CTkButton(
-            btn_row,
+            btn_row_bot,
             text="Delete",
-            width=68,
+            width=84,
             fg_color=t.danger_bg,
             hover_color="#7f1d1d",
             text_color="#fca5a5",
@@ -555,6 +566,7 @@ class RecorderTab(ctk.CTkFrame):
         self.stats_label.configure(text_color=t.text_muted)
         self.btn_start.configure(fg_color=t.accent, hover_color=t.accent_hover, text_color=t.accent_text)
         self.btn_replay_sess.configure(fg_color=t.accent, hover_color=t.accent_hover, text_color=t.accent_text)
+        self.btn_distill_sess.configure(fg_color=t.bg_btn_secondary, hover_color=t.bg_btn_secondary_hover)
         self.btn_open_sess.configure(fg_color=t.bg_btn_secondary, hover_color=t.bg_btn_secondary_hover)
         self.res_menu.configure(fg_color=t.bg_btn_secondary, button_color=t.accent, button_hover_color=t.accent_hover)
         self.audio_menu.configure(fg_color=t.bg_btn_secondary, button_color=t.accent, button_hover_color=t.accent_hover)
@@ -1270,6 +1282,13 @@ class RecorderTab(ctk.CTkFrame):
             messagebox.showinfo("Select Session", "Select a recorded session first.")
             return
         self.ctx.send_to_replay(sess.session_dir)
+
+    def _send_to_distill(self) -> None:
+        sess = self._selected_session()
+        if sess is None:
+            messagebox.showinfo("Select Session", "Select a recorded session first.")
+            return
+        self.ctx.send_to_distill(sess.session_dir)
 
     def _delete_selected(self) -> None:
         sess = self._selected_session()

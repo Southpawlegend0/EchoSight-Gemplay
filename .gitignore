@@ -4,13 +4,19 @@ __pycache__/
 *$py.class
 data/
 .pytest_cache/
+.ruff_cache/
 *.egg-info/
 build/
 dist/
 *.spec
-# Local workspace notes (kept private, excluded from open-source commits)
+# Local workspace notes, specs & audit artifacts (kept private, excluded from open-source commits)
 gemini.md
+GEMINI.md
 lumine-guide V2.md
 REVIEW_BRIEF.md
 BUG_FIX_PLAN.md
 NEON_AUDIT_FINDINGS.md
+NEON_DISTILL_UI_HANDOFF.md
+ECHOSIGHT_AUDIT_REPORT.md
+echosight_distillation_spec.md
+audit_screenshots/

@@ -1,4 +1,4 @@
-"""Tab 6: Hub Settings, Floating HUD Overlay Controls, Online/Anti-Cheat Safety Guard & Watchlist."""
+"""Tab 7: Hub Settings, Floating HUD Overlay Controls, Online/Anti-Cheat Safety Guard & Watchlist."""
 
 from __future__ import annotations
 
