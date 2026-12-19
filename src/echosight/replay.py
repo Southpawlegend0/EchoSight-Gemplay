@@ -7,15 +7,32 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import json
 import sys
+import threading
 from pathlib import Path
 
-from echosight.config import PROTECTED_TITLES_WARNING, CaptureConfig
-from echosight.safety_guard import scan_for_protected_activity
+from echosight.config import PROTECTED_TITLES_WARNING, CaptureConfig, ConfigStore
+from echosight.safety_guard import check_game_name_safety, scan_for_protected_activity
 from echosight.services.replay_service import ReplayService, load_replay_subticks
-from echosight.win32_input import enable_dpi_awareness
+from echosight.win32_input import enable_dpi_awareness, release_all_active_injectors
 
-__all__ = ["load_replay_subticks", "run_replay", "main"]
+__all__ = ["load_replay_subticks", "read_session_game_name", "run_replay", "main"]
+
+
+def read_session_game_name(session_dir: Path) -> str | None:
+    """Read the recorded game name from session_dir/meta.json if available."""
+    meta_path = session_dir / "meta.json"
+    if not meta_path.exists():
+        return None
+    try:
+        loaded = json.loads(meta_path.read_text(encoding="utf-8"))
+        if isinstance(loaded, dict):
+            raw = str(loaded.get("game", "")).strip()
+            return raw or None
+    except Exception:
+        return None
+    return None
 
 
 def run_replay(
@@ -30,13 +47,51 @@ def run_replay(
     print("=" * 76)
     print(PROTECTED_TITLES_WARNING)
     print("=" * 76)
-    active_hits = scan_for_protected_activity()
-    if active_hits:
-        print("[SAFETY GUARD] Protected online game or active anti-cheat detected — refusing to replay:")
-        for hit in active_hits:
-            print(f"  - {hit.detail}")
-        return
+    try:
+        hub_settings = ConfigStore().load()
+        guard_enabled = bool(hub_settings.online_safety_guard_enabled)
+        custom_bl = list(hub_settings.online_safety_custom_blocklist)
+        ignored = list(hub_settings.online_safety_ignored_entries)
+    except Exception:
+        guard_enabled = True
+        custom_bl = []
+        ignored = []
+
+    if guard_enabled:
+        session_game = read_session_game_name(session_dir)
+        name_hit = (
+            check_game_name_safety(session_game, custom_blocklist=custom_bl, ignored_entries=ignored)
+            if session_game
+            else None
+        )
+        active_hits = scan_for_protected_activity(custom_blocklist=custom_bl, ignored_entries=ignored)
+        if name_hit is not None or active_hits:
+            print("[SAFETY GUARD] Protected online game or active anti-cheat detected — refusing to replay:")
+            if name_hit is not None:
+                print(f"  - {name_hit.detail}")
+            for hit in active_hits:
+                print(f"  - {hit.detail}")
+            return
+
     service = ReplayService(on_log=print)
+    stop_monitor = threading.Event()
+
+    def _safety_monitor() -> None:
+        while not stop_monitor.wait(1.0):
+            hits = scan_for_protected_activity(custom_blocklist=custom_bl, ignored_entries=ignored)
+            if hits:
+                print("\n[SAFETY GUARD] Protected online game or anti-cheat activated — emergency stopping replay!")
+                for h in hits:
+                    print(f"  - {h.detail}")
+                service.stop()
+                release_all_active_injectors(force_os_poll=True)
+                return
+
+    monitor_thread: threading.Thread | None = None
+    if guard_enabled:
+        monitor_thread = threading.Thread(target=_safety_monitor, name="EchoSightReplaySafetyGuard", daemon=True)
+        monitor_thread.start()
+
     service.start(
         session_dir=session_dir,
         cfg=cfg,
@@ -51,6 +106,10 @@ def run_replay(
         print("\n[STOP] KeyboardInterrupt received. Releasing all inputs.")
         service.stop()
         service.join(timeout=5.0)
+    finally:
+        stop_monitor.set()
+        if monitor_thread is not None:
+            monitor_thread.join(timeout=2.0)
 
 
 def build_arg_parser() -> argparse.ArgumentParser:

@@ -37,6 +37,11 @@ class ThemePalette:
     warn_bg: str
     hud_bg: str
     hud_border: str
+    tab_selected: str = "#0e7490"
+    danger_idle_bg: str = "#1a1218"
+    danger_idle_border: str = "#381d25"
+    danger_idle_text: str = "#6e4b54"
+    danger_soft_text: str = "#fca5a5"
 
 
 ECHOSIGHT_THEME = ThemePalette(
@@ -91,6 +96,7 @@ CLASSIC_DARK_THEME = ThemePalette(
     warn_bg="#3b2b12",
     hud_bg="#12151c",
     hud_border="#2d3548",
+    tab_selected="#3b82f6",
 )
 
 THEMES: dict[str, ThemePalette] = {

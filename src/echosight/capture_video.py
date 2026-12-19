@@ -153,30 +153,73 @@ class ScreenCapturer:
         self._lock = threading.Lock()
         self._last_frame: np.ndarray | None = None
         self._last_frame_mono: float = 0.0
+        self._last_grab_ok_mono: float = 0.0
         self._last_dxgi_ts: float | None = None
+        self._last_frame_is_dup: bool = False
+        self._frame_seq: int = 0
+        self._capture_stalled: bool = False
         self._supports_timestamp: bool = True
+
+    @property
+    def last_frame_is_dup(self) -> bool:
+        with self._lock:
+            return self._last_frame_is_dup
+
+    @property
+    def frame_seq(self) -> int:
+        with self._lock:
+            return self._frame_seq
+
+    def is_capture_alive(self) -> bool:
+        if not self._running or self._camera is None:
+            return False
+        if self._capture_stalled:
+            return False
+        if hasattr(self._camera, "is_capturing") and not self._camera.is_capturing:
+            return False
+        return True
+
+    def last_frame_age_s(self) -> float:
+        with self._lock:
+            if self._last_frame_mono <= 0.0:
+                return 0.0
+            return max(0.0, time.perf_counter() - self._last_frame_mono)
+
+    def last_grab_age_s(self) -> float:
+        with self._lock:
+            if self._last_grab_ok_mono <= 0.0:
+                return 0.0
+            return max(0.0, time.perf_counter() - self._last_grab_ok_mono)
 
     def start(self) -> None:
         if self._running:
             return
         import dxcam
 
-        self._camera = dxcam.create(output_idx=self.monitor_idx, output_color="BGR")
-        if self._camera is None:
-            raise RuntimeError(
-                f"Failed to initialize dxcam on monitor index {self.monitor_idx}."
+        try:
+            self._camera = dxcam.create(output_idx=self.monitor_idx, output_color="BGR")
+            if self._camera is None:
+                raise RuntimeError(
+                    f"Failed to initialize dxcam on monitor index {self.monitor_idx}."
+                )
+            self._camera.start(target_fps=self.target_fps, video_mode=True)
+            self._stop_event.clear()
+            self._running = True
+            self._last_frame = None
+            self._last_frame_mono = 0.0
+            self._last_grab_ok_mono = time.perf_counter()
+            self._last_dxgi_ts = None
+            self._last_frame_is_dup = False
+            self._frame_seq = 0
+            self._capture_stalled = False
+            self._supports_timestamp = True
+            self._grab_thread = threading.Thread(
+                target=self._grab_loop, name="EchoSightFrameGrabber", daemon=True
             )
-        self._camera.start(target_fps=self.target_fps, video_mode=True)
-        self._stop_event.clear()
-        self._running = True
-        self._last_frame = None
-        self._last_frame_mono = 0.0
-        self._last_dxgi_ts = None
-        self._supports_timestamp = True
-        self._grab_thread = threading.Thread(
-            target=self._grab_loop, name="EchoSightFrameGrabber", daemon=True
-        )
-        self._grab_thread.start()
+            self._grab_thread.start()
+        except Exception:
+            self.stop()
+            raise
 
     def _grab_loop(self) -> None:
         while not self._stop_event.is_set() and self._camera is not None:
@@ -199,13 +242,28 @@ class ScreenCapturer:
                 if frame is not None:
                     now = time.perf_counter()
                     with self._lock:
+                        is_dup = (
+                            dxgi_ts is not None
+                            and self._last_dxgi_ts is not None
+                            and dxgi_ts == self._last_dxgi_ts
+                            and self._last_frame is not None
+                        )
                         self._last_frame = frame
-                        self._last_frame_mono = now
+                        self._last_grab_ok_mono = now
+                        self._capture_stalled = False
+                        self._last_frame_is_dup = is_dup
+                        if not is_dup:
+                            self._last_frame_mono = now
+                            self._frame_seq += 1
                         self._last_dxgi_ts = dxgi_ts
+                else:
+                    if hasattr(self._camera, "is_capturing") and not self._camera.is_capturing:
+                        self._capture_stalled = True
+                    self._stop_event.wait(0.01)
             except Exception:
                 if self._stop_event.is_set():
                     break
-                time.sleep(0.01)
+                self._stop_event.wait(0.01)
 
     def peek_latest_frame(self) -> tuple[np.ndarray | None, float]:
         """Return (latest_frame_bgr, monotonic_timestamp) immediately without blocking."""

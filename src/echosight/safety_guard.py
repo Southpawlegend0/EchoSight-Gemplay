@@ -90,6 +90,9 @@ if os.name == "nt":
     _user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
     _user32.GetWindowTextW.restype = ctypes.c_int
 
+    _user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+    _user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+
     if _advapi32 is not None:
         _advapi32.OpenSCManagerW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD]
         _advapi32.OpenSCManagerW.restype = wintypes.HANDLE
@@ -353,24 +356,40 @@ PROTECTED_GAME_TITLES: tuple[str, ...] = (
     "Aniimo",
 )
 
-# Ignore browser, editor, terminal, and EchoSight's own window titles to avoid false positives
-_IGNORED_WINDOW_MARKERS: tuple[str, ...] = (
-    "echosight",
-    "google chrome",
-    "microsoft edge",
-    "mozilla firefox",
-    "brave",
-    "opera",
-    "visual studio code",
-    "notepad",
-    "powershell",
-    "windows terminal",
-    "command prompt",
-    "file explorer",
-    "discord",
-    "steam",
-    "antigravity",
+# Known browser, editor, terminal, launcher, and EchoSight executables whose window titles are ignored
+_IGNORED_WINDOW_EXES: frozenset[str] = frozenset(
+    {
+        "chrome.exe",
+        "msedge.exe",
+        "firefox.exe",
+        "brave.exe",
+        "opera.exe",
+        "vivaldi.exe",
+        "code.exe",
+        "notepad.exe",
+        "notepad++.exe",
+        "windowsterminal.exe",
+        "powershell.exe",
+        "pwsh.exe",
+        "cmd.exe",
+        "explorer.exe",
+        "discord.exe",
+        "steam.exe",
+        "steamwebhelper.exe",
+        "echosight.exe",
+    }
 )
+
+# Anchored fallback regexes when synthetic window titles are inspected without PIDs
+_IGNORED_WINDOW_TITLE_RE = re.compile(
+    r"(?:^|\s[-—|]\s)("
+    r"google chrome|microsoft edge|mozilla firefox|opera|brave|"
+    r"visual studio code|notepad(?:\+\+)?|powershell|windows terminal|"
+    r"command prompt|file explorer|discord|antigravity"
+    r")$",
+    re.IGNORECASE,
+)
+_IGNORED_WINDOW_EXACT_RE = re.compile(r"^(?:steam|echosight\s*//.*)$", re.IGNORECASE)
 
 _TITLE_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     (title, re.compile(rf"(?<!\w){re.escape(title)}(?!\w)", re.IGNORECASE))
@@ -378,26 +397,31 @@ _TITLE_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
 ]
 
 
-def list_running_process_names() -> list[str]:
-    """Return running Windows process executable names via CreateToolhelp32Snapshot (no OpenProcess)."""
+def _list_running_process_map() -> dict[int, str]:
+    """Return {pid: exe_name} via CreateToolhelp32Snapshot (zero OpenProcess calls)."""
     if os.name != "nt" or _kernel32 is None:
-        return []
+        return {}
     snap = _kernel32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
     if not snap or snap == INVALID_HANDLE_VALUE:
-        return []
-    names: list[str] = []
+        return {}
+    pid_map: dict[int, str] = {}
     try:
         entry = _PROCESSENTRY32W()
         entry.dwSize = ctypes.sizeof(_PROCESSENTRY32W)
         if _kernel32.Process32FirstW(snap, ctypes.byref(entry)):
             while True:
                 if entry.szExeFile:
-                    names.append(str(entry.szExeFile))
+                    pid_map[int(entry.th32ProcessID)] = str(entry.szExeFile)
                 if not _kernel32.Process32NextW(snap, ctypes.byref(entry)):
                     break
     finally:
         _kernel32.CloseHandle(snap)
-    return names
+    return pid_map
+
+
+def list_running_process_names() -> list[str]:
+    """Return running Windows process executable names via CreateToolhelp32Snapshot (no OpenProcess)."""
+    return list(_list_running_process_map().values())
 
 
 def list_running_anticheat_services(service_names: Sequence[str] | None = None) -> list[str]:
@@ -434,11 +458,11 @@ def list_running_anticheat_services(service_names: Sequence[str] | None = None) 
     return running
 
 
-def list_visible_window_titles() -> list[str]:
-    """Return non-empty titles of visible top-level desktop windows via EnumWindows."""
+def list_visible_windows_with_pids() -> list[tuple[int, str]]:
+    """Return (pid, title) for visible top-level desktop windows via EnumWindows + GetWindowThreadProcessId."""
     if os.name != "nt" or _user32 is None:
         return []
-    titles: list[str] = []
+    windows: list[tuple[int, str]] = []
 
     def _cb(hwnd: int, _lparam: int) -> bool:
         try:
@@ -450,19 +474,41 @@ def list_visible_window_titles() -> list[str]:
                 _user32.GetWindowTextW(hwnd, buf, length + 1)
                 text = buf.value.strip()
                 if text:
-                    titles.append(text)
+                    pid = wintypes.DWORD(0)
+                    _user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+                    windows.append((int(pid.value), text))
         except Exception:
             pass
         return True
 
     cb_ref = _WNDENUMPROC(_cb)
     _user32.EnumWindows(cb_ref, 0)
-    return titles
+    return windows
+
+
+def list_visible_window_titles() -> list[str]:
+    """Return non-empty titles of visible top-level desktop windows via EnumWindows."""
+    return [title for _pid, title in list_visible_windows_with_pids()]
 
 
 def _is_ignored_window_title(title: str) -> bool:
-    low = title.lower()
-    return any(marker in low for marker in _IGNORED_WINDOW_MARKERS)
+    text = title.strip()
+    if not text:
+        return True
+    if _IGNORED_WINDOW_EXACT_RE.match(text):
+        return True
+    return bool(_IGNORED_WINDOW_TITLE_RE.search(text))
+
+
+def _compute_ignored_game_labels(ignored: set[str]) -> set[str]:
+    ignored_game_labels: set[str] = set()
+    by_label: dict[str, list[str]] = {}
+    for exe, label in PROTECTED_GAME_PROCESSES.items():
+        by_label.setdefault(label.lower(), []).append(exe.lower())
+    for label_low, exes in by_label.items():
+        if label_low in ignored or all(e in ignored for e in exes):
+            ignored_game_labels.add(label_low)
+    return ignored_game_labels
 
 
 def check_game_name_safety(
@@ -475,9 +521,10 @@ def check_game_name_safety(
     if not cleaned:
         return None
     ignored = {str(x).strip().lower() for x in ignored_entries if str(x).strip()}
+    ignored_game_labels = _compute_ignored_game_labels(ignored)
     normalized = cleaned.replace("_", " ").replace("-", " ")
     for title, pattern in _TITLE_PATTERNS:
-        if title.lower() in ignored:
+        if title.lower() in ignored or title.lower() in ignored_game_labels:
             continue
         if pattern.search(normalized):
             return SafetyMatch(
@@ -511,8 +558,20 @@ def scan_for_protected_activity(
 
     Optional `process_names`, `window_titles`, and `running_services` override live OS queries for testing.
     """
-    procs = list(process_names) if process_names is not None else list_running_process_names()
-    titles = list(window_titles) if window_titles is not None else list_visible_window_titles()
+    pid_map: dict[int, str] = {}
+    if process_names is not None:
+        procs = list(process_names)
+    else:
+        pid_map = _list_running_process_map()
+        procs = list(pid_map.values())
+
+    if window_titles is not None:
+        window_entries: list[tuple[int | None, str]] = [(None, str(t)) for t in window_titles]
+    else:
+        if not pid_map:
+            pid_map = _list_running_process_map()
+        window_entries = [(pid, title) for pid, title in list_visible_windows_with_pids()]
+
     if running_services is not None:
         services = list(running_services)
     elif process_names is not None or window_titles is not None:
@@ -522,14 +581,7 @@ def scan_for_protected_activity(
         services = list_running_anticheat_services()
 
     ignored = {str(x).strip().lower() for x in ignored_entries if str(x).strip()}
-    # If the user explicitly ignored all built-in .exe entries for a game, align window checks too.
-    ignored_game_labels: set[str] = set()
-    by_label: dict[str, list[str]] = {}
-    for exe, label in PROTECTED_GAME_PROCESSES.items():
-        by_label.setdefault(label.lower(), []).append(exe.lower())
-    for label_low, exes in by_label.items():
-        if label_low in ignored or all(e in ignored for e in exes):
-            ignored_game_labels.add(label_low)
+    ignored_game_labels = _compute_ignored_game_labels(ignored)
 
     svc_lookup = {k.lower(): (k, v) for k, v in PROTECTED_ANTICHEAT_SERVICES.items()}
 
@@ -615,9 +667,15 @@ def scan_for_protected_activity(
             )
 
     # 3. Visible non-browser/editor desktop window titles
-    for raw_title in titles:
+    for win_pid, raw_title in window_entries:
         text = str(raw_title).strip()
-        if not text or _is_ignored_window_title(text):
+        if not text:
+            continue
+        if win_pid is not None:
+            owner_exe = pid_map.get(win_pid, "").strip().lower()
+            if owner_exe in _IGNORED_WINDOW_EXES:
+                continue
+        if _is_ignored_window_title(text):
             continue
         for title_label, pattern in _TITLE_PATTERNS:
             if title_label.lower() in ignored or title_label.lower() in ignored_game_labels:

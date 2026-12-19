@@ -1,1 +1,1 @@
-"""Modular tab panels for Lumine 12B Control Hub."""
+"""Modular tab panels for EchoSight Control Hub."""

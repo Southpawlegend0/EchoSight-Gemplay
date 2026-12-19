@@ -7,6 +7,7 @@ import gc
 import json
 import sys
 import threading
+import time
 import wave
 from ctypes import wintypes
 from pathlib import Path
@@ -57,7 +58,13 @@ from echosight.safety_guard import (
     list_running_anticheat_services,
     scan_for_protected_activity,
 )
-from echosight.services.recorder_service import build_session_dir, list_recent_sessions
+from echosight.services.recorder_service import (
+    build_session_dir,
+    format_duration,
+    list_recent_sessions,
+    reorganize_sessions,
+    summarize_sessions,
+)
 from echosight.services.replay_service import ReplayService
 from echosight.services.telemetry import TelemetryBus, TelemetrySnapshot
 from echosight.win32_input import (
@@ -83,7 +90,7 @@ from echosight.win32_input import (
 
 
 def test_version_synced_with_pyproject() -> None:
-    assert echosight.__version__ == "0.2.1"
+    assert echosight.__version__ == "0.2.2"
 
 
 def test_action_token_round_trip() -> None:
@@ -869,7 +876,24 @@ def test_hub_app_overlay_post_ui_and_wizard_safety_gate(tmp_path: Path) -> None:
     root.withdraw()
     try:
         app = EchoSightHubApp(root, config_store=store, launch_wizard=False, enable_safety_monitor=False)
+        deadline = time.perf_counter() + 2.0
+        while time.perf_counter() < deadline and not app.recorder_tab.tree.get_children():
+            app._poll_ui_queue()
+            time.sleep(0.01)
         assert len(app.recorder_tab.tree.get_children()) == 1
+
+        # ES-18: Treeview group iid collision ("a_b","c") vs ("a","b_c") must not raise TclError
+        from echosight.services.recorder_service import SessionSummary
+
+        app.recorder_tab._sessions = [
+            SessionSummary(tmp_path / "s1", "a_b", "c", "2026-12-18_a_b_c_01", 10.0, 50, 50, 1.0, "1280x720", date="2026-12-18"),
+            SessionSummary(tmp_path / "s2", "a", "b_c", "2026-12-18_a_b_c_02", 20.0, 100, 100, 2.0, "1280x720", date="2026-12-18"),
+        ]
+        app.recorder_tab._dataset_stats = summarize_sessions(app.recorder_tab._sessions)
+        app.recorder_tab.view_mode_var.set("By Game / Task / Date")
+        app.recorder_tab._render_sessions_view()
+        assert len(app.recorder_tab.tree.get_children()) == 2
+        app.recorder_tab.view_mode_var.set("Flat")
         app.overlay.update_telemetry(TelemetrySnapshot(state="RECORDING", health="OK", frames_written=5))
 
         # F-07: post_ui executes background-posted callback on main thread
@@ -957,3 +981,394 @@ def test_session_tag_auto_numbering_and_dbfs_meter(tmp_path: Path) -> None:
     d2 = build_session_dir(tmp_path, game="Palworld", tag="combat")
     assert d1.name.endswith("_palworld_combat_01")
     assert d2.name.endswith("_palworld_combat_02")
+    # Verify Game / Task / YYYY-MM-DD / session hierarchy
+    assert d1.parent.parent.name == "combat"
+    assert d1.parent.parent.parent.name == "Palworld"
+    assert d1.name.startswith(d1.parent.name + "_")
+
+
+def test_dataset_stats_format_duration_and_reorganize_sessions(tmp_path: Path) -> None:
+    assert format_duration(8.4) == "8.4s"
+    assert format_duration(45.2) == "45s"
+    assert format_duration(45.2, compact=True) == "45.2s"
+    assert format_duration(125.0) == "2m 05s"
+    assert format_duration(3665.0) == "1h 01m 05s"
+
+    raw_root = tmp_path / "raw"
+    # Legacy flat layout sessions
+    s1 = raw_root / "Palworld" / "2026-12-17_palworld_exploration_01"
+    s2 = raw_root / "Palworld" / "2026-12-18_palworld_combat_01"
+    s3 = raw_root / "Minecraft" / "2026-12-18_minecraft_exploration_01"
+    for sdir, meta in (
+        (s1, {"game": "Palworld", "tag": "exploration", "duration_s": 600.0, "windows_recorded": 3000}),
+        (s2, {"game": "Palworld", "tag": "combat", "duration_s": 300.0, "windows_recorded": 1500}),
+        (s3, {"game": "Minecraft", "tag": "exploration", "duration_s": 100.0, "windows_recorded": 500}),
+    ):
+        sdir.mkdir(parents=True)
+        (sdir / "ticks.jsonl").write_text("", encoding="utf-8")
+        (sdir / "meta.json").write_text(json.dumps(meta), encoding="utf-8")
+
+    # Dry-run should plan 3 moves without touching disk
+    dry = reorganize_sessions(raw_root, dry_run=True)
+    assert len(dry.moved) == 3
+    assert s1.exists()
+
+    # Actual reorganize moves into <Game>/<task>/<YYYY-MM-DD>/<full_stamp>
+    res = reorganize_sessions(raw_root, dry_run=False)
+    assert len(res.moved) == 3
+    assert not res.skipped
+    assert (raw_root / "Palworld" / "exploration" / "2026-12-17" / "2026-12-17_palworld_exploration_01" / "ticks.jsonl").exists()
+    assert (raw_root / "Palworld" / "combat" / "2026-12-18" / "2026-12-18_palworld_combat_01" / "ticks.jsonl").exists()
+    assert (raw_root / "Minecraft" / "exploration" / "2026-12-18" / "2026-12-18_minecraft_exploration_01" / "ticks.jsonl").exists()
+
+    # Idempotent second run
+    res2 = reorganize_sessions(raw_root, dry_run=False)
+    assert len(res2.moved) == 0
+    assert res2.already_organized == 3
+
+    # Verify list_recent_sessions + summarize_sessions totals & percentages
+    sessions = list_recent_sessions(raw_root, limit=None)
+    assert len(sessions) == 3
+    stats = summarize_sessions(sessions)
+    assert stats.total_duration_s == 1000.0
+    assert stats.total_sessions == 3
+    assert [(b.name, b.duration_s, b.pct_of_total) for b in stats.by_game] == [
+        ("Palworld", 900.0, 90.0),
+        ("Minecraft", 100.0, 10.0),
+    ]
+    assert [(b.name, b.duration_s, b.pct_of_total) for b in stats.by_task] == [
+        ("exploration", 700.0, 70.0),
+        ("combat", 300.0, 30.0),
+    ]
+    assert [(b.name, b.duration_s) for b in stats.by_game_task["Palworld"]] == [
+        ("exploration", 600.0),
+        ("combat", 300.0),
+    ]
+    assert [b.name for b in stats.by_date] == ["2026-12-18", "2026-12-17"]
+
+
+def test_audit_es01_es02_injector_close_and_nonblocking_release(monkeypatch: pytest.MonkeyPatch) -> None:
+    """ES-01, ES-02: close() retains injector on shortfall; non_blocking release never deadlocks."""
+    from echosight.win32_input import (
+        _ACTIVE_INJECTORS,
+        _INJECTOR_REGISTRY_LOCK,
+        InputInjector,
+        release_all_active_injectors,
+    )
+
+    inj = InputInjector(dry_run=False)
+    try:
+        monkeypatch.setattr(inj, "_dispatch", lambda events: len(events))
+        inj.apply_tick(0, 0, 0, ("W",))
+        assert "W" in inj.held_keys
+
+        # Simulate SendInput shortfall (0 accepted) during close()
+        monkeypatch.setattr(inj, "_dispatch", lambda _events: 0)
+        monkeypatch.setattr(InputInjector, "_dispatch", staticmethod(lambda _events: 0))
+        inj.close()
+        with _INJECTOR_REGISTRY_LOCK:
+            assert inj in _ACTIVE_INJECTORS
+        assert "W" in inj.held_keys
+
+        # ES-02: Holding inj._lock on main thread must not deadlock non_blocking release
+        with inj._lock:
+            t0 = time.perf_counter()
+            release_all_active_injectors(force_os_poll=False, non_blocking=True)
+            assert (time.perf_counter() - t0) < 0.5
+
+        # Restore dispatch -> subsequent release_all_active_injectors empties held_keys and unregisters
+        monkeypatch.setattr(inj, "_dispatch", lambda events: len(events))
+        sent = release_all_active_injectors(force_os_poll=False)
+        assert sent >= 1
+        assert len(inj.held_keys) == 0
+        with _INJECTOR_REGISTRY_LOCK:
+            assert inj not in _ACTIVE_INJECTORS
+    finally:
+        with _INJECTOR_REGISTRY_LOCK:
+            _ACTIVE_INJECTORS.discard(inj)
+
+
+def test_audit_es03_httpx_info_log_suppression(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """ES-03: configure_file_logging suppresses httpx/httpcore INFO URL credential logs."""
+    import logging
+
+    import httpx
+
+    import echosight.hub.app as hub_app
+
+    log_file = tmp_path / "echosight.log"
+    monkeypatch.setattr(hub_app, "get_log_file_path", lambda: log_file)
+    monkeypatch.setattr(hub_app, "_LOGGING_CONFIGURED", False)
+    root_logger = logging.getLogger()
+    orig_handlers = list(root_logger.handlers)
+    try:
+        hub_app.configure_file_logging()
+        assert logging.getLogger("httpx").level >= logging.WARNING
+        assert logging.getLogger("httpcore").level >= logging.WARNING
+
+        transport = httpx.MockTransport(lambda _req: httpx.Response(200, json={"data": []}))
+        with httpx.Client(transport=transport) as client:
+            client.get("https://user:secretpass@example.com/v1/models?api_key=TOPSECRET")
+
+        for h in root_logger.handlers:
+            h.flush()
+        content = log_file.read_text(encoding="utf-8") if log_file.exists() else ""
+        assert "secretpass" not in content
+        assert "TOPSECRET" not in content
+    finally:
+        for h in list(root_logger.handlers):
+            if h not in orig_handlers:
+                root_logger.removeHandler(h)
+                h.close()
+
+
+def test_audit_es04_safety_guard_window_title_precision() -> None:
+    """ES-04: Anchored window filtering catches Operation/- Steam titles while ignoring browsers/EchoSight."""
+    hits = scan_for_protected_activity(
+        process_names=[],
+        window_titles=[
+            "Call of Duty: Black Ops - Operation Midnight",
+            "Delta Force - Operation Black Hawk",
+            "Helldivers 2 - Steam",
+            "Helldivers 2 - Google Chrome",
+            "GEMINI.md - Visual Studio Code",
+            "EchoSight // Control Hub",
+        ],
+    )
+    matched = {h.matched for h in hits}
+    assert "Call of Duty" in matched
+    assert "Delta Force" in matched
+    assert "Helldivers 2" in matched
+    assert len(hits) == 3
+
+
+def test_audit_es05_es20_video_backoff_and_duplicate_dxgi_ts() -> None:
+    """ES-05, ES-20: _grab_loop sleeps on None frames and preserves _last_frame_mono on duplicate dxgi_ts."""
+    from echosight.capture_video import ScreenCapturer
+
+    cap = ScreenCapturer()
+    calls = 0
+
+    class _NoneCam:
+        is_capturing = False
+
+        def get_latest_frame(self, with_timestamp: bool = False):
+            nonlocal calls
+            calls += 1
+            return (None, None) if with_timestamp else None
+
+    cap._camera = _NoneCam()
+    cap._running = True
+    cap._stop_event.clear()
+    th = threading.Thread(target=cap._grab_loop, daemon=True)
+    th.start()
+    time.sleep(0.12)
+    cap._stop_event.set()
+    th.join(timeout=1.0)
+    assert calls <= 30
+    assert cap.is_capture_alive() is False
+
+    # ES-20: Duplicate dxgi_ts does not overwrite _last_frame_mono
+    frame = np.zeros((10, 10, 3), dtype=np.uint8)
+    seq = iter([(frame, 100.0), (frame, 100.0), (frame, 100.2)])
+
+    class _DupCam:
+        is_capturing = True
+
+        def get_latest_frame(self, with_timestamp: bool = False):
+            try:
+                return next(seq)
+            except StopIteration:
+                cap._stop_event.set()
+                return (None, None)
+
+    cap2 = ScreenCapturer()
+    cap2._camera = _DupCam()
+    cap2._running = True
+    cap2._stop_event.clear()
+    # Step manually by letting loop process first 2 then 3rd
+    cap2._last_frame = frame
+    cap2._last_frame_mono = 50.0
+    cap2._last_dxgi_ts = 100.0
+    cap2._frame_seq = 1
+    # Simulate duplicate check directly via _grab_loop with 1 duplicate then stop
+    dup_seq = iter([(frame, 100.0)])
+
+    class _OneDupCam:
+        is_capturing = True
+
+        def get_latest_frame(self, with_timestamp: bool = False):
+            try:
+                return next(dup_seq)
+            except StopIteration:
+                cap2._stop_event.set()
+                return (None, None)
+
+    cap2._camera = _OneDupCam()
+    cap2._grab_loop()
+    assert cap2._last_frame_mono == 50.0
+    assert cap2.last_frame_is_dup is True
+    assert cap2.frame_seq == 1
+
+
+def test_audit_es07_es08_es14_es15_formatter_dsp_and_robustness(tmp_path: Path) -> None:
+    """ES-07, ES-08, ES-14, ES-15: Continuous FIR boundary, nested missing meta, 8ch fold, corrupt rows, WAV mismatch."""
+    from echosight.format_dataset import _fir_tap_count, _SegmentedWavReader
+
+    # ES-07: Boundary continuity on 48 kHz 1 kHz sine across two 200 ms windows
+    sr = 48000
+    t = np.arange(int(sr * 0.4), dtype=np.float64) / sr
+    sine = np.round(20000.0 * np.sin(2.0 * np.pi * 1000.0 * t)).astype(np.int16)
+    stereo = np.stack([sine, sine], axis=1)
+    cont = stereo_to_mono_16khz(stereo, src_sample_rate=sr, target_sample_rate=16000, target_duration_ms=400)
+
+    pad = _fir_tap_count(sr, 16000) // 2
+    w0_raw = stereo[0 : 9600 + pad]
+    w0 = stereo_to_mono_16khz(w0_raw, sr, 16000, 200, left_context=0, right_context=pad)
+    w1_raw = stereo[9600 - pad : 19200]
+    w1 = stereo_to_mono_16khz(w1_raw, sr, 16000, 200, left_context=pad, right_context=0)
+    stitched = np.concatenate([w0, w1])
+    boundary_diff = np.max(np.abs(stitched[3190:3210].astype(np.int32) - cont[3190:3210].astype(np.int32)))
+    assert boundary_diff <= 2
+
+    # ES-14: 8ch raw audio uses fold_to_stereo_int16 (not flat /8 dilution)
+    ch8 = np.zeros((9600, 8), dtype=np.int16)
+    ch8[:, 0] = 16000
+    ch8[:, 1] = 16000
+    mono_8ch = stereo_to_mono_16khz(ch8, src_sample_rate=48000, target_sample_rate=16000, target_duration_ms=200)
+    assert float(np.mean(mono_8ch[100:-100])) > 4900.0
+
+    # ES-08 & ES-15: Nested session without meta.json + corrupt window_idx rows
+    sdir = tmp_path / "raw" / "Palworld" / "combat" / "2026-12-18" / "session_01"
+    (sdir / "frames").mkdir(parents=True)
+    img = np.zeros((720, 1280, 3), dtype=np.uint8)
+    ok, enc = cv2.imencode(".jpg", img)
+    assert ok
+    (sdir / "frames" / "000000.jpg").write_bytes(enc.tobytes())
+    with wave.open(str(sdir / "audio_stereo.wav"), "wb") as wf:
+        wf.setnchannels(2)
+        wf.setsampwidth(2)
+        wf.setframerate(48000)
+        wf.writeframes(stereo[:9600].tobytes())
+    (sdir / "ticks.jsonl").write_text(
+        "\n".join(
+            [
+                json.dumps({"window_idx": "bad", "frame_rel": "frames/000000.jpg", "action_token": "<|action_start|> 0 0 0 ; None ; None ; None ; None ; None ; None <|action_end|>"}),
+                json.dumps({"window_idx": -1, "frame_rel": "frames/000000.jpg", "action_token": "<|action_start|> 0 0 0 ; None ; None ; None ; None ; None ; None <|action_end|>"}),
+                json.dumps({"window_idx": 0, "frame_rel": "frames/000000.jpg", "audio_sample_start": 0, "audio_sample_end": 9600, "action_token": "<|action_start|> 0 0 0 ; None ; None ; None ; None ; None ; None <|action_end|>"}),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    out_dir = tmp_path / "formatted"
+    manifest = format_dataset(tmp_path / "raw", out_dir)
+    rows = [json.loads(line) for line in manifest.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert len(rows) == 1
+    assert rows[0]["game"] == "Palworld"
+    assert rows[0]["tag"] == "combat"
+    assert rows[0]["session_id"] == "palworld_session_01"
+
+    # ES-15: _SegmentedWavReader rejects mismatched SR across segments without handle leak
+    seg_dir = tmp_path / "seg_mismatch"
+    seg_dir.mkdir()
+    for fname, rate in (("a1.wav", 48000), ("a2.wav", 44100)):
+        with wave.open(str(seg_dir / fname), "wb") as wf:
+            wf.setnchannels(2)
+            wf.setsampwidth(2)
+            wf.setframerate(rate)
+            wf.writeframes(np.zeros((100, 2), dtype=np.int16).tobytes())
+    with pytest.raises(ValueError, match="format mismatch"):
+        _SegmentedWavReader(
+            seg_dir,
+            {"audio_segments": [{"file": "a1.wav", "start_frame": 0}, {"file": "a2.wav", "start_frame": 100}]},
+        )
+
+
+def test_audit_es11_es12_es13_es16_es19_es22_es25(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """ES-11, ES-12, ES-13, ES-16, ES-19, ES-22, ES-25 regression suite."""
+    from echosight.capture_audio import AudioDeviceInfo, WasapiLoopbackRecorder
+    from echosight.services.recorder_service import advance_tick_deadline
+
+    # ES-11: Huge 10,000s gap caps silence pad at MAX_SILENCE_PAD_S and sets clock_jump_detected
+    wav_path = tmp_path / "gap.wav"
+    rec = WasapiLoopbackRecorder(output_wav_path=wav_path)
+    info = AudioDeviceInfo(index=0, name="Mock", channels=2, sample_rate=48000)
+    rec._device_info = info
+    rec._out_channels = 2
+    rec._start_mono = 100.0
+    rec._open_wav_segment(wav_path, 48000, start_frame=0)
+    try:
+        chunk = np.zeros((1024, 2), dtype=np.int16).tobytes()
+        rec._process_chunk(info, chunk, 1024, cb_mono=10100.0, threshold=2400)
+        assert rec.clock_jump_detected is True
+        assert rec.silence_padded_frames == int(rec.MAX_SILENCE_PAD_S * 48000)
+    finally:
+        rec.stop()
+
+    # ES-12: ReplayService preserves health="ERROR" on FileNotFoundError
+    bus = TelemetryBus()
+    replay_svc = ReplayService(telemetry=bus)
+    replay_svc.start(session_dir=tmp_path / "does_not_exist", cfg=CaptureConfig(), countdown_s=0.0, dry_run=True)
+    replay_svc.join(timeout=3.0)
+    snap = bus.latest()
+    assert snap.state == "IDLE"
+    assert snap.health == "ERROR"
+
+    # ES-13: advance_tick_deadline resyncs after 1.0s stall
+    nxt, stalled = advance_tick_deadline(next_tick=10.0, now=11.0, input_period_s=1 / 30.0, stall_threshold_s=0.2)
+    assert stalled is True
+    assert nxt > 11.0
+
+    # ES-16: ConfigStore clamps invalid overlay_custom_x, overlay_position, ui_theme, capture_resolution
+    cfg_path = tmp_path / "bad_cfg.json"
+    cfg_path.write_text(
+        json.dumps(
+            {
+                "overlay_custom_x": "bad",
+                "overlay_position": "mars",
+                "ui_theme": "neon",
+                "capture_resolution": "999",
+            }
+        ),
+        encoding="utf-8",
+    )
+    loaded = ConfigStore(path=cfg_path).load()
+    assert loaded.overlay_custom_x is None
+    assert loaded.overlay_position == "top-right"
+    assert loaded.ui_theme == "echosight"
+    assert loaded.capture_resolution == "native"
+
+    # ES-19: MAX_PATH safety on deep root + 60-char slugs
+    deep_root = tmp_path / ("d" * 40) / "raw"
+    d = build_session_dir(deep_root, game="a" * 60, tag="b" * 60)
+    assert len(str(d / "frames" / "000000.jpg")) < 260
+
+    # ES-22: reorganize_sessions recovers legacy tag without meta.json and survives PermissionError
+    mig_root = tmp_path / "mig"
+    leg1 = mig_root / "Palworld" / "2026-12-18_palworld_combat_01"
+    leg2 = mig_root / "Palworld" / "2026-12-18_palworld_exploration_01"
+    for p in (leg1, leg2):
+        p.mkdir(parents=True)
+        (p / "ticks.jsonl").write_text("", encoding="utf-8")
+
+    import shutil as _shutil
+
+    orig_move = _shutil.move
+
+    def _flaky_move(src: str, dst: str):
+        if "combat_01" in src:
+            raise PermissionError("locked")
+        return orig_move(src, dst)
+
+    monkeypatch.setattr("echosight.services.recorder_service.shutil.move", _flaky_move)
+    res = reorganize_sessions(mig_root, dry_run=False)
+    assert len(res.skipped) == 1
+    assert len(res.moved) == 1
+    assert (mig_root / "Palworld" / "exploration" / "2026-12-18" / "2026-12-18_palworld_exploration_01" / "ticks.jsonl").exists()
+
+    # ES-25: strict=True rejects duplicate keys and underscore ints
+    with pytest.raises(ValueError, match="Duplicate key"):
+        parse_action_token("<|action_start|> 0 0 0 ; W W ; None ; None ; None ; None ; None <|action_end|>", strict=True)
+    with pytest.raises(ValueError, match="Invalid integer"):
+        parse_action_token("<|action_start|> 1_0 0 0 ; None ; None ; None ; None ; None ; None <|action_end|>", strict=True)

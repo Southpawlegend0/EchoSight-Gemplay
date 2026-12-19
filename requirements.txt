@@ -1,7 +1,8 @@
-dxcam>=0.0.5
+dxcam>=0.3.0
 PyAudioWPatch>=0.2.12.6
 numpy>=1.26.0
 opencv-python>=4.9.0
 httpx>=0.27.0
+certifi>=2024.0.0
 customtkinter>=5.2.0
 Pillow>=10.0.0

@@ -207,7 +207,7 @@ python -m echosight.recorder --game Palworld --resolution native --audio-mode st
 
 # 1:1 SendInput replay calibration
 python -m echosight.replay `
-  --session D:\EchoSightData\raw\Palworld\<SESSION_ID> `
+  --session D:\EchoSightData\raw\Palworld\exploration\2026-12-18\<SESSION_ID> `
   --countdown 5
 
 # Stream-format raw captures into Control baseline (720p + 16 kHz mono)
@@ -236,6 +236,14 @@ Sample formatted `dataset.jsonl` row:
 ```json
 {"session_id": "2026-12-18_palworld_exploration_01", "game": "Palworld", "tag": "exploration", "window_idx": 42, "image": "2026-12-18_palworld_exploration_01/frames/000042.jpg", "audio": "2026-12-18_palworld_exploration_01/audio/000042.wav", "action_token": "<|action_start|> 92 0 0 ; Shift W ; Shift W ; Shift W ; F W ; F W ; F <|action_end|>"}
 ```
+
+---
+
+## Uninstalling
+`EchoSight.exe` is a portable, single-file user-mode application — it writes no Windows Registry entries, installs no kernel drivers, and registers no background services. To remove it completely:
+1. Close `EchoSight.exe` (and any running CLI harness processes).
+2. Delete `EchoSight.exe` (and any desktop shortcuts you created).
+3. *(Optional)* Delete `%APPDATA%\EchoSight` to remove saved settings and logs, and delete your recordings directory (default `D:\EchoSightData`) if you no longer need your captured data.
 
 ---
 

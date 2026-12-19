@@ -9,8 +9,8 @@ The codebase is intentionally modular so new milestones (Gemma 4 live inference,
 - `src/echosight/win32_input.py` — Pure user-mode `WM_INPUT`, `GetAsyncKeyState`, `SendInput`, DPI awareness, and desktop overlay helpers.
 - `src/echosight/capture_video.py` — 5 Hz `dxcam` DXGI capture + async JPEG writer.
 - `src/echosight/capture_audio.py` — Selectable WASAPI loopback capture, ITU-R stereo 2ch fold-down, silence padding, and live RMS metering.
-- `src/echosight/format_dataset.py` — Streaming Raw-to-Control dataset formatter (`1280×720` JPEG + `200 ms` `16 kHz` mono WAV).
-- `src/echosight/safety_guard.py` — Pure user-mode read-only Last-Chance Online/Anti-Cheat Safety Guard (`CreateToolhelp32Snapshot` + `EnumWindows`).
+- `src/echosight/format_dataset.py` — Streaming Raw-to-Control dataset formatter (`1280×720` JPEG + `200 ms` `16 kHz` mono WAV with rolled-over WAV segment support and boundary-continuous adaptive FIR anti-aliasing).
+- `src/echosight/safety_guard.py` — Pure user-mode read-only Last-Chance Online/Anti-Cheat Safety Guard (`CreateToolhelp32Snapshot`, SCM `OpenSCManagerW`/`QueryServiceStatus`, and `EnumWindows`/`GetWindowThreadProcessId`).
 - `src/echosight/services/` — Canonical `RecorderService`, `ReplayService`, and `TelemetryBus` shared by both CLI and GUI.
 - `src/echosight/hub/` — Modular `customtkinter` Control Hub (`app.py`, `overlay.py`, `setup_wizard.py`, and `tabs/`). Compatibility shims `hub/recorder_service.py` and `hub/replay_service.py` re-export canonical services for legacy imports.
 

@@ -106,15 +106,16 @@ class StatusOverlay:
 
         self.apply_settings(settings)
         self._alive = True
-        self.win.after(1000, self._periodic_topmost)
+        self._topmost_after_id: str | None = self.win.after(1000, self._periodic_topmost)
 
     def _periodic_topmost(self) -> None:
+        self._topmost_after_id = None
         if not self._alive:
             return
         try:
             if self.win.winfo_exists() and self.win.state() != "withdrawn":
                 keep_window_topmost(self.win.winfo_id())
-            self.win.after(1000, self._periodic_topmost)
+            self._topmost_after_id = self.win.after(1000, self._periodic_topmost)
         except Exception:
             pass
 
@@ -198,7 +199,7 @@ class StatusOverlay:
         elif snap.game and snap.state == "RECORDING":
             suffix = f" • {snap.tag}" if snap.tag else ""
             tag = f"REC  {snap.game[:10]}{suffix[:12]}"
-        self.state_label.configure(text=tag)
+        self.state_label.configure(text=tag[:22])
 
         if snap.health == "OK":
             self.health_label.configure(text="OK", bg=t.success_bg, fg=t.success)
@@ -297,6 +298,12 @@ class StatusOverlay:
 
     def destroy(self) -> None:
         self._alive = False
+        if self._topmost_after_id is not None:
+            try:
+                self.win.after_cancel(self._topmost_after_id)
+            except Exception:
+                pass
+            self._topmost_after_id = None
         if self._drag_save_after_id is not None:
             try:
                 self.win.after_cancel(self._drag_save_after_id)

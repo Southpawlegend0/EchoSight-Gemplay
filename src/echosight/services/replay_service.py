@@ -12,6 +12,7 @@ from pathlib import Path
 
 from echosight.action_format import SubTick, parse_action_token
 from echosight.config import CaptureConfig
+from echosight.services.recorder_service import advance_tick_deadline
 from echosight.services.telemetry import TelemetryBus, TelemetrySnapshot
 from echosight.win32_input import (
     HotkeyWatcher,
@@ -46,12 +47,24 @@ def load_replay_subticks(
             except json.JSONDecodeError as exc:
                 logger.warning("Skipping corrupt JSONL line %d in %s: %s", line_no, ticks_path, exc)
                 continue
-            if not use_window_deltas and "subticks" in row:
+            if not use_window_deltas and "subticks" in row and isinstance(row["subticks"], list):
                 for st in row["subticks"]:
-                    result.append(SubTick.from_dict(st))
+                    try:
+                        if isinstance(st, dict):
+                            result.append(SubTick.from_dict(st))
+                    except (KeyError, TypeError, ValueError) as exc:
+                        logger.warning("Skipping corrupt subtick on line %d in %s: %s", line_no, ticks_path, exc)
             else:
-                win = parse_action_token(row["action_token"])
-                t_base = float(row.get("t_start", (line_no - 1) * 0.2))
+                raw_token = row.get("action_token")
+                if not isinstance(raw_token, str) or not raw_token.strip():
+                    logger.warning("Skipping line %d without action_token in %s", line_no, ticks_path)
+                    continue
+                try:
+                    win = parse_action_token(raw_token)
+                    t_base = float(row.get("t_start", (line_no - 1) * 0.2))
+                except (TypeError, ValueError) as exc:
+                    logger.warning("Skipping corrupt action_token on line %d in %s: %s", line_no, ticks_path, exc)
+                    continue
                 rem_x, rem_y = win.dx, win.dy
                 for idx, key_slice in enumerate(win.slices):
                     left = 6 - idx
@@ -143,6 +156,7 @@ class ReplayService:
             debounce_s=0.4,
         )
         hotkeys.reset()
+        error_note: str | None = None
 
         try:
             subticks = load_replay_subticks(session_dir, use_window_deltas=use_window_deltas)
@@ -189,9 +203,16 @@ class ReplayService:
             killed_via_f10 = False
             shortfall_events = 0
             last_shortfall_log_t = -10.0
+            last_stall_log_t = -10.0
 
             for st in subticks:
-                next_tick += cfg.input_period_s
+                now_mono = time.perf_counter()
+                next_tick, stalled = advance_tick_deadline(
+                    next_tick, now_mono, cfg.input_period_s, cfg.video_period_s
+                )
+                if stalled and now_mono - last_stall_log_t >= 5.0:
+                    last_stall_log_t = now_mono
+                    self._on_log("[WARN] Replay scheduler stall detected; resyncing 30 Hz clock.")
                 sleep_until(next_tick)
 
                 if self._stop_requested.is_set():
@@ -259,10 +280,16 @@ class ReplayService:
                 f"(drift {drift_ms:+.2f} ms){extra}. All keys released."
             )
         except Exception as exc:
+            error_note = str(exc)[:48] or "Replay failed"
             self._on_log(f"[ERROR] Replay failed: {exc}")
         finally:
             injector.close()
             with self._lock:
                 self._running = False
                 self._stop_requested.clear()
-            self.telemetry.publish(TelemetrySnapshot(state="IDLE", health="OK", health_note="Ready"))
+            if error_note is not None:
+                self.telemetry.publish(
+                    TelemetrySnapshot(state="IDLE", health="ERROR", health_note=error_note)
+                )
+            else:
+                self.telemetry.publish(TelemetrySnapshot(state="IDLE", health="OK", health_note="Ready"))

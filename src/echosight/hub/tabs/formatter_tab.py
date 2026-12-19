@@ -103,7 +103,7 @@ class FormatterTab(ctk.CTkFrame):
             height=38,
             fg_color=t.bg_btn_secondary,
             hover_color=t.bg_btn_secondary_hover,
-            command=lambda: self.ctx.open_folder(Path(self.out_var.get())),
+            command=self._open_output_folder,
         )
         self.btn_open_out.pack(side="right", padx=12, pady=10)
 
@@ -117,6 +117,7 @@ class FormatterTab(ctk.CTkFrame):
         self.card.configure(fg_color=t.bg_card, border_color=t.border_card)
         self.bar.configure(fg_color=t.bg_well, border_color=t.border_subtle)
         self.btn_run.configure(fg_color=t.accent, hover_color=t.accent_hover, text_color=t.accent_text)
+        self.btn_cancel.configure(fg_color=t.danger_bg)
         self.btn_open_out.configure(fg_color=t.bg_btn_secondary, hover_color=t.bg_btn_secondary_hover)
         self.progress_bar.configure(progress_color=t.accent)
         self.progress_lbl.configure(text_color=t.text_muted)
@@ -125,6 +126,12 @@ class FormatterTab(ctk.CTkFrame):
     def sync_from_settings(self) -> None:
         self.src_var.set(self.ctx.settings.raw_data_root)
         self.out_var.set(self.ctx.settings.formatted_data_root)
+
+    def _open_output_folder(self) -> None:
+        try:
+            self.ctx.open_folder(Path(self.out_var.get()))
+        except OSError as exc:
+            self.ctx.log(f"[FMT] Could not open output folder: {exc}")
 
     def _pick(self, var: tk.StringVar) -> None:
         chosen = filedialog.askdirectory(initialdir=var.get())

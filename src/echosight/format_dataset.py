@@ -25,11 +25,13 @@ from typing import TextIO
 import cv2
 import numpy as np
 
+from echosight.capture_audio import fold_to_stereo_int16
 from echosight.config import CaptureConfig, sanitize_slug
 
 logger = logging.getLogger(__name__)
 
 _TRAILING_NUM_RE = re.compile(r"^(.*?)_(\d+)$")
+_DATE_EXACT_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 
 def read_wav_int16(wav_path: Path) -> tuple[np.ndarray, int]:
@@ -108,20 +110,34 @@ class _SegmentedWavReader:
                     break
 
         running_start = 0
-        for declared_start, wav_path in paths_with_starts:
-            wf = wave.open(str(wav_path), "rb")
-            if wf.getsampwidth() != 2:
-                sw = wf.getsampwidth()
-                wf.close()
-                raise ValueError(f"Expected 16-bit PCM WAV, got {sw * 8}-bit: {wav_path}")
-            if not self._handles:
-                self.sample_rate = wf.getframerate()
-                self.channels = wf.getnchannels()
-            nframes = wf.getnframes()
-            seg_start = declared_start if declared_start >= running_start else running_start
-            seg_end = seg_start + nframes
-            self._handles.append((seg_start, seg_end, wf))
-            running_start = seg_end
+        try:
+            for declared_start, wav_path in paths_with_starts:
+                wf = wave.open(str(wav_path), "rb")
+                try:
+                    if wf.getsampwidth() != 2:
+                        sw = wf.getsampwidth()
+                        raise ValueError(f"Expected 16-bit PCM WAV, got {sw * 8}-bit: {wav_path}")
+                    sr = wf.getframerate()
+                    ch = wf.getnchannels()
+                    if not self._handles:
+                        self.sample_rate = sr
+                        self.channels = ch
+                    elif sr != self.sample_rate or ch != self.channels:
+                        raise ValueError(
+                            f"WAV segment {wav_path.name} format mismatch: "
+                            f"expected {self.sample_rate}Hz/{self.channels}ch, got {sr}Hz/{ch}ch"
+                        )
+                    nframes = wf.getnframes()
+                    seg_start = declared_start if declared_start >= running_start else running_start
+                    seg_end = seg_start + nframes
+                    self._handles.append((seg_start, seg_end, wf))
+                    running_start = seg_end
+                except Exception:
+                    wf.close()
+                    raise
+        except Exception:
+            self.close()
+            raise
 
     def read_slice(self, start_frame: int, end_frame: int) -> np.ndarray:
         if not self._handles or end_frame <= start_frame:
@@ -147,23 +163,42 @@ class _SegmentedWavReader:
         self._handles.clear()
 
 
+def _fir_tap_count(
+    src_sample_rate: int,
+    target_sample_rate: int,
+    num_taps: int | None = None,
+) -> int:
+    """Return odd FIR tap count scaled with source sample rate."""
+    if num_taps is not None:
+        return max(3, int(num_taps) | 1)
+    if src_sample_rate <= target_sample_rate:
+        return 1
+    return max(63, int(round(63.0 * (src_sample_rate / 48000.0))) | 1)
+
+
 def _lowpass_fir_antialias(
     signal: np.ndarray,
     src_sample_rate: int,
     target_sample_rate: int,
     num_taps: int | None = None,
+    left_context: int = 0,
+    right_context: int = 0,
 ) -> np.ndarray:
-    """Apply a sample-rate-adaptive windowed-sinc low-pass FIR filter before downsampling."""
+    """Apply a sample-rate-adaptive windowed-sinc low-pass FIR filter before downsampling.
+
+    When `left_context` / `right_context` real neighboring samples are prepended/appended to
+    `signal`, only the missing portion of `pad = taps // 2` is edge-padded, eliminating
+    boundary discontinuities between consecutive 200 ms windows.
+    """
+    lc = max(0, int(left_context))
+    rc = max(0, int(right_context))
+    core_len = len(signal) - lc - rc
+    if core_len <= 0:
+        return np.zeros(0, dtype=np.float32)
     if src_sample_rate <= target_sample_rate or len(signal) < 4:
-        return signal
+        return signal[lc : len(signal) - rc if rc > 0 else len(signal)].astype(np.float32, copy=False)
 
-    # Scale odd tap count with source sample rate so 96 kHz (127 taps) & 192 kHz (255 taps)
-    # maintain sharp transition bands matching 48 kHz (63 taps).
-    if num_taps is None:
-        taps = max(63, int(round(63.0 * (src_sample_rate / 48000.0))) | 1)
-    else:
-        taps = max(3, int(num_taps) | 1)
-
+    taps = _fir_tap_count(src_sample_rate, target_sample_rate, num_taps=num_taps)
     # Cutoff at 0.84 * Nyquist_target (0.42 * target_sample_rate = 6.72 kHz for 16 kHz output)
     # using a Blackman window in float64 for clean >55 dB stopband attenuation.
     fc = 0.42 * (target_sample_rate / float(src_sample_rate))
@@ -171,8 +206,20 @@ def _lowpass_fir_antialias(
     kernel = np.sinc(2.0 * fc * n) * np.blackman(taps)
     kernel /= float(np.sum(kernel))
     pad = taps // 2
-    padded = np.pad(signal.astype(np.float64, copy=False), (pad, pad), mode="edge")
-    return np.convolve(padded, kernel, mode="valid").astype(np.float32)
+
+    sig64 = signal.astype(np.float64, copy=False)
+    if lc > pad:
+        sig64 = sig64[lc - pad :]
+        lc = pad
+    if rc > pad:
+        sig64 = sig64[: len(sig64) - (rc - pad)]
+        rc = pad
+
+    pad_l = pad - lc
+    pad_r = pad - rc
+    if pad_l > 0 or pad_r > 0:
+        sig64 = np.pad(sig64, (pad_l, pad_r), mode="edge")
+    return np.convolve(sig64, kernel, mode="valid").astype(np.float32)
 
 
 def stereo_to_mono_16khz(
@@ -180,15 +227,36 @@ def stereo_to_mono_16khz(
     src_sample_rate: int,
     target_sample_rate: int = 16000,
     target_duration_ms: int = 200,
+    left_context: int = 0,
+    right_context: int = 0,
 ) -> np.ndarray:
-    """Downmix multi-channel int16 PCM to mono, anti-alias filter, and resample to 200 ms @ 16 kHz."""
+    """Downmix multi-channel int16 PCM to mono, anti-alias filter, and resample to 200 ms @ 16 kHz.
+
+    Multi-channel (>2ch) raw audio is folded down to stereo via `fold_to_stereo_int16` before
+    L/R mono averaging so FL/FR are not diluted by LFE/surround channels. Note: standard mono
+    averaging (L+R)/2 will cancel purely phase-inverted stereo signals; keep raw stereo WAVs
+    for Phase 2 stereo experiments.
+    """
     target_samples = int(round(target_sample_rate * (target_duration_ms / 1000.0)))
     if pcm_slice.size == 0 or src_sample_rate <= 0:
         return np.zeros(target_samples, dtype=np.int16)
 
-    mono = pcm_slice.astype(np.float32).mean(axis=1)
+    if pcm_slice.ndim == 2 and pcm_slice.shape[1] > 2:
+        pcm_slice = fold_to_stereo_int16(pcm_slice, pcm_slice.shape[1])
+
+    mono = pcm_slice.astype(np.float32).mean(axis=1) if pcm_slice.ndim == 2 else pcm_slice.astype(np.float32)
     if src_sample_rate > target_sample_rate:
-        mono = _lowpass_fir_antialias(mono, src_sample_rate, target_sample_rate)
+        mono = _lowpass_fir_antialias(
+            mono,
+            src_sample_rate,
+            target_sample_rate,
+            left_context=left_context,
+            right_context=right_context,
+        )
+    elif left_context > 0 or right_context > 0:
+        lc = max(0, int(left_context))
+        rc = max(0, int(right_context))
+        mono = mono[lc : len(mono) - rc if rc > 0 else len(mono)]
 
     if src_sample_rate != target_sample_rate and len(mono) > 1:
         if src_sample_rate > target_sample_rate and src_sample_rate % target_sample_rate == 0:
@@ -254,12 +322,30 @@ def discover_sessions(raw_dir: Path) -> list[Path]:
     return sorted((p.parent for p in raw_dir.rglob("ticks.jsonl")), key=_session_path_sort_key)
 
 
+def _infer_session_game_and_tag(session_dir: Path, meta: dict) -> tuple[str, str]:
+    """Infer (game, tag) from meta.json, falling back to nested <Game>/<task>/<YYYY-MM-DD>/<stamp>."""
+    game = str(meta.get("game", "")).strip()
+    tag = str(meta.get("tag", "")).strip()
+    parent = session_dir.parent
+    if _DATE_EXACT_RE.match(parent.name):
+        task_dir = parent.parent
+        game_dir = task_dir.parent
+        if not tag and task_dir.name:
+            tag = task_dir.name
+        if not game and game_dir.name:
+            game = game_dir.name
+    if not game:
+        game = parent.name or "untitled"
+    return game, tag
+
+
 def _build_safe_session_id(
     session_dir: Path,
     meta: dict,
     used_session_ids: set[str] | None = None,
 ) -> tuple[str, str]:
-    raw_game = str(meta.get("game_slug") or meta.get("game") or session_dir.parent.name)
+    inferred_game, _inferred_tag = _infer_session_game_and_tag(session_dir, meta)
+    raw_game = str(meta.get("game_slug") or meta.get("game") or inferred_game)
     game_slug = sanitize_slug(raw_game, "untitled").lower()
     folder_slug = sanitize_slug(session_dir.name, "session")
 
@@ -271,7 +357,7 @@ def _build_safe_session_id(
     session_id = base_id
     if used_session_ids is not None:
         if session_id.lower() in used_session_ids:
-            digest = hashlib.sha1(str(session_dir.resolve()).encode("utf-8")).hexdigest()[:8]
+            digest = hashlib.sha256(str(session_dir.resolve()).encode("utf-8")).hexdigest()[:8]
             session_id = f"{base_id}_{digest}"
         used_session_ids.add(session_id.lower())
     return session_id, game_slug
@@ -308,8 +394,7 @@ def format_session(
         except Exception as exc:
             logger.warning("Failed reading meta.json in %s: %s", session_dir, exc)
 
-    display_game = str(meta.get("game", session_dir.parent.name))
-    tag = str(meta.get("tag", ""))
+    display_game, tag = _infer_session_game_and_tag(session_dir, meta)
     session_id, _game_slug = _build_safe_session_id(session_dir, meta, used_session_ids=used_session_ids)
 
     resolved_out_root = out_root.resolve()
@@ -321,6 +406,16 @@ def format_session(
     out_audio_dir = out_session_dir / "audio"
     out_frames_dir.mkdir(parents=True, exist_ok=True)
     out_audio_dir.mkdir(parents=True, exist_ok=True)
+    for stale in out_frames_dir.glob("*.jpg"):
+        try:
+            stale.unlink()
+        except OSError:
+            pass
+    for stale in out_audio_dir.glob("*.wav"):
+        try:
+            stale.unlink()
+        except OSError:
+            pass
 
     encode_params = [int(cv2.IMWRITE_JPEG_QUALITY), max(1, min(100, int(jpeg_quality)))]
     records: list[dict] = []
@@ -352,7 +447,14 @@ def format_session(
                     skipped_rows += 1
                     continue
 
-                win_idx = int(row["window_idx"])
+                try:
+                    win_idx = int(row["window_idx"])
+                except (TypeError, ValueError):
+                    skipped_rows += 1
+                    continue
+                if win_idx < 0:
+                    skipped_rows += 1
+                    continue
                 frame_rel = row.get("frame_rel")
                 if not frame_rel:
                     skipped_rows += 1
@@ -377,15 +479,32 @@ def format_session(
                     logger.warning("Failed writing resized frame %s", dst_frame_path)
                     continue
 
-                a_start = max(0, int(row.get("audio_sample_start", 0)))
-                a_end = max(a_start, int(row.get("audio_sample_end", a_start)))
-                audio_slice = audio_reader.read_slice(a_start, a_end)
+                try:
+                    a_start = max(0, int(row.get("audio_sample_start", 0)))
+                    a_end = max(a_start, int(row.get("audio_sample_end", a_start)))
+                except (TypeError, ValueError):
+                    skipped_rows += 1
+                    continue
+
+                fir_pad = (
+                    _fir_tap_count(audio_reader.sample_rate, target_audio_sr) // 2
+                    if audio_reader.sample_rate > target_audio_sr
+                    else 0
+                )
+                read_start = max(0, a_start - fir_pad)
+                read_end = a_end + fir_pad
+                audio_slice = audio_reader.read_slice(read_start, read_end)
+                left_avail = min(len(audio_slice), a_start - read_start)
+                core_expected = a_end - a_start
+                right_avail = max(0, len(audio_slice) - left_avail - core_expected)
 
                 mono_16k = stereo_to_mono_16khz(
                     audio_slice,
                     src_sample_rate=audio_reader.sample_rate,
                     target_sample_rate=target_audio_sr,
                     target_duration_ms=audio_window_ms,
+                    left_context=left_avail,
+                    right_context=right_avail,
                 )
                 dst_audio_path = out_audio_dir / f"{win_idx:06d}.wav"
                 write_mono_wav_int16(dst_audio_path, mono_16k, sample_rate=target_audio_sr)
@@ -468,7 +587,11 @@ def format_dataset(
                         sess_windows = sum(1 for _ in counter_fp)
                 total_windows += sess_windows
                 if on_progress is not None:
-                    on_progress(idx, total_sessions, f"{sdir.parent.name}/{sdir.name} ({sess_windows} windows)")
+                    try:
+                        rel_label = sdir.relative_to(raw_dir).as_posix()
+                    except ValueError:
+                        rel_label = sdir.name
+                    on_progress(idx, total_sessions, f"{rel_label} ({sess_windows} windows)")
                 else:
                     print(f"[FMT] {sdir.name}: {sess_windows} windows formatted")
 

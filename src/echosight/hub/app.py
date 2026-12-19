@@ -88,6 +88,8 @@ def configure_file_logging() -> Path | None:
         root_logger = logging.getLogger()
         root_logger.setLevel(logging.INFO)
         root_logger.addHandler(handler)
+        logging.getLogger("httpx").setLevel(logging.WARNING)
+        logging.getLogger("httpcore").setLevel(logging.WARNING)
 
         orig_excepthook = sys.excepthook
 
@@ -128,9 +130,13 @@ def open_in_explorer(path: Path) -> None:
     """Open a directory in Windows File Explorer, creating it first if needed."""
     path.mkdir(parents=True, exist_ok=True)
     if sys.platform == "win32":
-        os.startfile(str(path))  # type: ignore[attr-defined]
+        os.startfile(str(path))  # type: ignore[attr-defined]  # noqa: S606
     else:
-        subprocess.Popen(["xdg-open", str(path)])
+        import shutil
+
+        opener = shutil.which("xdg-open")
+        if opener:
+            subprocess.Popen([opener, str(path)])  # noqa: S603
 
 
 def _find_asset(filename: str) -> Path | None:
@@ -443,12 +449,19 @@ class EchoSightHubApp:
             self.gemplay_badge.configure(fg_color=t.bg_card, text_color=t.text_muted)
         self.btn_open_raw.configure(fg_color=t.bg_btn_secondary, hover_color=t.bg_btn_secondary_hover, border_color=t.border_card)
         self.btn_open_fmt.configure(fg_color=t.bg_btn_secondary, hover_color=t.bg_btn_secondary_hover, border_color=t.border_card)
-        tab_sel = "#0e7490" if t.key == "echosight" else t.accent
+        if hasattr(self, "status_pill"):
+            cur_state = self.telemetry.latest().state
+            if cur_state == "RECORDING":
+                self.status_pill.configure(fg_color=t.danger_bg, text_color=t.danger)
+            elif cur_state in ("REPLAYING", "AGENT_LIVE"):
+                self.status_pill.configure(fg_color=t.accent_soft_bg, text_color=t.accent)
+            else:
+                self.status_pill.configure(fg_color=t.success_bg, text_color=t.success)
         self.tabview.configure(
             fg_color=t.bg_tabview,
             border_color=t.border_card,
             segmented_button_fg_color=t.bg_card,
-            segmented_button_selected_color=tab_sel,
+            segmented_button_selected_color=t.tab_selected,
             segmented_button_selected_hover_color=t.accent_hover,
             segmented_button_unselected_color=t.bg_card,
             segmented_button_unselected_hover_color=t.bg_btn_secondary,
@@ -721,6 +734,8 @@ class EchoSightHubApp:
                 toggle_edge
                 and self.settings.global_hotkeys_enabled
                 and not self._wizard_open
+                and not getattr(self.formatter_tab, "_running", False)
+                and self._safety_alert_dialog is None
             ):
                 self._append_log("[HOTKEY] F9 detected — starting recording.")
                 self.recorder_tab.start_recording()

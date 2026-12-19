@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import base64
 import ctypes
+import datetime as dt
 import json
 import logging
+import math
 import os
 import re
 import shutil
@@ -109,6 +111,7 @@ def unprotect_secret(stored: str | None) -> str:
         return ""
     text = str(stored)
     if not text.startswith(DPAPI_PREFIX):
+        logger.warning("Stored secret lacks '%s' prefix (legacy plaintext); will be re-encrypted on next save.", DPAPI_PREFIX)
         return text
     if os.name != "nt" or _crypt32 is None or _kernel32 is None:
         return ""
@@ -131,6 +134,8 @@ def unprotect_secret(stored: str | None) -> str:
             finally:
                 if blob_out.pbData:
                     _kernel32.LocalFree(ctypes.cast(blob_out.pbData, wintypes.HLOCAL))
+        err = ctypes.get_last_error()
+        logger.warning("DPAPI CryptUnprotectData failed (win32 err=%d).", err)
     except Exception as exc:
         logger.warning("DPAPI decryption failed: %s", exc)
         return ""
@@ -412,6 +417,18 @@ class HubSettings:
         return self.local_endpoint_url.strip().rstrip("/"), self.local_model_name.strip(), local_key
 
 
+def _coerce_optional_int(val: object) -> int | None:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        f = float(val)  # type: ignore[arg-type]
+        if not math.isfinite(f):
+            return None
+        return int(round(f))
+    except (TypeError, ValueError):
+        return None
+
+
 def _clamp_settings(settings: HubSettings) -> HubSettings:
     defaults = HubSettings()
     try:
@@ -419,13 +436,41 @@ def _clamp_settings(settings: HubSettings) -> HubSettings:
     except (TypeError, ValueError):
         settings.jpeg_quality = defaults.jpeg_quality
     try:
-        settings.overlay_opacity = round(max(0.20, min(1.0, float(settings.overlay_opacity))), 2)
+        op = float(settings.overlay_opacity)
+        settings.overlay_opacity = round(max(0.20, min(1.0, op)), 2) if math.isfinite(op) else defaults.overlay_opacity
     except (TypeError, ValueError):
         settings.overlay_opacity = defaults.overlay_opacity
     try:
         settings.monitor_idx = max(0, int(settings.monitor_idx))
     except (TypeError, ValueError):
         settings.monitor_idx = 0
+    settings.overlay_custom_x = _coerce_optional_int(settings.overlay_custom_x)
+    settings.overlay_custom_y = _coerce_optional_int(settings.overlay_custom_y)
+    if settings.overlay_position not in ("top-left", "top-right", "bottom-left", "bottom-right", "custom"):
+        settings.overlay_position = defaults.overlay_position
+    if settings.ui_theme not in ("echosight", "dark"):
+        settings.ui_theme = defaults.ui_theme
+    raw_res = str(settings.capture_resolution or "").strip()
+    if raw_res.lower() == "native":
+        settings.capture_resolution = "native"
+    elif parse_resolution(raw_res) is None:
+        settings.capture_resolution = defaults.capture_resolution
+    for bool_attr in (
+        "setup_completed",
+        "global_hotkeys_enabled",
+        "audio_chimes_enabled",
+        "online_safety_guard_enabled",
+        "online_safety_auto_exit_on_anticheat",
+        "overlay_enabled",
+        "overlay_auto_show_only",
+        "overlay_click_through",
+        "store_api_key_in_config",
+        "enable_thinking",
+        "mtp_speculative_enabled",
+    ):
+        val = getattr(settings, bool_attr)
+        if not isinstance(val, bool):
+            setattr(settings, bool_attr, bool(getattr(defaults, bool_attr)))
     if not isinstance(settings.game_presets, list) or not all(isinstance(x, str) for x in settings.game_presets):
         settings.game_presets = list(defaults.game_presets)
     if not isinstance(settings.tag_presets, list) or not all(isinstance(x, str) for x in settings.tag_presets):
@@ -456,6 +501,9 @@ class ConfigStore:
     def _backup_corrupt_file(self) -> None:
         try:
             bak_path = self.path.with_name(f"{self.path.name}.corrupt.bak")
+            if bak_path.exists():
+                stamp = dt.datetime.now().strftime("%Y%m%d_%H%M%S")
+                bak_path = self.path.with_name(f"{self.path.name}.corrupt.{stamp}.bak")
             shutil.copy2(self.path, bak_path)
             self.last_load_warning = f"Corrupt config backed up to {bak_path.name}; defaults restored."
             logger.warning("%s", self.last_load_warning)
@@ -475,6 +523,7 @@ class ConfigStore:
 
             valid_fields = set(HubSettings.__dataclass_fields__)
             filtered = {k: v for k, v in raw.items() if k in valid_fields}
+            warnings: list[str] = []
 
             for secret_field in ("api_key", "local_api_key"):
                 if secret_field in filtered:
@@ -483,16 +532,22 @@ class ConfigStore:
                         filtered[secret_field] = ""
                     else:
                         raw_str = str(raw_val)
+                        if raw_str and not raw_str.startswith(DPAPI_PREFIX):
+                            msg = f"Stored '{secret_field}' was unencrypted plaintext; re-save to protect with DPAPI."
+                            warnings.append(msg)
                         decrypted = unprotect_secret(raw_str)
                         if raw_str.startswith(DPAPI_PREFIX) and not decrypted:
                             self._preserved_encrypted[secret_field] = raw_str
-                            self.last_load_warning = (
+                            msg = (
                                 f"Could not decrypt stored '{secret_field}' via DPAPI "
                                 "(preserving encrypted blob until replaced)."
                             )
-                            logger.warning("%s", self.last_load_warning)
+                            warnings.append(msg)
+                            logger.warning("%s", msg)
                         filtered[secret_field] = decrypted
 
+            if warnings:
+                self.last_load_warning = " ".join(warnings)
             return _clamp_settings(HubSettings(**filtered))
         except Exception as exc:
             logger.warning("Failed loading config %s: %s", self.path, exc)

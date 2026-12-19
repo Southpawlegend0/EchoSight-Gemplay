@@ -1039,6 +1039,7 @@ class InputInjector:
         self.dry_run = dry_run
         self._lock = threading.Lock()
         self._held: set[str] = set()
+        self._closing: bool = False
         self.last_dispatch_shortfall: int = 0
         with _INJECTOR_REGISTRY_LOCK:
             _ACTIVE_INJECTORS.add(self)
@@ -1107,11 +1108,24 @@ class InputInjector:
                     self._held.add(key_name)
             return sent
 
-    def release_all(self) -> int:
-        with self._lock:
+    def _try_release_all(
+        self,
+        *,
+        non_blocking: bool = False,
+        timeout: float | None = None,
+    ) -> tuple[bool, int]:
+        if non_blocking:
+            acquired = self._lock.acquire(blocking=False)
+        elif timeout is not None:
+            acquired = self._lock.acquire(timeout=timeout)
+        else:
+            acquired = self._lock.acquire()
+        if not acquired:
+            return False, 0
+        try:
             if not self._held:
                 self.last_dispatch_shortfall = 0
-                return 0
+                return True, 0
             staged: list[tuple[INPUT, str]] = []
             for name in sorted(self._held):
                 spec = KEY_BY_NAME[name]
@@ -1125,7 +1139,7 @@ class InputInjector:
             if self.dry_run:
                 self._held.clear()
                 self.last_dispatch_shortfall = 0
-                return len(staged)
+                return True, len(staged)
 
             events = [item[0] for item in staged]
             sent = max(0, min(len(events), self._dispatch(events)))
@@ -1133,12 +1147,27 @@ class InputInjector:
 
             for _inp, key_name in staged[:sent]:
                 self._held.discard(key_name)
-            return sent
+            return True, sent
+        finally:
+            self._lock.release()
+
+    def release_all(self, non_blocking: bool = False) -> int:
+        _acquired, sent = self._try_release_all(non_blocking=non_blocking)
+        return sent
 
     def close(self) -> None:
+        self._closing = True
         self.release_all()
-        with _INJECTOR_REGISTRY_LOCK:
-            _ACTIVE_INJECTORS.discard(self)
+        remaining = len(self.held_keys)
+        if remaining == 0:
+            with _INJECTOR_REGISTRY_LOCK:
+                _ACTIVE_INJECTORS.discard(self)
+        else:
+            logger.warning(
+                "InputInjector.close() left %d held key(s); keeping registered for retry.",
+                remaining,
+            )
+            release_all_active_injectors(force_os_poll=True)
 
     @staticmethod
     def _dispatch(events: Sequence[INPUT]) -> int:
@@ -1146,18 +1175,59 @@ class InputInjector:
         return int(user32.SendInput(len(events), arr, ctypes.sizeof(INPUT)))
 
 
-def release_all_active_injectors(force_os_poll: bool = False) -> int:
+def release_all_active_injectors(
+    force_os_poll: bool = False,
+    *,
+    non_blocking: bool = False,
+    lock_timeout: float | None = None,
+) -> int:
     """Release all keys held by any active InputInjector (and optionally any OS-down tracked keys)."""
     total = 0
-    with _INJECTOR_REGISTRY_LOCK:
-        injectors = list(_ACTIVE_INJECTORS)
+    contended = False
+    if non_blocking:
+        reg_acquired = _INJECTOR_REGISTRY_LOCK.acquire(blocking=False)
+    elif lock_timeout is not None:
+        reg_acquired = _INJECTOR_REGISTRY_LOCK.acquire(timeout=lock_timeout)
+    else:
+        reg_acquired = _INJECTOR_REGISTRY_LOCK.acquire()
+
+    if reg_acquired:
+        try:
+            injectors = list(_ACTIVE_INJECTORS)
+        finally:
+            _INJECTOR_REGISTRY_LOCK.release()
+    else:
+        injectors = []
+        contended = True
+
+    to_discard: list[InputInjector] = []
     for inj in injectors:
         try:
-            total += inj.release_all()
+            ok, sent = inj._try_release_all(non_blocking=non_blocking, timeout=lock_timeout)
+            if not ok:
+                contended = True
+            else:
+                total += sent
+                if inj._closing and not inj.held_keys:
+                    to_discard.append(inj)
         except Exception:
             pass
 
-    if force_os_poll:
+    if to_discard:
+        if non_blocking:
+            cleanup_ok = _INJECTOR_REGISTRY_LOCK.acquire(blocking=False)
+        elif lock_timeout is not None:
+            cleanup_ok = _INJECTOR_REGISTRY_LOCK.acquire(timeout=lock_timeout)
+        else:
+            cleanup_ok = _INJECTOR_REGISTRY_LOCK.acquire()
+        if cleanup_ok:
+            try:
+                for inj in to_discard:
+                    _ACTIVE_INJECTORS.discard(inj)
+            finally:
+                _INJECTOR_REGISTRY_LOCK.release()
+
+    if force_os_poll or contended:
         events: list[INPUT] = []
         for spec in TRACKED_KEYS:
             if is_vk_down(spec.vk):
@@ -1173,7 +1243,7 @@ def release_all_active_injectors(force_os_poll: bool = False) -> int:
 
 def _on_console_ctrl(_ctrl_type: int) -> bool:
     try:
-        release_all_active_injectors()
+        release_all_active_injectors(lock_timeout=1.5)
     except Exception:
         pass
     # Return False so default Windows console/signal termination continues
@@ -1202,7 +1272,7 @@ def _install_process_safety_handlers() -> None:
                 def _make_handler(previous: object, sig_num: int):
                     def _handler(signum: int, frame: object) -> None:
                         try:
-                            release_all_active_injectors()
+                            release_all_active_injectors(force_os_poll=False, non_blocking=True)
                         except Exception:
                             pass
                         if callable(previous):

@@ -11,6 +11,7 @@ import customtkinter as ctk
 
 from echosight.hub.tabs.base import HubContext
 from echosight.hub.theme import ThemePalette
+from echosight.replay import read_session_game_name
 from echosight.services.telemetry import TelemetrySnapshot
 
 
@@ -105,6 +106,7 @@ class ReplayTab(ctk.CTkFrame):
         self.card.configure(fg_color=t.bg_card, border_color=t.border_card)
         self.bar.configure(fg_color=t.bg_well, border_color=t.border_subtle)
         self.btn_start.configure(fg_color=t.accent, hover_color=t.accent_hover, text_color=t.accent_text)
+        self.btn_stop.configure(fg_color=t.danger)
         self.status_lbl.configure(text_color=t.text_muted)
 
     def set_session(self, session_dir: Path) -> None:
@@ -119,11 +121,12 @@ class ReplayTab(ctk.CTkFrame):
         if self.ctx.recorder.is_recording:
             messagebox.showwarning("Busy", "Stop recording before starting replay.")
             return
-        if not self.ctx.check_online_safety(None):
-            return
         sess_path = Path(self.session_var.get().strip())
         if not sess_path.exists():
             messagebox.showwarning("Missing Session", "Select a valid recorded session folder first.")
+            return
+        session_game = read_session_game_name(sess_path)
+        if not self.ctx.check_online_safety(session_game):
             return
         try:
             countdown = float(self.countdown_var.get())

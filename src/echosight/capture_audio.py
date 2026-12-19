@@ -220,6 +220,8 @@ class WasapiLoopbackRecorder:
     """
 
     SILENCE_GAP_THRESHOLD_S = 0.050
+    MAX_SILENCE_PAD_S = 60.0
+    _MAX_PENDING_CHUNKS = 256
 
     def __init__(
         self,
@@ -240,11 +242,15 @@ class WasapiLoopbackRecorder:
         self._wav: wave.Wave_write | None = None
         self._lock = threading.Lock()
         self._stop_event = threading.Event()
-        self._queue: queue.Queue[tuple[bytes, int, float] | None] = queue.Queue(maxsize=256)
+        self._queue: queue.SimpleQueue[tuple[bytes, int, float, float | None] | None] = queue.SimpleQueue()
         self._writer_thread: threading.Thread | None = None
         self._sample_frames_written = 0
         self._silence_padded_frames = 0
         self._dropped_chunks = 0
+        self._clock_jump_detected = False
+        self._adc_vs_qpc_drift_ms = 0.0
+        self._first_adc_time: float | None = None
+        self._first_cb_mono: float = 0.0
         self._segment_bytes_written = 0
         self._total_bytes_written = 0
         self._segments: list[dict[str, int | str]] = []
@@ -254,6 +260,16 @@ class WasapiLoopbackRecorder:
         self._rms_l = 0.0
         self._rms_r = 0.0
         self._last_audio_mono = 0.0
+
+    @property
+    def clock_jump_detected(self) -> bool:
+        with self._lock:
+            return self._clock_jump_detected
+
+    @property
+    def adc_vs_qpc_drift_ms(self) -> float:
+        with self._lock:
+            return self._adc_vs_qpc_drift_ms
 
     @property
     def device_info(self) -> AudioDeviceInfo | None:
@@ -398,45 +414,61 @@ class WasapiLoopbackRecorder:
     def start(self) -> AudioDeviceInfo:
         import pyaudiowpatch as pyaudio
 
-        self.output_wav_path.parent.mkdir(parents=True, exist_ok=True)
-        self._pa = pyaudio.PyAudio()
-        info = resolve_loopback_device(self._pa, self.device_name)
-        self._device_info = info
-        self._out_channels = 2 if self.channel_mode == "stereo" else info.channels
-        self._stop_event.clear()
-        self._sample_frames_written = 0
-        self._silence_padded_frames = 0
-        self._dropped_chunks = 0
-        self._total_bytes_written = 0
-        self._segments = []
-
-        self._open_wav_segment(self.output_wav_path, info.sample_rate, start_frame=0)
-        self._start_mono = time.perf_counter()
-        self._last_audio_mono = self._start_mono
-
-        self._writer_thread = threading.Thread(
-            target=self._writer_loop, args=(info,), name="EchoSightAudioWriter", daemon=True
-        )
-        self._writer_thread.start()
-
-        def _callback(in_data: bytes, frame_count: int, time_info: dict, status: int):
+        while not self._queue.empty():
             try:
-                self._queue.put_nowait((in_data, int(frame_count), time.perf_counter()))
-            except queue.Full:
-                self._dropped_chunks += 1
-            return (None, pyaudio.paContinue)
+                self._queue.get_nowait()
+            except queue.Empty:
+                break
 
-        self._stream = self._pa.open(
-            format=pyaudio.paInt16,
-            channels=info.channels,
-            rate=info.sample_rate,
-            input=True,
-            input_device_index=info.index,
-            frames_per_buffer=self.frames_per_buffer,
-            stream_callback=_callback,
-        )
-        self._stream.start_stream()
-        return info
+        try:
+            self.output_wav_path.parent.mkdir(parents=True, exist_ok=True)
+            self._pa = pyaudio.PyAudio()
+            info = resolve_loopback_device(self._pa, self.device_name)
+            self._device_info = info
+            self._out_channels = 2 if self.channel_mode == "stereo" else info.channels
+            self._stop_event.clear()
+            self._sample_frames_written = 0
+            self._silence_padded_frames = 0
+            self._dropped_chunks = 0
+            self._clock_jump_detected = False
+            self._adc_vs_qpc_drift_ms = 0.0
+            self._first_adc_time = None
+            self._first_cb_mono = 0.0
+            self._total_bytes_written = 0
+            self._segments = []
+
+            self._open_wav_segment(self.output_wav_path, info.sample_rate, start_frame=0)
+
+            self._writer_thread = threading.Thread(
+                target=self._writer_loop, args=(info,), name="EchoSightAudioWriter", daemon=True
+            )
+            self._writer_thread.start()
+
+            def _callback(in_data: bytes, frame_count: int, time_info: dict, status: int):
+                if self._queue.qsize() >= self._MAX_PENDING_CHUNKS:
+                    self._dropped_chunks += 1
+                    return (None, pyaudio.paContinue)
+                adc_t = time_info.get("input_buffer_adc_time") if isinstance(time_info, dict) else None
+                self._queue.put_nowait((in_data, int(frame_count), time.perf_counter(), adc_t))
+                return (None, pyaudio.paContinue)
+
+            self._stream = self._pa.open(
+                format=pyaudio.paInt16,
+                channels=info.channels,
+                rate=info.sample_rate,
+                input=True,
+                input_device_index=info.index,
+                frames_per_buffer=self.frames_per_buffer,
+                stream_callback=_callback,
+            )
+            self._stream.start_stream()
+            # Anchor session clock AFTER stream actually starts so WASAPI init latency doesn't pad Window 0
+            self._start_mono = time.perf_counter()
+            self._last_audio_mono = self._start_mono
+            return info
+        except Exception:
+            self.stop()
+            raise
 
     def _process_chunk(
         self,
@@ -445,7 +477,18 @@ class WasapiLoopbackRecorder:
         frame_count: int,
         cb_mono: float,
         threshold: int,
+        adc_time: float | None = None,
     ) -> None:
+        frame_bytes = max(1, info.channels * 2)
+        usable_bytes = (len(in_data) // frame_bytes) * frame_bytes
+        if usable_bytes <= 0:
+            return
+        if usable_bytes != len(in_data):
+            in_data = in_data[:usable_bytes]
+        frame_count = min(int(frame_count), usable_bytes // frame_bytes)
+        if frame_count <= 0:
+            return
+
         pcm = np.frombuffer(in_data, dtype=np.int16)
         stereo = fold_to_stereo_int16(pcm, info.channels)
         rms_l, rms_r = compute_stereo_rms(stereo)
@@ -453,11 +496,30 @@ class WasapiLoopbackRecorder:
         with self._lock:
             if self._wav is None:
                 return
-            elapsed_s = max(0.0, cb_mono - self._start_mono)
+            if adc_time is not None and adc_time > 0.0:
+                if self._first_adc_time is None:
+                    self._first_adc_time = float(adc_time)
+                    self._first_cb_mono = cb_mono
+                else:
+                    adc_elapsed = float(adc_time) - self._first_adc_time
+                    qpc_elapsed = cb_mono - self._first_cb_mono
+                    self._adc_vs_qpc_drift_ms = round((adc_elapsed - qpc_elapsed) * 1000.0, 2)
+
+            start_anchor = self._start_mono if self._start_mono > 0.0 else cb_mono
+            elapsed_s = max(0.0, cb_mono - start_anchor)
             expected_before = max(0, int(round(elapsed_s * info.sample_rate)) - frame_count)
             delta = expected_before - self._sample_frames_written
+            max_pad_frames = int(round(self.MAX_SILENCE_PAD_S * info.sample_rate))
 
             if delta > threshold:
+                if delta > max_pad_frames:
+                    logger.warning(
+                        "Audio clock jump detected (%.1fs gap); capping silence pad at %.0fs.",
+                        delta / float(info.sample_rate),
+                        self.MAX_SILENCE_PAD_S,
+                    )
+                    self._clock_jump_detected = True
+                    delta = max_pad_frames
                 self._write_silence_frames_locked(delta, info.sample_rate)
             elif delta < -threshold:
                 # Incoming packet overlaps already-written timeline beyond hysteresis: trim leading frames
@@ -481,6 +543,7 @@ class WasapiLoopbackRecorder:
 
     def _writer_loop(self, info: AudioDeviceInfo) -> None:
         threshold = int(info.sample_rate * self.SILENCE_GAP_THRESHOLD_S)
+        max_pad_frames = int(round(self.MAX_SILENCE_PAD_S * info.sample_rate))
         while True:
             try:
                 item = self._queue.get(timeout=0.1)
@@ -490,16 +553,13 @@ class WasapiLoopbackRecorder:
                 continue
 
             if item is None:
-                self._queue.task_done()
                 break
 
-            in_data, frame_count, cb_mono = item
+            in_data, frame_count, cb_mono, adc_time = item
             try:
-                self._process_chunk(info, in_data, frame_count, cb_mono, threshold)
+                self._process_chunk(info, in_data, frame_count, cb_mono, threshold, adc_time=adc_time)
             except Exception as exc:
                 logger.warning("Audio writer error: %s", exc)
-            finally:
-                self._queue.task_done()
 
         # Final trailing silence pad up to stop time so trailing silent windows stay aligned
         with self._lock:
@@ -507,6 +567,14 @@ class WasapiLoopbackRecorder:
                 stop_expected = int(round(max(0.0, time.perf_counter() - self._start_mono) * info.sample_rate))
                 trailing = stop_expected - self._sample_frames_written
                 if trailing > 0:
+                    if trailing > max_pad_frames:
+                        logger.warning(
+                            "Audio trailing gap %.1fs exceeded cap; capping silence pad at %.0fs.",
+                            trailing / float(info.sample_rate),
+                            self.MAX_SILENCE_PAD_S,
+                        )
+                        self._clock_jump_detected = True
+                        trailing = max_pad_frames
                     self._write_silence_frames_locked(trailing, info.sample_rate)
 
     def stop(self) -> None:
@@ -522,19 +590,25 @@ class WasapiLoopbackRecorder:
 
         self._stop_event.set()
         if self._writer_thread is not None:
-            try:
-                self._queue.put(None, timeout=0.5)
-            except queue.Full:
-                pass
+            self._queue.put_nowait(None)
             self._writer_thread.join(timeout=4.0)
-            self._writer_thread = None
+            if self._writer_thread.is_alive():
+                logger.warning("Audio writer thread did not finish within 4.0s timeout.")
+            else:
+                self._writer_thread = None
 
-        with self._lock:
-            if self._wav is not None:
-                try:
-                    self._wav.close()
-                finally:
-                    self._wav = None
+        acquired = self._lock.acquire(timeout=2.0)
+        if acquired:
+            try:
+                if self._wav is not None:
+                    try:
+                        self._wav.close()
+                    finally:
+                        self._wav = None
+            finally:
+                self._lock.release()
+        else:
+            logger.warning("Audio lock busy during stop(); skipping WAV close to avoid hanging shutdown.")
 
         if self._pa is not None:
             try:
@@ -546,7 +620,7 @@ class WasapiLoopbackRecorder:
 class AudioLevelMonitor:
     """Lightweight non-recording WASAPI loopback listener for live VU meter previews in the Hub.
 
-    PortAudio callbacks only push raw PCM bytes onto a bounded queue (zero NumPy, zero locks),
+    PortAudio callbacks only push raw PCM bytes onto a lock-free SimpleQueue (zero NumPy, zero locks),
     while a background consumer thread computes stereo fold-down and RMS metering.
     """
 
@@ -556,7 +630,7 @@ class AudioLevelMonitor:
         self._stream: Any | None = None
         self._lock = threading.Lock()
         self._stop_event = threading.Event()
-        self._queue: queue.Queue[bytes | None] = queue.Queue(maxsize=16)
+        self._queue: queue.SimpleQueue[bytes | None] = queue.SimpleQueue()
         self._worker: threading.Thread | None = None
         self._rms_l = 0.0
         self._rms_r = 0.0
@@ -574,58 +648,74 @@ class AudioLevelMonitor:
     def start(self) -> AudioDeviceInfo:
         import pyaudiowpatch as pyaudio
 
-        self._pa = pyaudio.PyAudio()
-        info = resolve_loopback_device(self._pa, self.device_name)
-        self._stop_event.clear()
-
-        def _consumer() -> None:
-            while True:
-                try:
-                    raw = self._queue.get(timeout=0.1)
-                except queue.Empty:
-                    if self._stop_event.is_set():
-                        break
-                    continue
-                if raw is None:
-                    break
-                pcm = np.frombuffer(raw, dtype=np.int16)
-                stereo = fold_to_stereo_int16(pcm, info.channels)
-                rms_l, rms_r = compute_stereo_rms(stereo)
-                with self._lock:
-                    self._rms_l = max(self._rms_l * 0.85, rms_l)
-                    self._rms_r = max(self._rms_r * 0.85, rms_r)
-                    self._last_t = time.perf_counter()
-
-        self._worker = threading.Thread(
-            target=_consumer, name="EchoSightAudioMeter", daemon=True
-        )
-        self._worker.start()
-
-        def _callback(in_data: bytes, frame_count: int, time_info: dict, status: int):
+        while not self._queue.empty():
             try:
-                self._queue.put_nowait(in_data)
-            except queue.Full:
-                try:
-                    self._queue.get_nowait()
-                except queue.Empty:
-                    pass
-                try:
-                    self._queue.put_nowait(in_data)
-                except queue.Full:
-                    pass
-            return (None, pyaudio.paContinue)
+                self._queue.get_nowait()
+            except queue.Empty:
+                break
 
-        self._stream = self._pa.open(
-            format=pyaudio.paInt16,
-            channels=info.channels,
-            rate=info.sample_rate,
-            input=True,
-            input_device_index=info.index,
-            frames_per_buffer=1024,
-            stream_callback=_callback,
-        )
-        self._stream.start_stream()
-        return info
+        try:
+            self._pa = pyaudio.PyAudio()
+            info = resolve_loopback_device(self._pa, self.device_name)
+            self._stop_event.clear()
+
+            def _consumer() -> None:
+                frame_bytes = max(1, info.channels * 2)
+                while True:
+                    try:
+                        raw = self._queue.get(timeout=0.1)
+                    except queue.Empty:
+                        if self._stop_event.is_set():
+                            break
+                        continue
+                    if raw is None:
+                        break
+                    # Drop stale backlog in consumer so RT callback stays lock-free
+                    while self._queue.qsize() > 16:
+                        try:
+                            nxt = self._queue.get_nowait()
+                        except queue.Empty:
+                            break
+                        if nxt is None:
+                            return
+                        raw = nxt
+                    try:
+                        usable = (len(raw) // frame_bytes) * frame_bytes
+                        if usable <= 0:
+                            continue
+                        pcm = np.frombuffer(raw[:usable], dtype=np.int16)
+                        stereo = fold_to_stereo_int16(pcm, info.channels)
+                        rms_l, rms_r = compute_stereo_rms(stereo)
+                        with self._lock:
+                            self._rms_l = max(self._rms_l * 0.85, rms_l)
+                            self._rms_r = max(self._rms_r * 0.85, rms_r)
+                            self._last_t = time.perf_counter()
+                    except Exception as exc:
+                        logger.debug("AudioLevelMonitor consumer skipped malformed buffer: %s", exc)
+
+            self._worker = threading.Thread(
+                target=_consumer, name="EchoSightAudioMeter", daemon=True
+            )
+            self._worker.start()
+
+            def _callback(in_data: bytes, frame_count: int, time_info: dict, status: int):
+                self._queue.put_nowait(in_data)
+                return (None, pyaudio.paContinue)
+
+            self._stream = self._pa.open(
+                format=pyaudio.paInt16,
+                channels=info.channels,
+                rate=info.sample_rate,
+                input=True,
+                input_device_index=info.index,
+                frames_per_buffer=1024,
+                stream_callback=_callback,
+            )
+            self._stream.start_stream()
+            return info
+        except Exception:
+            self.stop()
+            raise
 
     def get_levels(self) -> tuple[float, float]:
         with self._lock:

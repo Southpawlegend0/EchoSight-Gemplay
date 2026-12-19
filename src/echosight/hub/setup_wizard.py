@@ -477,18 +477,24 @@ class SetupWizard(ctk.CTkToplevel):
 
         if self._post_ui is not None:
             self._post_ui(_safe)
-        else:
-            try:
-                if self.winfo_exists():
-                    self.after(0, _safe)
-            except tk.TclError:
-                pass
+        elif threading.current_thread() is threading.main_thread():
+            _safe()
 
     def _test_endpoint(self) -> None:
         t = self._theme
         is_local = self.provider_mode_var.get() == "local"
         raw_url = self.local_url_var.get() if is_local else self.api_url_var.get()
         api_key = (self.local_key_var.get() if is_local else self.api_key_var.get()).strip()
+        if not api_key:
+            import os
+
+            if is_local:
+                api_key = os.environ.get("ECHOSIGHT_LOCAL_API_KEY", "").strip()
+            else:
+                env_name = (self._settings.api_key_env_var or "ECHOSIGHT_API_KEY").strip()
+                api_key = os.environ.get(env_name, "").strip()
+                if not api_key and env_name == "OPENAI_API_KEY":
+                    api_key = os.environ.get("OPENAI_API_KEY", "").strip()
 
         try:
             base_url, insecure_remote_http = validate_endpoint_url(raw_url)
@@ -566,10 +572,19 @@ class SetupWizard(ctk.CTkToplevel):
         s.overlay_position = self.overlay_pos_var.get()
         s.audio_chimes_enabled = bool(self.chimes_var.get())
         s.provider_mode = self.provider_mode_var.get()
-        s.local_endpoint_url = self.local_url_var.get().strip() or s.local_endpoint_url
+        local_url = self.local_url_var.get().strip() or s.local_endpoint_url
+        api_url = self.api_url_var.get().strip() or s.api_base_url
+        active_url = local_url if s.provider_mode == "local" else api_url
+        try:
+            validate_endpoint_url(active_url)
+        except ValueError as exc:
+            if hasattr(self, "ping_status") and self.ping_status.winfo_exists():
+                self.ping_status.configure(text=str(exc)[:70], text_color=self._theme.danger)
+            return
+        s.local_endpoint_url = local_url
         s.local_model_name = self.local_model_var.get().strip() or s.local_model_name
         s.local_api_key = self.local_key_var.get().strip()
-        s.api_base_url = self.api_url_var.get().strip() or s.api_base_url
+        s.api_base_url = api_url
         s.api_model_name = self.api_model_var.get().strip() or s.api_model_name
         s.api_key = self.api_key_var.get().strip()
         s.store_api_key_in_config = bool(self.store_key_var.get())

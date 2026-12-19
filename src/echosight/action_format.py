@@ -9,12 +9,15 @@ Example:
 
 from __future__ import annotations
 
+import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 
+_STRICT_INT_RE = re.compile(r"^[+-]?\d+$")
+
 ACTION_START = "<|action_start|>"
 ACTION_END = "<|action_end|>"
-NONE_KEY_TOKEN = "None"
+NONE_KEY_TOKEN = "None"  # noqa: S105
 
 _INT32_MIN = -(2**31)
 _INT32_MAX = 2**31 - 1
@@ -113,10 +116,10 @@ def parse_action_token(token: str, *, strict: bool = False) -> ActionWindow:
             raise ValueError(f"Unexpected nested action delimiters in token: {token!r}")
         text = inner
     else:
-        if text.startswith(ACTION_START):
-            text = text[len(ACTION_START) :].strip()
-        if text.endswith(ACTION_END):
-            text = text[: -len(ACTION_END)].strip()
+        if ACTION_START in text:
+            text = text[text.find(ACTION_START) + len(ACTION_START) :].strip()
+        if ACTION_END in text:
+            text = text[: text.find(ACTION_END)].strip()
 
     parts = [p.strip() for p in text.split(";")]
     if len(parts) != 7:
@@ -127,6 +130,10 @@ def parse_action_token(token: str, *, strict: bool = False) -> ActionWindow:
     delta_tokens = parts[0].split()
     if len(delta_tokens) != 3:
         raise ValueError(f"Expected 3 integer mouse deltas (dX dY dZ), got {parts[0]!r}")
+    if strict:
+        for dt_tok in delta_tokens:
+            if not _STRICT_INT_RE.fullmatch(dt_tok):
+                raise ValueError(f"Invalid integer token in strict mode: {dt_tok!r}")
     dx, dy, dz = int(delta_tokens[0]), int(delta_tokens[1]), int(delta_tokens[2])
 
     if strict:
@@ -147,10 +154,13 @@ def parse_action_token(token: str, *, strict: bool = False) -> ActionWindow:
             slices.append(())
         else:
             names = tuple(raw_slice.split())
-            if strict and valid_keys is not None:
-                unknown = [k for k in names if k not in valid_keys]
-                if unknown:
-                    raise ValueError(f"Unknown key name(s) in strict mode: {unknown!r}")
+            if strict:
+                if len(set(names)) != len(names):
+                    raise ValueError(f"Duplicate key name(s) in strict mode slice: {names!r}")
+                if valid_keys is not None:
+                    unknown = [k for k in names if k not in valid_keys]
+                    if unknown:
+                        raise ValueError(f"Unknown key name(s) in strict mode: {unknown!r}")
             slices.append(names)
 
     return ActionWindow(dx=dx, dy=dy, dz=dz, slices=tuple(slices))

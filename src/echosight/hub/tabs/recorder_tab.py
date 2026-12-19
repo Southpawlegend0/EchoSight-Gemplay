@@ -6,6 +6,7 @@ import json
 import shutil
 import threading
 import tkinter as tk
+from collections import defaultdict
 from pathlib import Path
 from tkinter import messagebox, ttk
 
@@ -16,7 +17,13 @@ from echosight.capture_audio import AudioLevelMonitor, list_wasapi_loopback_devi
 from echosight.config import CAPTURE_RESOLUTION_PRESETS, DEFAULT_AUDIO_DEVICE
 from echosight.hub.tabs.base import HubContext
 from echosight.hub.theme import ThemePalette
-from echosight.services.recorder_service import SessionSummary, list_recent_sessions
+from echosight.services.recorder_service import (
+    DatasetStats,
+    SessionSummary,
+    format_duration,
+    list_recent_sessions,
+    summarize_sessions,
+)
 from echosight.services.telemetry import TelemetrySnapshot
 
 
@@ -27,6 +34,11 @@ class RecorderTab(ctk.CTkFrame):
         super().__init__(master, fg_color="transparent")
         self.ctx = ctx
         self._sessions: list[SessionSummary] = []
+        self._dataset_stats: DatasetStats = summarize_sessions([])
+        self._iid_to_session: dict[str, SessionSummary] = {}
+        self._sort_col: str = "stamp"
+        self._sort_desc: bool = True
+        self._refresh_seq: int = 0
         self._preview_img_ref: ctk.CTkImage | None = None
         self._current_preview_pil: Image.Image | None = None
         self._current_frames: list[Path] = []
@@ -42,6 +54,9 @@ class RecorderTab(ctk.CTkFrame):
         self.res_var = tk.StringVar(value=ctx.settings.capture_resolution)
         self.audio_dev_var = tk.StringVar(value=ctx.settings.audio_device_name)
         self.audio_mode_var = tk.StringVar(value=ctx.settings.audio_channel_mode)
+        self.view_mode_var = tk.StringVar(value="Flat")
+        self.filter_game_var = tk.StringVar(value="All Games")
+        self.filter_task_var = tk.StringVar(value="All Tasks")
 
         self._build_ui()
         self.refresh_audio_devices()
@@ -69,7 +84,6 @@ class RecorderTab(ctk.CTkFrame):
         )
         self.game_combo.pack(side="left", padx=(0, 3))
         self.game_combo._entry.bind("<Return>", lambda _e: self._remember_current_game())
-        self.game_combo._entry.bind("<FocusOut>", lambda _e: self._remember_current_game())
 
         self.btn_add_game = ctk.CTkButton(
             r1,
@@ -91,7 +105,6 @@ class RecorderTab(ctk.CTkFrame):
         )
         self.tag_combo.pack(side="left", padx=(0, 3))
         self.tag_combo._entry.bind("<Return>", lambda _e: self._remember_current_tag())
-        self.tag_combo._entry.bind("<FocusOut>", lambda _e: self._remember_current_tag())
 
         self.btn_add_tag = ctk.CTkButton(
             r1,
@@ -232,11 +245,109 @@ class RecorderTab(ctk.CTkFrame):
         self.paned.add(self.left_card, minsize=420, stretch="always")
 
         lhdr = ctk.CTkFrame(self.left_card, fg_color="transparent")
-        lhdr.pack(fill="x", padx=12, pady=(10, 6))
+        lhdr.pack(fill="x", padx=12, pady=(10, 4))
         ctk.CTkLabel(lhdr, text="Recorded Sessions", font=ctk.CTkFont(size=13, weight="bold")).pack(side="left")
-        ctk.CTkButton(
+        self.total_time_lbl = ctk.CTkLabel(
+            lhdr,
+            text="Total: 0.0s  •  0 sessions",
+            font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"),
+            text_color=t.accent,
+        )
+        self.total_time_lbl.pack(side="left", padx=(10, 6))
+        self.btn_refresh_sessions = ctk.CTkButton(
             lhdr, text="Refresh", width=72, height=26, fg_color=t.bg_btn_secondary, hover_color=t.bg_btn_secondary_hover, command=self.refresh_sessions
-        ).pack(side="right")
+        )
+        self.btn_refresh_sessions.pack(side="right")
+
+        # Per-Game & Per-Task Totals + % Dataset Breakdown Strip
+        self.totals_frame = ctk.CTkFrame(
+            self.left_card, fg_color=t.bg_well, corner_radius=8, border_width=1, border_color=t.border_subtle
+        )
+        self.totals_frame.pack(fill="x", padx=10, pady=(0, 6))
+
+        self.games_summary_lbl = ctk.CTkLabel(
+            self.totals_frame,
+            text="By Game: —",
+            font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"),
+            text_color=t.text_primary,
+            anchor="w",
+            justify="left",
+        )
+        self.games_summary_lbl.pack(fill="x", padx=10, pady=(6, 2))
+
+        self.tasks_summary_lbl = ctk.CTkLabel(
+            self.totals_frame,
+            text="By Task: —",
+            font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"),
+            text_color=t.text_primary,
+            anchor="w",
+            justify="left",
+        )
+        self.tasks_summary_lbl.pack(fill="x", padx=10, pady=(2, 6))
+        self.totals_frame.bind("<Configure>", self._on_totals_resize)
+
+        # View Mode & Game/Task Filters Row
+        frow = ctk.CTkFrame(self.left_card, fg_color="transparent")
+        frow.pack(fill="x", padx=12, pady=(0, 6))
+
+        ctk.CTkLabel(frow, text="View:", font=ctk.CTkFont(size=11, weight="bold"), text_color=t.text_muted).pack(
+            side="left", padx=(0, 4)
+        )
+        self.view_mode_menu = ctk.CTkOptionMenu(
+            frow,
+            variable=self.view_mode_var,
+            values=["Flat", "By Game / Task / Date", "By Task", "By Date"],
+            width=155,
+            height=24,
+            font=ctk.CTkFont(size=11),
+            fg_color=t.bg_btn_secondary,
+            button_color=t.accent,
+            button_hover_color=t.accent_hover,
+            command=self._on_view_or_filter_changed,
+        )
+        self.view_mode_menu.pack(side="left", padx=(0, 8))
+
+        ctk.CTkLabel(frow, text="Game:", font=ctk.CTkFont(size=11, weight="bold"), text_color=t.text_muted).pack(
+            side="left", padx=(0, 4)
+        )
+        self.filter_game_menu = ctk.CTkOptionMenu(
+            frow,
+            variable=self.filter_game_var,
+            values=["All Games"],
+            width=115,
+            height=24,
+            font=ctk.CTkFont(size=11),
+            fg_color=t.bg_btn_secondary,
+            button_color=t.accent,
+            button_hover_color=t.accent_hover,
+            command=self._on_game_filter_changed,
+        )
+        self.filter_game_menu.pack(side="left", padx=(0, 8))
+
+        ctk.CTkLabel(frow, text="Task:", font=ctk.CTkFont(size=11, weight="bold"), text_color=t.text_muted).pack(
+            side="left", padx=(0, 4)
+        )
+        self.filter_task_menu = ctk.CTkOptionMenu(
+            frow,
+            variable=self.filter_task_var,
+            values=["All Tasks"],
+            width=110,
+            height=24,
+            font=ctk.CTkFont(size=11),
+            fg_color=t.bg_btn_secondary,
+            button_color=t.accent,
+            button_hover_color=t.accent_hover,
+            command=self._on_view_or_filter_changed,
+        )
+        self.filter_task_menu.pack(side="left", padx=(0, 6))
+
+        self.filtered_summary_lbl = ctk.CTkLabel(
+            frow,
+            text="",
+            font=ctk.CTkFont(family="Consolas", size=10),
+            text_color=t.accent,
+        )
+        self.filtered_summary_lbl.pack(side="right")
 
         style = ttk.Style()
         try:
@@ -278,20 +389,27 @@ class RecorderTab(ctk.CTkFrame):
             foreground=[("selected", "#ffffff")],
         )
 
-        cols = ("game", "tag", "stamp", "dur", "win", "size")
+        cols = ("game", "tag", "date", "stamp", "dur", "pct", "win", "size")
         self.tree = ttk.Treeview(self.left_card, columns=cols, show="headings", style="EchoSight.Treeview")
-        self.tree.heading("game", text="Game")
-        self.tree.heading("tag", text="Tag")
-        self.tree.heading("stamp", text="Session Folder")
-        self.tree.heading("dur", text="Duration")
-        self.tree.heading("win", text="5 Hz Win")
-        self.tree.heading("size", text="Size")
-        self.tree.column("game", width=90)
-        self.tree.column("tag", width=85)
-        self.tree.column("stamp", width=185)
-        self.tree.column("dur", width=62, anchor="e")
-        self.tree.column("win", width=68, anchor="e")
-        self.tree.column("size", width=68, anchor="e")
+        self.tree.heading("#0", text="Group")
+        self.tree.column("#0", width=160, stretch=False)
+        self.tree.heading("game", text="Game", command=lambda: self._sort_flat_by("game"))
+        self.tree.heading("tag", text="Task", command=lambda: self._sort_flat_by("tag"))
+        self.tree.heading("date", text="Date", command=lambda: self._sort_flat_by("date"))
+        self.tree.heading("stamp", text="Session Folder", command=lambda: self._sort_flat_by("stamp"))
+        self.tree.heading("dur", text="Duration", command=lambda: self._sort_flat_by("dur"))
+        self.tree.heading("pct", text="% Data", command=lambda: self._sort_flat_by("pct"))
+        self.tree.heading("win", text="5 Hz Win", command=lambda: self._sort_flat_by("win"))
+        self.tree.heading("size", text="Size", command=lambda: self._sort_flat_by("size"))
+        self.tree.column("game", width=80)
+        self.tree.column("tag", width=78)
+        self.tree.column("date", width=78)
+        self.tree.column("stamp", width=165)
+        self.tree.column("dur", width=68, anchor="e")
+        self.tree.column("pct", width=56, anchor="e")
+        self.tree.column("win", width=62, anchor="e")
+        self.tree.column("size", width=64, anchor="e")
+        self._configure_tree_tags(t)
         self.tree.pack(fill="both", expand=True, padx=10, pady=(0, 10))
         self.tree.bind("<<TreeviewSelect>>", self._on_session_selected)
         self.tree.bind("<Double-1>", lambda _e: self._open_selected())
@@ -404,11 +522,31 @@ class RecorderTab(ctk.CTkFrame):
             command=self._delete_selected,
         ).pack(side="right")
 
+    def _configure_tree_tags(self, t: ThemePalette) -> None:
+        self.tree.tag_configure(
+            "group_l1", background=t.bg_btn_secondary, foreground=t.text_primary, font=("Segoe UI", 9, "bold")
+        )
+        self.tree.tag_configure(
+            "group_l2", background=t.bg_card, foreground=t.accent, font=("Segoe UI", 9, "bold")
+        )
+        self.tree.tag_configure(
+            "group_l3", background=t.bg_well, foreground=t.text_muted, font=("Segoe UI", 9, "bold")
+        )
+
     def apply_theme(self, t: ThemePalette) -> None:
         self.paned.configure(bg=t.border_card)
         self.top_card.configure(fg_color=t.bg_card, border_color=t.border_card)
         self.left_card.configure(fg_color=t.bg_card, border_color=t.border_card)
         self.right_card.configure(fg_color=t.bg_card, border_color=t.border_card)
+        self.total_time_lbl.configure(text_color=t.accent)
+        self.btn_refresh_sessions.configure(fg_color=t.bg_btn_secondary, hover_color=t.bg_btn_secondary_hover)
+        self.totals_frame.configure(fg_color=t.bg_well, border_color=t.border_subtle)
+        self.games_summary_lbl.configure(text_color=t.text_primary)
+        self.tasks_summary_lbl.configure(text_color=t.text_primary)
+        self.filtered_summary_lbl.configure(text_color=t.accent)
+        self.view_mode_menu.configure(fg_color=t.bg_btn_secondary, button_color=t.accent, button_hover_color=t.accent_hover)
+        self.filter_game_menu.configure(fg_color=t.bg_btn_secondary, button_color=t.accent, button_hover_color=t.accent_hover)
+        self.filter_task_menu.configure(fg_color=t.bg_btn_secondary, button_color=t.accent, button_hover_color=t.accent_hover)
         self.preview_container.configure(fg_color=t.bg_well)
         self.scrub_slider.configure(progress_color=t.accent)
         self.token_preview_lbl.configure(text_color=t.accent)
@@ -454,6 +592,7 @@ class RecorderTab(ctk.CTkFrame):
             background=[("selected", "#0e7490" if t.key == "echosight" else t.accent_hover)],
             foreground=[("selected", "#ffffff")],
         )
+        self._configure_tree_tags(t)
 
     # ------------------------------------------------------------------
     # Actions & Telemetry
@@ -638,23 +777,336 @@ class RecorderTab(ctk.CTkFrame):
     # ------------------------------------------------------------------
 
     def refresh_sessions(self) -> None:
-        self._sessions = list_recent_sessions(Path(self.ctx.settings.raw_data_root))
+        self._refresh_seq += 1
+        seq = self._refresh_seq
+        raw_root = Path(self.ctx.settings.raw_data_root)
+        try:
+            self.btn_refresh_sessions.configure(state="disabled", text="Scanning...")
+        except Exception:
+            pass
+
+        def _scan_worker() -> None:
+            sessions = list_recent_sessions(raw_root, limit=None)
+            stats = summarize_sessions(sessions)
+
+            def _apply() -> None:
+                if not self.winfo_exists() or seq != self._refresh_seq:
+                    return
+                self._sessions = sessions
+                self._dataset_stats = stats
+                self._update_filter_options()
+                self._render_sessions_view()
+                try:
+                    self.btn_refresh_sessions.configure(state="normal", text="Refresh")
+                except Exception:
+                    pass
+
+            self.ctx.post_ui(_apply)
+
+        threading.Thread(target=_scan_worker, name="EchoSightSessionScan", daemon=True).start()
+
+    def _update_filter_options(self) -> None:
+        games = ["All Games"] + [b.name for b in self._dataset_stats.by_game]
+        if self.filter_game_var.get() not in games:
+            self.filter_game_var.set("All Games")
+        self.filter_game_menu.configure(values=games)
+        self._refresh_task_filter_options()
+
+    def _refresh_task_filter_options(self) -> None:
+        sel_game = self.filter_game_var.get()
+        if sel_game != "All Games" and sel_game in self._dataset_stats.by_game_task:
+            tasks = ["All Tasks"] + [b.name for b in self._dataset_stats.by_game_task[sel_game]]
+        else:
+            tasks = ["All Tasks"] + [b.name for b in self._dataset_stats.by_task]
+        if self.filter_task_var.get() not in tasks:
+            self.filter_task_var.set("All Tasks")
+        self.filter_task_menu.configure(values=tasks)
+
+    def _on_game_filter_changed(self, _value: str) -> None:
+        self._refresh_task_filter_options()
+        self._render_sessions_view()
+
+    def _on_view_or_filter_changed(self, _value: str) -> None:
+        self._render_sessions_view()
+
+    def _sort_flat_by(self, col: str) -> None:
+        if self._sort_col == col:
+            self._sort_desc = not self._sort_desc
+        else:
+            self._sort_col = col
+            self._sort_desc = col in ("stamp", "date", "dur", "pct", "win", "size")
+        if self.view_mode_var.get() == "Flat":
+            self._render_sessions_view()
+
+    def _filtered_sessions(self) -> list[SessionSummary]:
+        sel_game = self.filter_game_var.get()
+        sel_task = self.filter_task_var.get()
+        out = self._sessions
+        if sel_game != "All Games":
+            out = [s for s in out if (s.game or "untitled") == sel_game]
+        if sel_task != "All Tasks":
+            out = [s for s in out if (s.tag or "session") == sel_task]
+        return out
+
+    def _pct_str(self, duration_s: float, total_s: float) -> str:
+        if total_s <= 0:
+            return "0.0%"
+        return f"{(duration_s / total_s) * 100.0:.1f}%"
+
+    def _on_totals_resize(self, event=None) -> None:
+        width = max(240, (event.width if event is not None else self.totals_frame.winfo_width()) - 20)
+        self.games_summary_lbl.configure(wraplength=width)
+        self.tasks_summary_lbl.configure(wraplength=width)
+
+    def _update_totals_header(self, filtered: list[SessionSummary]) -> None:
+        stats = self._dataset_stats
+        total_dur_str = format_duration(stats.total_duration_s)
+        size_str = f"{stats.total_size_mb / 1024:.2f} GB" if stats.total_size_mb >= 1024 else f"{stats.total_size_mb:.1f} MB"
+        self.total_time_lbl.configure(
+            text=f"Total: {total_dur_str}  •  {stats.total_sessions} sessions  •  {size_str}"
+        )
+
+        # Per-Game summary line
+        if stats.by_game:
+            game_parts = [
+                f"{b.name} {format_duration(b.duration_s)} ({b.pct_of_total:.1f}%)"
+                for b in stats.by_game
+            ]
+            self.games_summary_lbl.configure(text="By Game: " + "  •  ".join(game_parts))
+        else:
+            self.games_summary_lbl.configure(text="By Game: —")
+
+        # Per-Task summary line (scoped to selected game if one is filtered)
+        sel_game = self.filter_game_var.get()
+        if sel_game != "All Games" and sel_game in stats.by_game_task:
+            game_buckets = stats.by_game_task[sel_game]
+            game_total = sum(b.duration_s for b in game_buckets)
+            task_parts = []
+            for b in game_buckets:
+                g_pct = (b.duration_s / game_total * 100.0) if game_total > 0 else 0.0
+                task_parts.append(
+                    f"{b.name} {format_duration(b.duration_s)} ({g_pct:.1f}% game / {b.pct_of_total:.1f}% total)"
+                )
+            self.tasks_summary_lbl.configure(text=f"By Task ({sel_game}): " + "  •  ".join(task_parts))
+        elif stats.by_task:
+            task_parts = [
+                f"{b.name} {format_duration(b.duration_s)} ({b.pct_of_total:.1f}%)"
+                for b in stats.by_task
+            ]
+            self.tasks_summary_lbl.configure(text="By Task: " + "  •  ".join(task_parts))
+        else:
+            self.tasks_summary_lbl.configure(text="By Task: —")
+
+        # Filtered subset indicator
+        if sel_game != "All Games" or self.filter_task_var.get() != "All Tasks":
+            f_dur = sum(s.duration_s for s in filtered)
+            self.filtered_summary_lbl.configure(
+                text=f"Showing: {format_duration(f_dur)} ({self._pct_str(f_dur, stats.total_duration_s)}) • {len(filtered)}"
+            )
+        else:
+            self.filtered_summary_lbl.configure(text="")
+
+    def _insert_session_row(self, parent_iid: str, idx: int, s: SessionSummary, total_dur: float) -> None:
+        iid = f"sess_{idx}"
+        self._iid_to_session[iid] = s
+        self.tree.insert(
+            parent_iid,
+            tk.END,
+            iid=iid,
+            text="",
+            values=(
+                s.game,
+                s.tag or "—",
+                s.date or "—",
+                s.stamp,
+                format_duration(s.duration_s, compact=True),
+                self._pct_str(s.duration_s, total_dur),
+                s.windows,
+                f"{s.size_mb:.1f} MB",
+            ),
+        )
+
+    def _render_sessions_view(self) -> None:
+        filtered = self._filtered_sessions()
+        self._update_totals_header(filtered)
+
         for item in self.tree.get_children():
             self.tree.delete(item)
-        for idx, s in enumerate(self._sessions):
-            self.tree.insert(
-                "",
-                tk.END,
-                iid=str(idx),
-                values=(s.game, s.tag or "—", s.stamp, f"{s.duration_s:.1f}s", s.windows, f"{s.size_mb:.1f} MB"),
-            )
+        self._iid_to_session.clear()
+
+        total_dur = self._dataset_stats.total_duration_s
+        mode = self.view_mode_var.get()
+
+        if mode == "Flat":
+            self.tree.configure(show="headings")
+            rows = list(filtered)
+            if self._sort_col == "game":
+                rows.sort(key=lambda s: s.game.lower(), reverse=self._sort_desc)
+            elif self._sort_col == "tag":
+                rows.sort(key=lambda s: (s.tag or "").lower(), reverse=self._sort_desc)
+            elif self._sort_col == "date":
+                rows.sort(key=lambda s: (s.date or "", s.stamp), reverse=self._sort_desc)
+            elif self._sort_col in ("dur", "pct"):
+                rows.sort(key=lambda s: s.duration_s, reverse=self._sort_desc)
+            elif self._sort_col == "win":
+                rows.sort(key=lambda s: s.windows, reverse=self._sort_desc)
+            elif self._sort_col == "size":
+                rows.sort(key=lambda s: s.size_mb, reverse=self._sort_desc)
+            elif not self._sort_desc:
+                rows.reverse()
+            for idx, s in enumerate(rows):
+                self._insert_session_row("", idx, s, total_dur)
+            return
+
+        self.tree.configure(show="tree headings")
+        sess_counter = 0
+        grp_counter = 0
+
+        if mode == "By Game / Task / Date":
+            by_game: dict[str, list[SessionSummary]] = defaultdict(list)
+            for s in filtered:
+                by_game[s.game or "untitled"].append(s)
+            for g_name, g_items in sorted(by_game.items(), key=lambda kv: -sum(x.duration_s for x in kv[1])):
+                g_dur = sum(x.duration_s for x in g_items)
+                grp_counter += 1
+                g_iid = f"grp_{grp_counter}"
+                self.tree.insert(
+                    "",
+                    tk.END,
+                    iid=g_iid,
+                    text=f"{g_name} ({len(g_items)})",
+                    open=True,
+                    tags=("group_l1",),
+                    values=(
+                        g_name,
+                        "—",
+                        "—",
+                        f"{len(g_items)} sessions",
+                        format_duration(g_dur),
+                        self._pct_str(g_dur, total_dur),
+                        sum(x.windows for x in g_items),
+                        f"{sum(x.size_mb for x in g_items):.1f} MB",
+                    ),
+                )
+                by_task: dict[str, list[SessionSummary]] = defaultdict(list)
+                for s in g_items:
+                    by_task[s.tag or "session"].append(s)
+                for t_name, t_items in sorted(by_task.items(), key=lambda kv: -sum(x.duration_s for x in kv[1])):
+                    t_dur = sum(x.duration_s for x in t_items)
+                    grp_counter += 1
+                    t_iid = f"grp_{grp_counter}"
+                    self.tree.insert(
+                        g_iid,
+                        tk.END,
+                        iid=t_iid,
+                        text=f"{t_name} ({len(t_items)})",
+                        open=True,
+                        tags=("group_l2",),
+                        values=(
+                            g_name,
+                            t_name,
+                            "—",
+                            f"{len(t_items)} sessions",
+                            format_duration(t_dur),
+                            self._pct_str(t_dur, total_dur),
+                            sum(x.windows for x in t_items),
+                            f"{sum(x.size_mb for x in t_items):.1f} MB",
+                        ),
+                    )
+                    by_date: dict[str, list[SessionSummary]] = defaultdict(list)
+                    for s in t_items:
+                        by_date[s.date or "unknown"].append(s)
+                    for d_name, d_items in sorted(by_date.items(), key=lambda kv: kv[0], reverse=True):
+                        d_dur = sum(x.duration_s for x in d_items)
+                        grp_counter += 1
+                        d_iid = f"grp_{grp_counter}"
+                        self.tree.insert(
+                            t_iid,
+                            tk.END,
+                            iid=d_iid,
+                            text=f"{d_name} ({len(d_items)})",
+                            open=True,
+                            tags=("group_l3",),
+                            values=(
+                                g_name,
+                                t_name,
+                                d_name,
+                                f"{len(d_items)} sessions",
+                                format_duration(d_dur),
+                                self._pct_str(d_dur, total_dur),
+                                sum(x.windows for x in d_items),
+                                f"{sum(x.size_mb for x in d_items):.1f} MB",
+                            ),
+                        )
+                        for s in d_items:
+                            self._insert_session_row(d_iid, sess_counter, s, total_dur)
+                            sess_counter += 1
+
+        elif mode == "By Task":
+            by_task: dict[str, list[SessionSummary]] = defaultdict(list)
+            for s in filtered:
+                by_task[s.tag or "session"].append(s)
+            for t_name, t_items in sorted(by_task.items(), key=lambda kv: -sum(x.duration_s for x in kv[1])):
+                t_dur = sum(x.duration_s for x in t_items)
+                grp_counter += 1
+                t_iid = f"grp_{grp_counter}"
+                self.tree.insert(
+                    "",
+                    tk.END,
+                    iid=t_iid,
+                    text=f"{t_name} ({len(t_items)})",
+                    open=True,
+                    tags=("group_l1",),
+                    values=(
+                        "—",
+                        t_name,
+                        "—",
+                        f"{len(t_items)} sessions",
+                        format_duration(t_dur),
+                        self._pct_str(t_dur, total_dur),
+                        sum(x.windows for x in t_items),
+                        f"{sum(x.size_mb for x in t_items):.1f} MB",
+                    ),
+                )
+                for s in t_items:
+                    self._insert_session_row(t_iid, sess_counter, s, total_dur)
+                    sess_counter += 1
+
+        elif mode == "By Date":
+            by_date: dict[str, list[SessionSummary]] = defaultdict(list)
+            for s in filtered:
+                by_date[s.date or "unknown"].append(s)
+            for d_name, d_items in sorted(by_date.items(), key=lambda kv: kv[0], reverse=True):
+                d_dur = sum(x.duration_s for x in d_items)
+                grp_counter += 1
+                d_iid = f"grp_{grp_counter}"
+                self.tree.insert(
+                    "",
+                    tk.END,
+                    iid=d_iid,
+                    text=f"{d_name} ({len(d_items)})",
+                    open=True,
+                    tags=("group_l1",),
+                    values=(
+                        "—",
+                        "—",
+                        d_name,
+                        f"{len(d_items)} sessions",
+                        format_duration(d_dur),
+                        self._pct_str(d_dur, total_dur),
+                        sum(x.windows for x in d_items),
+                        f"{sum(x.size_mb for x in d_items):.1f} MB",
+                    ),
+                )
+                for s in d_items:
+                    self._insert_session_row(d_iid, sess_counter, s, total_dur)
+                    sess_counter += 1
 
     def _selected_session(self) -> SessionSummary | None:
         sel = self.tree.selection()
         if not sel:
             return None
-        idx = int(sel[0])
-        return self._sessions[idx] if 0 <= idx < len(self._sessions) else None
+        return self._iid_to_session.get(sel[0])
 
     def _toggle_wide_preview(self) -> None:
         total_w = self.paned.winfo_width()
@@ -750,32 +1202,19 @@ class RecorderTab(ctk.CTkFrame):
                 f"{sess.duration_s:.1f}s ({sess.windows}w)  •  {sess.size_mb:.1f} MB"
             )
         )
-        frames_dir = sess.session_dir / "frames"
-        self._current_frames = sorted(frames_dir.glob("*.jpg")) if frames_dir.exists() else []
+        self._current_frames = []
         self._current_tokens_by_idx = {}
+        self.scrub_slider.configure(state="disabled")
+        self.scrub_lbl.configure(text="Loading...")
+        self.token_preview_lbl.configure(text="")
 
-        if self._current_frames:
-            max_idx = max(1, len(self._current_frames) - 1)
-            self.scrub_slider.configure(
-                from_=0,
-                to=max_idx,
-                number_of_steps=min(max_idx, 500),
-                state="normal" if len(self._current_frames) > 1 else "disabled",
-            )
-            self.scrub_slider.set(0)
-            self._load_preview_frame_index(0)
-        else:
-            self._current_preview_pil = None
-            self.scrub_slider.configure(state="disabled")
-            self.scrub_lbl.configure(text="Frame: —")
-            self.token_preview_lbl.configure(text="")
-            self.preview_img_lbl.configure(image=None, text="No preview frame")
-
+        frames_dir = sess.session_dir / "frames"
         ticks_path = sess.session_dir / "ticks.jsonl"
-        if ticks_path.exists():
 
-            def _load_tokens_worker() -> None:
-                tokens_by_idx: dict[int, str] = {}
+        def _load_session_preview_worker() -> None:
+            frames = sorted(frames_dir.glob("*.jpg")) if frames_dir.exists() else []
+            tokens_by_idx: dict[int, str] = {}
+            if ticks_path.exists():
                 try:
                     with ticks_path.open("r", encoding="utf-8") as fp:
                         for line in fp:
@@ -787,21 +1226,38 @@ class RecorderTab(ctk.CTkFrame):
                             except json.JSONDecodeError:
                                 continue
                             if isinstance(row, dict) and "window_idx" in row:
-                                tokens_by_idx[int(row["window_idx"])] = str(row.get("action_token", ""))
+                                try:
+                                    tokens_by_idx[int(row["window_idx"])] = str(row.get("action_token", ""))
+                                except (TypeError, ValueError):
+                                    continue
                 except OSError:
                     pass
 
-                def _apply_tokens() -> None:
-                    if not self.winfo_exists() or seq != self._selection_seq:
-                        return
-                    self._current_tokens_by_idx = tokens_by_idx
-                    if self._current_frames:
-                        cur_idx = int(round(float(self.scrub_slider.get())))
-                        self._load_preview_frame_index(cur_idx)
+            def _apply_preview() -> None:
+                if not self.winfo_exists() or seq != self._selection_seq:
+                    return
+                self._current_frames = frames
+                self._current_tokens_by_idx = tokens_by_idx
+                if self._current_frames:
+                    max_idx = max(1, len(self._current_frames) - 1)
+                    self.scrub_slider.configure(
+                        from_=0,
+                        to=max_idx,
+                        number_of_steps=max_idx,
+                        state="normal" if len(self._current_frames) > 1 else "disabled",
+                    )
+                    self.scrub_slider.set(0)
+                    self._load_preview_frame_index(0)
+                else:
+                    self._current_preview_pil = None
+                    self.scrub_slider.configure(state="disabled")
+                    self.scrub_lbl.configure(text="Frame: —")
+                    self.token_preview_lbl.configure(text="")
+                    self.preview_img_lbl.configure(image=None, text="No preview frame")
 
-                self.ctx.post_ui(_apply_tokens)
+            self.ctx.post_ui(_apply_preview)
 
-            threading.Thread(target=_load_tokens_worker, name="EchoSightTokenPreview", daemon=True).start()
+        threading.Thread(target=_load_session_preview_worker, name="EchoSightPreviewLoader", daemon=True).start()
 
     def _open_selected(self) -> None:
         sess = self._selected_session()

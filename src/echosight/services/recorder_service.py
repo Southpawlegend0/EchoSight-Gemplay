@@ -5,12 +5,15 @@ from __future__ import annotations
 import datetime as dt
 import json
 import re
+import shutil
 import threading
 import time
+from collections import defaultdict
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
+from echosight import __version__
 from echosight.action_format import SubTick, format_subticks_as_action_token
 from echosight.capture_audio import WasapiLoopbackRecorder
 from echosight.capture_video import AsyncFrameWriter, ScreenCapturer
@@ -28,6 +31,22 @@ from echosight.win32_input import (
 )
 
 _TRAILING_NUM_RE = re.compile(r"^(.*?)_(\d+)$")
+_DATE_PREFIX_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})(?:$|_)")
+_DATE_EXACT_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_LEGACY_STAMP_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})_(.+)_(\d+)$")
+_SESSION_DIR_LOCK = threading.Lock()
+
+
+def advance_tick_deadline(
+    next_tick: float,
+    now: float,
+    input_period_s: float,
+    stall_threshold_s: float,
+) -> tuple[float, bool]:
+    """Advance 30 Hz tick deadline, resyncing to `now` after an OS scheduler stall."""
+    if now - next_tick > stall_threshold_s:
+        return now + input_period_s, True
+    return next_tick + input_period_s, False
 
 
 @dataclass(frozen=True)
@@ -42,6 +61,103 @@ class SessionSummary:
     size_mb: float
     resolution: str
     started_utc: str = ""
+    date: str = ""
+
+
+@dataclass(frozen=True)
+class BucketStats:
+    name: str
+    duration_s: float
+    sessions: int
+    windows: int
+    size_mb: float
+    pct_of_total: float
+
+
+@dataclass(frozen=True)
+class DatasetStats:
+    total_duration_s: float
+    total_sessions: int
+    total_windows: int
+    total_size_mb: float
+    by_game: list[BucketStats] = field(default_factory=list)
+    by_task: list[BucketStats] = field(default_factory=list)
+    by_game_task: dict[str, list[BucketStats]] = field(default_factory=dict)
+    by_date: list[BucketStats] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class ReorganizeResult:
+    moved: list[tuple[Path, Path]]
+    already_organized: int
+    skipped: list[tuple[Path, str]]
+
+
+def format_duration(seconds: float, compact: bool = False) -> str:
+    """Format a duration in seconds as a clean human-readable string."""
+    total_s = max(0.0, float(seconds))
+    if total_s < 60.0:
+        if compact:
+            return f"{total_s:.1f}s"
+        return f"{total_s:.1f}s" if total_s < 10.0 else f"{int(round(total_s))}s"
+    whole = int(round(total_s))
+    hours, rem = divmod(whole, 3600)
+    minutes, secs = divmod(rem, 60)
+    if hours > 0:
+        return f"{hours}h {minutes:02d}m {secs:02d}s"
+    return f"{minutes}m {secs:02d}s"
+
+
+def _extract_session_date(stamp: str, started_utc: str = "", parent_name: str = "") -> str:
+    """Extract YYYY-MM-DD date from session folder name, parent date folder, or UTC timestamp."""
+    m = _DATE_PREFIX_RE.match(stamp)
+    if m:
+        return m.group(1)
+    if _DATE_EXACT_RE.match(parent_name):
+        return parent_name
+    if len(started_utc) >= 10 and _DATE_EXACT_RE.match(started_utc[:10]):
+        return started_utc[:10]
+    return "unknown"
+
+
+def _infer_game_and_tag(sdir: Path, raw_root: Path, meta: dict) -> tuple[str, str]:
+    """Resolve (game, tag) from meta.json, falling back to folder hierarchy or legacy stamp."""
+    game = str(meta.get("game", "")).strip()
+    tag = str(meta.get("tag", "")).strip()
+
+    try:
+        rel_parts = sdir.relative_to(raw_root).parts
+    except ValueError:
+        rel_parts = ()
+
+    # Nested layout: <raw_root>/<Game>/<Task>/<YYYY-MM-DD>/<stamp>
+    if len(rel_parts) >= 4 and _DATE_EXACT_RE.match(rel_parts[-2]):
+        if not game:
+            game = rel_parts[-4]
+        if not tag:
+            tag = rel_parts[-3]
+    elif len(rel_parts) >= 2:
+        if not game:
+            game = rel_parts[0]
+
+    if not game:
+        game = sdir.parent.name or "untitled"
+
+    # Extract tag from legacy `<YYYY-MM-DD>_<game>_<tag>_<num>` folder name if still missing
+    if not tag:
+        m = _LEGACY_STAMP_RE.match(sdir.name)
+        if m:
+            middle = m.group(2)
+            g_slug = sanitize_slug(game, "untitled").lower()
+            prefix = f"{g_slug}_"
+            if middle.lower().startswith(prefix) and len(middle) > len(prefix):
+                tag = middle[len(prefix) :]
+            elif "_" in middle:
+                tag = middle.split("_", 1)[1]
+
+    if not tag:
+        tag = "session"
+    return game, tag
 
 
 def _sanitize_slug(text: str, fallback: str) -> str:
@@ -50,27 +166,49 @@ def _sanitize_slug(text: str, fallback: str) -> str:
 
 def session_sort_key(stamp: str, started_utc: str = "") -> tuple[str, str, int]:
     """Natural sort key so `_100` sorts newer than `_99` and UTC timestamps break ties."""
+    date_fallback = _extract_session_date(stamp, started_utc=started_utc)
+    time_key = started_utc if started_utc else (date_fallback if date_fallback != "unknown" else "")
     m = _TRAILING_NUM_RE.match(stamp)
     if m:
         prefix, num_str = m.group(1), m.group(2)
-        return (started_utc, prefix, int(num_str))
-    return (started_utc, stamp, 0)
+        return (time_key, prefix, int(num_str))
+    return (time_key, stamp, 0)
 
 
 def build_session_dir(raw_root: Path, game: str, tag: str = "") -> Path:
     """Atomically reserve a descriptive, auto-numbered session directory:
 
-    D:\\EchoSightData\\raw\\<Game>\\YYYY-MM-DD_<game>_<tag>_01
+    D:\\EchoSightData\\raw\\<Game>\\<task>\\YYYY-MM-DD\\YYYY-MM-DD_<game>_<task>_01
     """
     game_dir_name = sanitize_slug(game, "untitled")
     game_slug = game_dir_name.lower()
     tag_slug = sanitize_slug(tag, "session").lower() if tag.strip() else "session"
     date_str = dt.datetime.now().strftime("%Y-%m-%d")
 
-    parent = raw_root / game_dir_name
-    parent.mkdir(parents=True, exist_ok=True)
+    # Enforce Windows MAX_PATH (< 250 chars including longest child file `audio_stereo_part99.wav`)
+    max_child_suffix = len("audio_stereo_part99.wav") + 1
+    max_session_path = 250 - max_child_suffix
 
-    prefix = f"{date_str}_{game_slug}_{tag_slug}_"
+    def _estimate_len(g_dir: str, t_dir: str, g_leaf: str, t_leaf: str) -> int:
+        leaf = f"{date_str}_{g_leaf}_{t_leaf}_99"
+        return len(str(raw_root / g_dir / t_dir / date_str / leaf))
+
+    if _estimate_len(game_dir_name, tag_slug, game_slug, tag_slug) > max_session_path:
+        game_dir_name = game_dir_name[:24].rstrip("_-") or "untitled"
+        tag_slug = tag_slug[:24].rstrip("_-") or "session"
+        game_slug = game_dir_name.lower()[:16].rstrip("_-") or "untitled"
+        leaf_tag = tag_slug[:16].rstrip("_-") or "session"
+        if _estimate_len(game_dir_name, tag_slug, game_slug, leaf_tag) > max_session_path:
+            game_slug = game_slug[:8] or "g"
+            leaf_tag = leaf_tag[:8] or "t"
+    else:
+        leaf_tag = tag_slug
+
+    parent = raw_root / game_dir_name / tag_slug / date_str
+    with _SESSION_DIR_LOCK:
+        parent.mkdir(parents=True, exist_ok=True)
+
+    prefix = f"{date_str}_{game_slug}_{leaf_tag}_"
     idx = 1
     while True:
         candidate = parent / f"{prefix}{idx:02d}"
@@ -92,8 +230,8 @@ def _dir_size_mb(path: Path) -> float:
     return round(total / (1024 * 1024), 2)
 
 
-def list_recent_sessions(raw_root: Path, limit: int = 80) -> list[SessionSummary]:
-    """Scan raw_root for recorded sessions, newest first."""
+def list_recent_sessions(raw_root: Path, limit: int | None = 80) -> list[SessionSummary]:
+    """Scan raw_root for recorded sessions, newest first. Pass limit=None for all sessions."""
     if not raw_root.exists():
         return []
 
@@ -111,22 +249,178 @@ def list_recent_sessions(raw_root: Path, limit: int = 80) -> list[SessionSummary
                 meta = {}
         shape = meta.get("frame_shape")
         res_str = f"{shape[0]}x{shape[1]}" if isinstance(shape, list) and len(shape) == 2 else "—"
+        started_utc = str(meta.get("started_utc", ""))
+        game, tag = _infer_game_and_tag(sdir, raw_root, meta)
+        date_str = _extract_session_date(sdir.name, started_utc=started_utc, parent_name=sdir.parent.name)
+        meta_bytes = meta.get("total_bytes")
+        if isinstance(meta_bytes, (int, float)) and meta_bytes >= 0:
+            size_mb = round(float(meta_bytes) / (1024 * 1024), 2)
+        else:
+            size_mb = _dir_size_mb(sdir)
         found.append(
             SessionSummary(
                 session_dir=sdir,
-                game=str(meta.get("game", sdir.parent.name)),
-                tag=str(meta.get("tag", "")),
+                game=game,
+                tag=tag,
                 stamp=sdir.name,
                 duration_s=float(meta.get("duration_s", 0.0)),
                 windows=int(meta.get("windows_recorded", 0)),
                 frames_written=int(meta.get("frames_written", 0)),
-                size_mb=_dir_size_mb(sdir),
+                size_mb=size_mb,
                 resolution=res_str,
-                started_utc=str(meta.get("started_utc", "")),
+                started_utc=started_utc,
+                date=date_str,
             )
         )
     found.sort(key=lambda s: session_sort_key(s.stamp, s.started_utc), reverse=True)
-    return found[:limit]
+    return found if limit is None else found[:limit]
+
+
+def _build_buckets(
+    grouped: dict[str, list[SessionSummary]],
+    total_duration_s: float,
+    sort_by_name_desc: bool = False,
+) -> list[BucketStats]:
+    buckets: list[BucketStats] = []
+    for name, items in grouped.items():
+        dur = sum(s.duration_s for s in items)
+        pct = (dur / total_duration_s * 100.0) if total_duration_s > 0 else 0.0
+        buckets.append(
+            BucketStats(
+                name=name,
+                duration_s=round(dur, 3),
+                sessions=len(items),
+                windows=sum(s.windows for s in items),
+                size_mb=round(sum(s.size_mb for s in items), 2),
+                pct_of_total=round(pct, 1),
+            )
+        )
+    if sort_by_name_desc:
+        buckets.sort(key=lambda b: b.name, reverse=True)
+    else:
+        buckets.sort(key=lambda b: (-b.duration_s, b.name.lower()))
+    return buckets
+
+
+def summarize_sessions(sessions: list[SessionSummary]) -> DatasetStats:
+    """Compute overall, per-game, per-task, per-(game, task), and per-date duration & % stats."""
+    total_dur = round(sum(s.duration_s for s in sessions), 3)
+    total_win = sum(s.windows for s in sessions)
+    total_mb = round(sum(s.size_mb for s in sessions), 2)
+
+    games: dict[str, list[SessionSummary]] = defaultdict(list)
+    tasks: dict[str, list[SessionSummary]] = defaultdict(list)
+    dates: dict[str, list[SessionSummary]] = defaultdict(list)
+    game_tasks: dict[str, dict[str, list[SessionSummary]]] = defaultdict(lambda: defaultdict(list))
+
+    for s in sessions:
+        g_key = s.game or "untitled"
+        t_key = s.tag or "session"
+        d_key = s.date or _extract_session_date(s.stamp, s.started_utc, s.session_dir.parent.name)
+        games[g_key].append(s)
+        tasks[t_key].append(s)
+        dates[d_key].append(s)
+        game_tasks[g_key][t_key].append(s)
+
+    by_game_task = {
+        g: _build_buckets(tmap, total_duration_s=total_dur)
+        for g, tmap in game_tasks.items()
+    }
+
+    return DatasetStats(
+        total_duration_s=total_dur,
+        total_sessions=len(sessions),
+        total_windows=total_win,
+        total_size_mb=total_mb,
+        by_game=_build_buckets(games, total_duration_s=total_dur),
+        by_task=_build_buckets(tasks, total_duration_s=total_dur),
+        by_game_task=by_game_task,
+        by_date=_build_buckets(dates, total_duration_s=total_dur, sort_by_name_desc=True),
+    )
+
+
+def reorganize_sessions(raw_root: Path, dry_run: bool = False) -> ReorganizeResult:
+    """Move existing session directories under raw_root into <raw_root>/<Game>/<task>/<YYYY-MM-DD>/<stamp>.
+
+    Preserves the full session folder name, skips collisions safely, and prunes empty legacy parent dirs.
+    """
+    moved: list[tuple[Path, Path]] = []
+    skipped: list[tuple[Path, str]] = []
+    already_organized = 0
+
+    if not raw_root.exists():
+        return ReorganizeResult(moved=moved, already_organized=0, skipped=skipped)
+
+    session_dirs = sorted({p.parent for p in raw_root.rglob("ticks.jsonl")})
+    old_parents: set[Path] = set()
+
+    for sdir in session_dirs:
+        meta_path = sdir / "meta.json"
+        meta: dict = {}
+        if meta_path.exists():
+            try:
+                loaded = json.loads(meta_path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    meta = loaded
+            except Exception:
+                meta = {}
+
+        game_raw, tag_raw = _infer_game_and_tag(sdir, raw_root, meta)
+        game_dir_name = sanitize_slug(game_raw, "untitled")
+        tag_slug = sanitize_slug(tag_raw, "session").lower()
+        date_str = _extract_session_date(
+            sdir.name,
+            started_utc=str(meta.get("started_utc", "")),
+            parent_name=sdir.parent.name,
+        )
+
+        target_parent = raw_root / game_dir_name / tag_slug / date_str
+        target_dir = target_parent / sdir.name
+
+        try:
+            resolved_src = sdir.resolve()
+            resolved_dst = target_dir.resolve()
+            if resolved_src == resolved_dst:
+                already_organized += 1
+                continue
+            if resolved_dst.is_relative_to(resolved_src):
+                skipped.append((sdir, f"Target is inside source directory: {target_dir}"))
+                continue
+        except OSError:
+            pass
+
+        if target_dir.exists():
+            skipped.append((sdir, f"Target already exists: {target_dir}"))
+            continue
+
+        if not dry_run:
+            try:
+                target_parent.mkdir(parents=True, exist_ok=True)
+                old_parents.add(sdir.parent)
+                shutil.move(str(sdir), str(target_dir))
+            except OSError as exc:
+                skipped.append((sdir, str(exc)))
+                continue
+        moved.append((sdir, target_dir))
+
+    if not dry_run:
+        # Prune any now-empty legacy folders beneath raw_root (deepest first)
+        raw_resolved = raw_root.resolve()
+        for parent in sorted(old_parents, key=lambda p: len(p.parts), reverse=True):
+            cur = parent
+            while cur != raw_root:
+                try:
+                    if cur.resolve() == raw_resolved:
+                        break
+                    if cur.exists() and cur.is_dir() and not any(cur.iterdir()):
+                        cur.rmdir()
+                    else:
+                        break
+                except OSError:
+                    break
+                cur = cur.parent
+
+    return ReorganizeResult(moved=moved, already_organized=already_organized, skipped=skipped)
 
 
 def _disk_free_gb(path: Path) -> float:
@@ -212,6 +506,11 @@ class RecorderService:
         audio_filename = "audio_stereo.wav" if cfg.audio_channel_mode == "stereo" else "audio_raw.wav"
         toggle_enabled = bool(getattr(cfg, "toggle_hotkey_enabled", True))
         audio_disconnect_logged = False
+        video_stall_logged = False
+        last_tick_stall_log_t = -10.0
+        error_note: str | None = None
+        session_dir: Path | None = None
+        ticks_created = False
 
         try:
             session_dir = build_session_dir(cfg.raw_data_root, game=game, tag=clean_tag)
@@ -257,6 +556,7 @@ class RecorderService:
             epp_enabled = is_enhance_pointer_precision_enabled()
 
             meta: dict = {
+                "echosight_version": __version__,
                 "game": game,
                 "game_slug": game_slug,
                 "tag": clean_tag,
@@ -270,6 +570,7 @@ class RecorderService:
                 "display_scaling_pct": scaling_pct,
                 "enhance_pointer_precision": epp_enabled,
                 "audio_device": audio_info.name,
+                "audio_device_index": audio_info.index,
                 "audio_filename": audio_filename,
                 "audio_segments": audio_rec.segments,
                 "audio_source_channels": audio_info.channels,
@@ -279,12 +580,16 @@ class RecorderService:
                 "audio_alignment": "causal_preceding_200ms",
                 "audio_dropped_chunks": 0,
                 "audio_silence_padded_frames": 0,
+                "audio_clock_jump_detected": False,
+                "audio_adc_vs_qpc_drift_ms": 0.0,
                 "frame_shape": None,
                 "native_frame_shape": None,
                 "windows_recorded": 0,
                 "frames_written": 0,
                 "frames_dropped": 0,
+                "capture_fps_actual": 0.0,
                 "duration_s": 0.0,
+                "total_bytes": 0,
                 "mouse_dpi": None,
                 "notes": "",
             }
@@ -318,6 +623,7 @@ class RecorderService:
             cached_extra_bytes = 0
 
             with ticks_path.open("w", encoding="utf-8") as ticks_fp:
+                ticks_created = True
                 while not self._stop_requested.is_set():
                     window_t_start = time.perf_counter()
                     # Causal observation: Frame_t + Audio leading UP TO Frame_t (prev_audio_idx -> cur_audio_idx)
@@ -337,12 +643,19 @@ class RecorderService:
                                 frame_shape = [int(target_size[0]), int(target_size[1])]
                             else:
                                 frame_shape = [int(frame.shape[1]), int(frame.shape[0])]
-                        frame_rel = f"frames/{window_idx:06d}.jpg"
-                        writer.enqueue(session_dir / frame_rel, frame)
+                        candidate_rel = f"frames/{window_idx:06d}.jpg"
+                        if writer.enqueue(session_dir / candidate_rel, frame):
+                            frame_rel = candidate_rel
 
                     subticks: list[SubTick] = []
                     for _ in range(cfg.subticks_per_window):
-                        next_tick += cfg.input_period_s
+                        now_mono = time.perf_counter()
+                        next_tick, stalled = advance_tick_deadline(
+                            next_tick, now_mono, cfg.input_period_s, cfg.video_period_s
+                        )
+                        if stalled and now_mono - last_tick_stall_log_t >= 5.0:
+                            last_tick_stall_log_t = now_mono
+                            self._on_log("[WARN] OS scheduler stall detected; resyncing 30 Hz tick clock.")
                         sleep_until(next_tick)
 
                         toggle_edge, kill_down = hotkeys.poll()
@@ -411,6 +724,7 @@ class RecorderService:
                             pass
                         cached_extra_bytes = audio_rec.bytes_written + ticks_size
 
+                    video_stalled = (not capturer.is_capture_alive()) or (capturer.last_grab_age_s() > 2.0)
                     health = "OK"
                     note = "Recording healthy"
                     if not audio_alive:
@@ -419,6 +733,12 @@ class RecorderService:
                         if not audio_disconnect_logged:
                             audio_disconnect_logged = True
                             self._on_log("[WARN] Audio loopback stream became inactive (device disconnected?).")
+                    elif video_stalled:
+                        health = "WARN"
+                        note = "Video capture stalled"
+                        if not video_stall_logged:
+                            video_stall_logged = True
+                            self._on_log("[WARN] DXGI video capture stalled or stopped delivering frames.")
                     elif writer.dropped_count > 0:
                         health = "WARN"
                         note = f"{writer.dropped_count} dropped frames"
@@ -461,16 +781,25 @@ class RecorderService:
             audio_rec.stop()
             writer.stop()
 
+            ticks_final_bytes = 0
+            try:
+                ticks_final_bytes = ticks_path.stat().st_size
+            except OSError:
+                pass
             meta["frame_shape"] = frame_shape
             meta["native_frame_shape"] = native_frame_shape
             meta["windows_recorded"] = window_idx
             meta["frames_written"] = writer.written_count
             meta["frames_dropped"] = writer.dropped_count
+            meta["capture_fps_actual"] = round(window_idx / max(0.001, duration_s), 2)
             meta["duration_s"] = round(duration_s, 3)
+            meta["total_bytes"] = int(writer.bytes_written + audio_rec.bytes_written + ticks_final_bytes)
             meta["ended_utc"] = dt.datetime.now(dt.UTC).isoformat()
             meta["audio_segments"] = audio_rec.segments
             meta["audio_dropped_chunks"] = audio_rec.dropped_chunks
             meta["audio_silence_padded_frames"] = audio_rec.silence_padded_frames
+            meta["audio_clock_jump_detected"] = audio_rec.clock_jump_detected
+            meta["audio_adc_vs_qpc_drift_ms"] = audio_rec.adc_vs_qpc_drift_ms
             if writer.errors:
                 meta["writer_errors"] = list(writer.errors[:20])
             meta_path.write_text(json.dumps(meta, indent=2), encoding="utf-8")
@@ -484,10 +813,17 @@ class RecorderService:
             )
             self._on_session_saved(session_dir)
         except Exception as exc:
+            error_note = str(exc)[:48] or "Recording failed"
             self._on_log(f"[ERROR] Recording failed: {exc}")
-            self.telemetry.publish(
-                TelemetrySnapshot(state="IDLE", health="ERROR", health_note=str(exc)[:48])
-            )
+            if session_dir is not None and not ticks_created:
+                try:
+                    frames_sub = session_dir / "frames"
+                    if frames_sub.exists() and not any(frames_sub.iterdir()):
+                        frames_sub.rmdir()
+                    if session_dir.exists() and not any(session_dir.iterdir()):
+                        session_dir.rmdir()
+                except OSError:
+                    pass
         finally:
             if audio_rec is not None:
                 try:
@@ -512,4 +848,9 @@ class RecorderService:
             with self._lock:
                 self._recording = False
                 self._stop_requested.clear()
-            self.telemetry.publish(TelemetrySnapshot(state="IDLE", health="OK", health_note="Ready"))
+            if error_note is not None:
+                self.telemetry.publish(
+                    TelemetrySnapshot(state="IDLE", health="ERROR", health_note=error_note)
+                )
+            else:
+                self.telemetry.publish(TelemetrySnapshot(state="IDLE", health="OK", health_note="Ready"))
