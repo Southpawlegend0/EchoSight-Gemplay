@@ -6,7 +6,7 @@
 
   <p>
     <a href="https://github.com/Southpawlegend0/EchoSight-Gemplay/actions/workflows/ci.yml"><img src="https://github.com/Southpawlegend0/EchoSight-Gemplay/actions/workflows/ci.yml/badge.svg" alt="Windows CI" /></a>
-    <img src="https://img.shields.io/badge/Version-0.3.1-0ea5e9" alt="Version 0.3.1" />
+    <img src="https://img.shields.io/badge/Version-0.4.1-0ea5e9" alt="Version 0.4.1" />
     <img src="https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011-0078D6?logo=windows" alt="Windows 10 / 11" />
     <img src="https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white" alt="Python 3.11+" />
     <img src="https://img.shields.io/badge/Target-Gemma%204%2012B%20Unified-1fd4f4" alt="Gemma 4 12B Unified" />
