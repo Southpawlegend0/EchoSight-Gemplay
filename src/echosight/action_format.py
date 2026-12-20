@@ -13,7 +13,7 @@ import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 
-_STRICT_INT_RE = re.compile(r"^[+-]?\d+$")
+_STRICT_INT_RE = re.compile(r"^[+-]?\d+$", re.ASCII)
 
 ACTION_START = "<|action_start|>"
 ACTION_END = "<|action_end|>"
@@ -144,7 +144,7 @@ def parse_action_token(token: str, *, strict: bool = False) -> ActionWindow:
 
     valid_keys = None
     if strict:
-        from echosight.win32_input import KEY_BY_NAME
+        from echosight.keys import KEY_BY_NAME
 
         valid_keys = KEY_BY_NAME
 

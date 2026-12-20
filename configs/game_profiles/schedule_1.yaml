@@ -1,0 +1,8 @@
+slug: schedule_1
+game_name: Schedule 1
+goal: Manage inventory, mix and package products, fulfill local deliveries, and expand operations.
+key_description: |
+  Movement: W/A/S/D move, Space jump, Shift sprint, Ctrl crouch.
+  Actions & Tools: LMB primary action/place/interact, RMB secondary/cancel, E interact/pick up, Q drop, R rotate, F flashlight, 1-8 hotbar slots, Scroll cycle hotbar.
+  Menus: Tab phone/messages/map, Esc pause.
+notes: Single-player offline only. Keep Mouse5 (X2) unbound in-game when Think-Aloud PTT is enabled.

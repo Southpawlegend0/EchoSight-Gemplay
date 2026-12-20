@@ -143,10 +143,12 @@ class ScreenCapturer:
     never blocks waiting for DXGI vertical sync or frame updates.
     """
 
-    def __init__(self, monitor_idx: int = 0, target_fps: int = 5) -> None:
+    def __init__(self, monitor_idx: int = 0, target_fps: int = 5, device_idx: int = 0) -> None:
+        self.device_idx = max(0, int(device_idx))
         self.monitor_idx = monitor_idx
         self.target_fps = target_fps
         self._camera: Any | None = None
+        self._cam_lock = threading.Lock()
         self._running = False
         self._stop_event = threading.Event()
         self._grab_thread: threading.Thread | None = None
@@ -159,6 +161,8 @@ class ScreenCapturer:
         self._frame_seq: int = 0
         self._capture_stalled: bool = False
         self._supports_timestamp: bool = True
+        self._recreate_attempts: int = 0
+        self._last_recreate_mono: float = 0.0
 
     @property
     def last_frame_is_dup(self) -> bool:
@@ -197,10 +201,14 @@ class ScreenCapturer:
         import dxcam
 
         try:
-            self._camera = dxcam.create(output_idx=self.monitor_idx, output_color="BGR")
+            self._camera = dxcam.create(
+                device_idx=self.device_idx,
+                output_idx=self.monitor_idx,
+                output_color="BGR",
+            )
             if self._camera is None:
                 raise RuntimeError(
-                    f"Failed to initialize dxcam on monitor index {self.monitor_idx}."
+                    f"Failed to initialize dxcam on device={self.device_idx}, monitor={self.monitor_idx}."
                 )
             self._camera.start(target_fps=self.target_fps, video_mode=True)
             self._stop_event.clear()
@@ -222,12 +230,19 @@ class ScreenCapturer:
             raise
 
     def _grab_loop(self) -> None:
-        while not self._stop_event.is_set() and self._camera is not None:
+        while not self._stop_event.is_set():
+            with self._cam_lock:
+                cam = self._camera
+            if cam is None:
+                if self._stop_event.is_set():
+                    break
+                self._stop_event.wait(0.02)
+                continue
             try:
                 dxgi_ts: float | None = None
                 if self._supports_timestamp:
                     try:
-                        result = self._camera.get_latest_frame(with_timestamp=True)
+                        result = cam.get_latest_frame(with_timestamp=True)
                         if isinstance(result, tuple) and len(result) == 2:
                             frame, raw_ts = result
                             dxgi_ts = float(raw_ts) if raw_ts is not None else None
@@ -235,9 +250,9 @@ class ScreenCapturer:
                             frame = result
                     except TypeError:
                         self._supports_timestamp = False
-                        frame = self._camera.get_latest_frame()
+                        frame = cam.get_latest_frame()
                 else:
-                    frame = self._camera.get_latest_frame()
+                    frame = cam.get_latest_frame()
 
                 if frame is not None:
                     now = time.perf_counter()
@@ -255,15 +270,90 @@ class ScreenCapturer:
                         if not is_dup:
                             self._last_frame_mono = now
                             self._frame_seq += 1
+                            self._recreate_attempts = 0
                         self._last_dxgi_ts = dxgi_ts
                 else:
-                    if hasattr(self._camera, "is_capturing") and not self._camera.is_capturing:
+                    if hasattr(cam, "is_capturing") and not cam.is_capturing:
                         self._capture_stalled = True
+                        with self._lock:
+                            self._last_frame = None
+                        self._try_recreate_camera()
                     self._stop_event.wait(0.01)
             except Exception:
                 if self._stop_event.is_set():
                     break
                 self._stop_event.wait(0.01)
+
+    def _try_recreate_camera(self) -> bool:
+        """Attempt guarded DXGI camera recreation with exponential backoff after access loss (P1-3 / H-8)."""
+        if self._stop_event.is_set():
+            return False
+        now = time.perf_counter()
+        backoff_s = min(15.0, 1.0 * (2 ** min(self._recreate_attempts, 4)))
+        if (now - self._last_recreate_mono) < backoff_s:
+            return False
+        self._last_recreate_mono = now
+        self._recreate_attempts += 1
+        new_cam: Any | None = None
+        try:
+            import dxcam
+
+            with self._cam_lock:
+                if self._stop_event.is_set():
+                    return False
+                old_cam = self._camera
+                self._camera = None
+            if old_cam is not None:
+                try:
+                    old_cam.stop()
+                except Exception:
+                    pass
+                try:
+                    old_cam.release()
+                except Exception:
+                    pass
+            if self._stop_event.is_set():
+                return False
+            new_cam = dxcam.create(
+                device_idx=self.device_idx,
+                output_idx=self.monitor_idx,
+                output_color="BGR",
+            )
+            if new_cam is None:
+                return False
+            if self._stop_event.is_set():
+                new_cam.release()
+                return False
+            new_cam.start(target_fps=self.target_fps, video_mode=True)
+            with self._cam_lock:
+                if self._stop_event.is_set():
+                    try:
+                        new_cam.stop()
+                    except Exception:
+                        pass
+                    try:
+                        new_cam.release()
+                    except Exception:
+                        pass
+                    return False
+                self._camera = new_cam
+                new_cam = None
+            self._capture_stalled = False
+            self._last_grab_ok_mono = time.perf_counter()
+            logger.info("Recovered DXGI ScreenCapturer after access loss (attempt %d).", self._recreate_attempts)
+            return True
+        except Exception as exc:
+            if new_cam is not None:
+                try:
+                    new_cam.stop()
+                except Exception:
+                    pass
+                try:
+                    new_cam.release()
+                except Exception:
+                    pass
+            logger.warning("DXGI ScreenCapturer recreate attempt %d failed: %s", self._recreate_attempts, exc)
+            return False
 
     def peek_latest_frame(self) -> tuple[np.ndarray | None, float]:
         """Return (latest_frame_bgr, monotonic_timestamp) immediately without blocking."""
@@ -290,29 +380,34 @@ class ScreenCapturer:
 
     def stop(self) -> None:
         self._stop_event.set()
-        if self._camera is not None:
+        thread_alive = False
+        if self._grab_thread is not None:
+            self._grab_thread.join(timeout=1.5)
+            thread_alive = self._grab_thread.is_alive()
+            if not thread_alive:
+                self._grab_thread = None
+        with self._cam_lock:
+            cam = self._camera
+            self._camera = None
+        if cam is not None:
             try:
                 if self._running:
-                    self._camera.stop()
+                    try:
+                        cam.stop()
+                    except Exception:
+                        pass
             finally:
-                thread_alive = False
-                if self._grab_thread is not None:
-                    self._grab_thread.join(timeout=1.5)
-                    thread_alive = self._grab_thread.is_alive()
-                    if not thread_alive:
-                        self._grab_thread = None
                 if not thread_alive:
                     try:
-                        self._camera.release()
+                        cam.release()
                     except Exception:
                         pass
                 else:
                     logger.warning(
                         "ScreenCapturer grab thread did not exit before timeout; skipping camera.release() to avoid COM race."
                     )
-                self._camera = None
-                self._running = False
-                with self._lock:
-                    self._last_frame = None
-                    self._last_frame_mono = 0.0
-                    self._last_dxgi_ts = None
+        self._running = False
+        with self._lock:
+            self._last_frame = None
+            self._last_frame_mono = 0.0
+            self._last_dxgi_ts = None

@@ -35,12 +35,13 @@ class DistillTab(ctk.CTkFrame):
         self.session_dir_var = tk.StringVar(value="")
         self.work_dir_var = tk.StringVar(value=str(Path(s.formatted_data_root) / "distill"))
         self.model_var = tk.StringVar(value=s.distill_model or "gemini-3.8-flash")
-        self.video_fps_var = tk.StringVar(value="1.0")
+        self.video_fps_var = tk.StringVar(value="5.0")
         self.max_targets_var = tk.StringVar(value="36")
         self.idle_skip_var = tk.StringVar(value="0.95")
         self.max_chunks_var = tk.StringVar(value="2")  # Pilot default
         self.max_idle_ratio_var = tk.StringVar(value="0.08")
         self.api_key_var = tk.StringVar(value=s.gemini_api_key)
+        self._show_key_var = tk.BooleanVar(value=False)
 
         self.poll_var = tk.BooleanVar(value=False)  # Safer default: submit, close Hub, collect later
         self.downscale_var = tk.BooleanVar(value=True)
@@ -178,7 +179,7 @@ class DistillTab(ctk.CTkFrame):
 
         self.subtitle_lbl = ctk.CTkLabel(
             spad,
-            text="Optional teacher annotation stage: mux 3-min 1080p chunks, run Gemini Batch API, then hand off to Tab 4 (Dataset Formatter).",
+            text="Optional teacher annotation stage: mux 60s 1080p chunks, run Gemini Batch API, then hand off to Tab 4 (Dataset Formatter).",
             text_color=t.text_muted,
             font=ctk.CTkFont(size=11),
         )
@@ -201,6 +202,7 @@ class DistillTab(ctk.CTkFrame):
             variable=self.session_pick_var,
             values=["(click Scan Raw)"],
             command=self._on_session_picked,
+            dynamic_resizing=False,
         )
         self.session_menu.pack(side="left", fill="x", expand=True, padx=(0, 8))
         self.btn_scan = ctk.CTkButton(
@@ -257,37 +259,45 @@ class DistillTab(ctk.CTkFrame):
         g1.pack(fill="x", pady=(0, 6))
         ctk.CTkLabel(g1, text="Model:", width=52, anchor="w").pack(side="left")
         ctk.CTkEntry(g1, textvariable=self.model_var, width=148).pack(side="left", padx=(0, 10))
-        ctk.CTkLabel(g1, text="Video FPS:").pack(side="left", padx=(0, 4))
+        ctk.CTkLabel(g1, text="Video FPS (5.0=exact):").pack(side="left", padx=(0, 4))
         self.fps_seg = ctk.CTkSegmentedButton(
             g1,
             values=["1.0", "5.0"],
             variable=self.video_fps_var,
             width=84,
-            selected_color=t.accent,
+            selected_color=t.tab_selected,
             selected_hover_color=t.accent_hover,
             text_color=t.text_primary,
         )
         self.fps_seg.pack(side="left", padx=(0, 10))
-        ctk.CTkLabel(g1, text="Targets:").pack(side="left", padx=(0, 4))
+        ctk.CTkLabel(g1, text="Targets/Chunk:").pack(side="left", padx=(0, 4))
         ctk.CTkEntry(g1, textvariable=self.max_targets_var, width=48).pack(side="left", padx=(0, 10))
         ctk.CTkLabel(g1, text="Idle Skip >:").pack(side="left", padx=(0, 4))
         ctk.CTkEntry(g1, textvariable=self.idle_skip_var, width=48).pack(side="left", padx=(0, 10))
-        ctk.CTkLabel(g1, text="Max Chunks:").pack(side="left", padx=(0, 4))
+        ctk.CTkLabel(g1, text="Max Chunks (pilot cap):").pack(side="left", padx=(0, 4))
         ctk.CTkEntry(g1, textvariable=self.max_chunks_var, width=48, placeholder_text="all").pack(
             side="left", padx=(0, 10)
         )
-        ctk.CTkLabel(g1, text="Max Idle:").pack(side="left", padx=(0, 4))
+        ctk.CTkLabel(g1, text="Max Idle Mix:").pack(side="left", padx=(0, 4))
         ctk.CTkEntry(g1, textvariable=self.max_idle_ratio_var, width=48).pack(side="left")
 
         g2 = ctk.CTkFrame(cpad, fg_color="transparent")
         g2.pack(fill="x", pady=(2, 8))
         ctk.CTkLabel(g2, text="Gemini API Key:", width=110, anchor="w").pack(side="left")
-        ctk.CTkEntry(
+        self.api_key_entry = ctk.CTkEntry(
             g2,
             textvariable=self.api_key_var,
             show="•",
             placeholder_text="Leave blank to use GEMINI_API_KEY env var",
-        ).pack(side="left", fill="x", expand=True, padx=(0, 8))
+        )
+        self.api_key_entry.pack(side="left", fill="x", expand=True, padx=(0, 6))
+        ctk.CTkCheckBox(
+            g2,
+            text="Show",
+            variable=self._show_key_var,
+            width=56,
+            command=self._toggle_key_visibility,
+        ).pack(side="left", padx=(0, 6))
         self.btn_save_key = ctk.CTkButton(
             g2,
             text="Save Key",
@@ -514,16 +524,22 @@ class DistillTab(ctk.CTkFrame):
             self.work_dir_var.set(chosen)
             self._refresh_work_status()
 
+    def _toggle_key_visibility(self) -> None:
+        self.api_key_entry.configure(show="" if self._show_key_var.get() else "•")
+
     def _save_api_key(self) -> None:
         key = self.api_key_var.get().strip()
         self.ctx.settings.gemini_api_key = key
         self.ctx.settings.distill_model = self.model_var.get().strip() or "gemini-3.8-flash"
-        if self.ctx.settings.store_api_key_in_config:
-            self.ctx.save_settings()
+        # Always persist non-secret distill_model; gate DPAPI success log on save_settings() == True (P1-9 / H-25)
+        saved_ok = self.ctx.save_settings()
+        if not saved_ok:
+            self.ctx.log("[DISTILL] Failed persisting settings to disk (see error dialog); key kept in memory only.")
+        elif self.ctx.settings.store_api_key_in_config:
             self.ctx.log("[DISTILL] Saved Gemini API key (DPAPI-encrypted) and model preference.")
         else:
             self.ctx.log(
-                "[DISTILL] Gemini API key set for this session only (enable key storage in Settings to persist via DPAPI)."
+                "[DISTILL] Saved model preference; Gemini API key is session-only (enable DPAPI key storage in Settings to persist)."
             )
         self._refresh_env_pills()
 
@@ -662,10 +678,11 @@ class DistillTab(ctk.CTkFrame):
     def _run_stage(self, label: str, fn: Any) -> None:
         if self._running:
             return
-        if self.ctx.recorder.is_recording or self.ctx.replayer.is_running:
+        ok_lock, owner = self.ctx.try_acquire_busy("Distill")
+        if not ok_lock:
             messagebox.showwarning(
-                "Capture/Replay Active",
-                "Stop active recording or replay before running distillation.",
+                "Another Task Active",
+                f"Stop active {owner} before running distillation.",
             )
             return
         self._cancel_event.clear()
@@ -692,7 +709,7 @@ class DistillTab(ctk.CTkFrame):
                 self.ctx.log(f"[ERROR] Distill {label} failed: {exc}")
                 self.ctx.post_ui(lambda m=err_txt: self.status_lbl.configure(text=m) if self.winfo_exists() else None)
             finally:
-                self.ctx.telemetry.publish(TelemetrySnapshot(state="IDLE", health="OK", health_note="Ready"))
+                self.ctx.release_busy("Distill")
                 self.ctx.post_ui(lambda done=ok: self._on_stage_done(done) if self.winfo_exists() else None)
 
         threading.Thread(target=_worker, name=f"EchoSightDistill-{label}", daemon=True).start()
@@ -770,10 +787,12 @@ class DistillTab(ctk.CTkFrame):
         try:
             video_fps = float(self.video_fps_var.get().strip())
         except ValueError:
-            video_fps = 1.0
+            video_fps = 5.0
         only_retry = bool(self.retry_only_var.get())
         api_key = self.api_key_var.get().strip() or None
-        self.ctx.settings.distill_model = model
+        if self.ctx.settings.distill_model != model:
+            self.ctx.settings.distill_model = model
+            self.ctx.save_settings()
 
         def _do(on_prog: Any) -> None:
             from echosight.distillation import submit_batch

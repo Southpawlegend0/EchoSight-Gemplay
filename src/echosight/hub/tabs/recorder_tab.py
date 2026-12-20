@@ -54,6 +54,7 @@ class RecorderTab(ctk.CTkFrame):
         self.res_var = tk.StringVar(value=ctx.settings.capture_resolution)
         self.audio_dev_var = tk.StringVar(value=ctx.settings.audio_device_name)
         self.audio_mode_var = tk.StringVar(value=ctx.settings.audio_channel_mode)
+        self.mic_enabled_var = tk.BooleanVar(value=ctx.settings.mic_thinkaloud_enabled)
         self.view_mode_var = tk.StringVar(value="Flat")
         self.filter_game_var = tk.StringVar(value="All Games")
         self.filter_task_var = tk.StringVar(value="All Tasks")
@@ -125,6 +126,7 @@ class RecorderTab(ctk.CTkFrame):
             fg_color=t.bg_btn_secondary,
             button_color=t.accent,
             button_hover_color=t.accent_hover,
+            dynamic_resizing=False,
             command=self._on_config_changed,
         )
         self.res_menu.pack(side="left", padx=(0, 8))
@@ -138,6 +140,7 @@ class RecorderTab(ctk.CTkFrame):
             fg_color=t.bg_btn_secondary,
             button_color=t.accent,
             button_hover_color=t.accent_hover,
+            dynamic_resizing=False,
             command=self._on_audio_device_changed,
         )
         self.audio_menu.pack(side="left", padx=(0, 4))
@@ -225,6 +228,39 @@ class RecorderTab(ctk.CTkFrame):
         self.vu_canvas.pack(side="left")
         self._bar_l = self.vu_canvas.create_rectangle(0, 2, 0, 6, fill=t.success, width=0)
         self._bar_r = self.vu_canvas.create_rectangle(0, 8, 0, 12, fill=t.accent, width=0)
+
+        # Row 2.5: Compact Think-Aloud Mic Commentary Toggle & Separate Mic VU / PTT Indicator (§2.3)
+        r2_mic = ctk.CTkFrame(self.top_card, fg_color="transparent")
+        r2_mic.pack(fill="x", padx=14, pady=(0, 8))
+        self.mic_switch = ctk.CTkSwitch(
+            r2_mic,
+            text=self._mic_switch_label(),
+            variable=self.mic_enabled_var,
+            font=ctk.CTkFont(size=11),
+            command=self._on_mic_toggle,
+        )
+        self.mic_switch.pack(side="left", padx=(0, 12))
+        mic_armed_init = bool(self.ctx.settings.mic_thinkaloud_enabled)
+        self.mic_ptt_badge = ctk.CTkLabel(
+            r2_mic,
+            text="MIC ARMED" if mic_armed_init else "MIC OFF",
+            width=76,
+            fg_color=t.accent_soft_bg if mic_armed_init else t.bg_btn_secondary,
+            text_color=t.accent if mic_armed_init else t.text_muted,
+            corner_radius=6,
+            font=ctk.CTkFont(family="Consolas", size=10, weight="bold"),
+        )
+        self.mic_ptt_badge.pack(side="left", padx=(0, 8))
+        self.mic_vu_canvas = tk.Canvas(r2_mic, width=80, height=10, bg=t.bg_btn_secondary, highlightthickness=0)
+        self.mic_vu_canvas.pack(side="left", padx=(0, 10))
+        self._bar_mic = self.mic_vu_canvas.create_rectangle(0, 2, 0, 8, fill=t.warn, width=0)
+        self.mic_hint_lbl = ctk.CTkLabel(
+            r2_mic,
+            text="Local mic_thinkaloud.wav (separate from game audio; configure mic/key in Settings)",
+            font=ctk.CTkFont(size=10),
+            text_color=t.text_muted,
+        )
+        self.mic_hint_lbl.pack(side="left")
 
         # Bottom Draggable Split Pane: Sessions Table (Left) <-> Resizable Session Preview (Right)
         self.paned = tk.PanedWindow(
@@ -390,7 +426,11 @@ class RecorderTab(ctk.CTkFrame):
         )
 
         cols = ("game", "tag", "date", "stamp", "dur", "pct", "win", "size")
-        self.tree = ttk.Treeview(self.left_card, columns=cols, show="headings", style="EchoSight.Treeview")
+        tree_wrap = ctk.CTkFrame(self.left_card, fg_color="transparent")
+        tree_wrap.pack(fill="both", expand=True, padx=10, pady=(0, 10))
+        self.tree = ttk.Treeview(tree_wrap, columns=cols, show="headings", style="EchoSight.Treeview")
+        tree_yscroll = ttk.Scrollbar(tree_wrap, orient="vertical", command=self.tree.yview)
+        self.tree.configure(yscrollcommand=tree_yscroll.set)
         self.tree.heading("#0", text="Group")
         self.tree.column("#0", width=160, stretch=False)
         self.tree.heading("game", text="Game", command=lambda: self._sort_flat_by("game"))
@@ -401,16 +441,17 @@ class RecorderTab(ctk.CTkFrame):
         self.tree.heading("pct", text="% Data", command=lambda: self._sort_flat_by("pct"))
         self.tree.heading("win", text="5 Hz Win", command=lambda: self._sort_flat_by("win"))
         self.tree.heading("size", text="Size", command=lambda: self._sort_flat_by("size"))
-        self.tree.column("game", width=80)
-        self.tree.column("tag", width=78)
-        self.tree.column("date", width=78)
-        self.tree.column("stamp", width=165)
-        self.tree.column("dur", width=68, anchor="e")
-        self.tree.column("pct", width=56, anchor="e")
-        self.tree.column("win", width=62, anchor="e")
-        self.tree.column("size", width=64, anchor="e")
+        self.tree.column("game", width=76)
+        self.tree.column("tag", width=72)
+        self.tree.column("date", width=74)
+        self.tree.column("stamp", width=148)
+        self.tree.column("dur", width=62, anchor="e")
+        self.tree.column("pct", width=52, anchor="e")
+        self.tree.column("win", width=70, anchor="e")
+        self.tree.column("size", width=62, anchor="e")
         self._configure_tree_tags(t)
-        self.tree.pack(fill="both", expand=True, padx=10, pady=(0, 10))
+        self.tree.pack(side="left", fill="both", expand=True)
+        tree_yscroll.pack(side="right", fill="y")
         self.tree.bind("<<TreeviewSelect>>", self._on_session_selected)
         self.tree.bind("<Double-1>", lambda _e: self._open_selected())
 
@@ -491,6 +532,7 @@ class RecorderTab(ctk.CTkFrame):
         )
         self.preview_meta_lbl.pack(fill="x", padx=12, pady=(0, 8))
 
+        # H-22: 2x2 action grid + bottom Delete row so 'Send to Formatter' never clips even at 1100x760
         btn_row_top = ctk.CTkFrame(self.right_card, fg_color="transparent")
         btn_row_top.pack(fill="x", padx=12, pady=(0, 6))
         self.btn_replay_sess = ctk.CTkButton(
@@ -513,25 +555,36 @@ class RecorderTab(ctk.CTkFrame):
         )
         self.btn_distill_sess.pack(side="left", fill="x", expand=True)
 
-        btn_row_bot = ctk.CTkFrame(self.right_card, fg_color="transparent")
-        btn_row_bot.pack(fill="x", padx=12, pady=(0, 10))
+        btn_row_mid = ctk.CTkFrame(self.right_card, fg_color="transparent")
+        btn_row_mid.pack(fill="x", padx=12, pady=(0, 6))
+        self.btn_format_sess = ctk.CTkButton(
+            btn_row_mid,
+            text="Send to Formatter",
+            fg_color=t.bg_btn_secondary,
+            hover_color=t.bg_btn_secondary_hover,
+            font=ctk.CTkFont(weight="bold"),
+            command=self._send_to_formatter,
+        )
+        self.btn_format_sess.pack(side="left", fill="x", expand=True, padx=(0, 6))
         self.btn_open_sess = ctk.CTkButton(
-            btn_row_bot,
+            btn_row_mid,
             text="Open Folder",
             fg_color=t.bg_btn_secondary,
             hover_color=t.bg_btn_secondary_hover,
             command=self._open_selected,
         )
-        self.btn_open_sess.pack(side="left", fill="x", expand=True, padx=(0, 6))
+        self.btn_open_sess.pack(side="left", fill="x", expand=True)
+
+        btn_row_bot = ctk.CTkFrame(self.right_card, fg_color="transparent")
+        btn_row_bot.pack(fill="x", padx=12, pady=(0, 10))
         ctk.CTkButton(
             btn_row_bot,
-            text="Delete",
-            width=84,
+            text="Delete Session",
             fg_color=t.danger_bg,
             hover_color="#7f1d1d",
             text_color="#fca5a5",
             command=self._delete_selected,
-        ).pack(side="right")
+        ).pack(fill="x", expand=True)
 
     def _configure_tree_tags(self, t: ThemePalette) -> None:
         self.tree.tag_configure(
@@ -663,6 +716,25 @@ class RecorderTab(ctk.CTkFrame):
         self.tag_var.set(value)
         self._remember_current_tag()
 
+    def _mic_switch_label(self) -> str:
+        s = self.ctx.settings
+        mode_lbl = "Toggle" if s.mic_mode == "toggle" else "PTT"
+        return f"Think-Aloud Mic ({mode_lbl}: {s.mic_ptt_key or 'X2'})"
+
+    def _on_mic_toggle(self) -> None:
+        self.ctx.settings.mic_thinkaloud_enabled = bool(self.mic_enabled_var.get())
+        self.ctx.save_settings()
+        self._sync_mic_badge_idle()
+        self.ctx.sync_tabs()
+
+    def _sync_mic_badge_idle(self) -> None:
+        t = self.ctx.theme
+        self.mic_switch.configure(text=self._mic_switch_label())
+        if self.ctx.settings.mic_thinkaloud_enabled:
+            self.mic_ptt_badge.configure(text="MIC ARMED", fg_color=t.accent_soft_bg, text_color=t.accent)
+        else:
+            self.mic_ptt_badge.configure(text="MIC OFF", fg_color=t.bg_btn_secondary, text_color=t.text_muted)
+
     def sync_from_settings(self) -> None:
         self.game_var.set(self.ctx.settings.last_game)
         self.game_combo.configure(values=self._collect_game_values())
@@ -671,7 +743,9 @@ class RecorderTab(ctk.CTkFrame):
         self.res_var.set(self.ctx.settings.capture_resolution)
         self.audio_dev_var.set(self.ctx.settings.audio_device_name)
         self.audio_mode_var.set(self.ctx.settings.audio_channel_mode)
-        self.refresh_sessions()
+        self.mic_enabled_var.set(self.ctx.settings.mic_thinkaloud_enabled)
+        if not self.ctx.recorder.is_recording:
+            self._sync_mic_badge_idle()
 
     def refresh_audio_devices(self) -> None:
         values = [DEFAULT_AUDIO_DEVICE]
@@ -698,8 +772,9 @@ class RecorderTab(ctk.CTkFrame):
             self._start_audio_monitor()
 
     def start_recording(self) -> None:
-        if self.ctx.replayer.is_running:
-            messagebox.showwarning("Busy", "Stop replay before starting a recording.")
+        busy, owner = self.ctx.is_any_task_busy()
+        if busy:
+            messagebox.showwarning("Busy", f"Stop active {owner} before starting a recording.")
             return
         self._on_config_changed()
         if not self.ctx.check_online_safety(self.ctx.settings.last_game):
@@ -719,9 +794,11 @@ class RecorderTab(ctk.CTkFrame):
             self.ctx.recorder.stop()
 
     def update_telemetry(self, snap: TelemetrySnapshot) -> None:
+        t = self.ctx.theme
         if snap.state == "RECORDING":
             self.btn_start.configure(state="disabled")
-            self.btn_stop.configure(state="normal", fg_color=self.ctx.theme.danger, border_color=self.ctx.theme.danger)
+            self.btn_stop.configure(state="normal", fg_color=t.danger, border_color=t.danger)
+            self.mic_switch.configure(state="disabled")
             self.stats_label.configure(
                 text=(
                     f"Elapsed: {snap.elapsed_s:5.1f}s  •  {snap.actual_video_hz:.1f} Hz  •  "
@@ -729,11 +806,27 @@ class RecorderTab(ctk.CTkFrame):
                 )
             )
             self._draw_vu(snap.audio_rms_l, snap.audio_rms_r)
+            if snap.mic_enabled:
+                wm = int(max(0.0, min(1.0, snap.mic_rms)) * 80)
+                self.mic_vu_canvas.coords(self._bar_mic, 0, 2, wm, 8)
+                if snap.mic_ptt_active:
+                    self.mic_ptt_badge.configure(text="MIC LIVE", fg_color=t.danger_bg, text_color=t.danger)
+                else:
+                    self.mic_ptt_badge.configure(text="MIC MUTED", fg_color=t.accent_soft_bg, text_color=t.accent)
+        elif snap.state == "STOPPING":
+            self.btn_start.configure(state="disabled")
+            self.btn_stop.configure(state="disabled")
         elif snap.state == "IDLE":
             self.btn_start.configure(state="normal")
             self.btn_stop.configure(state="disabled", fg_color="#1a1218", border_color="#381d25")
+            self.mic_switch.configure(state="normal")
             if not self._monitoring_audio:
                 self._draw_vu(0.0, 0.0)
+            self.mic_vu_canvas.coords(self._bar_mic, 0, 2, 0, 8)
+            if self.ctx.settings.mic_thinkaloud_enabled:
+                self.mic_ptt_badge.configure(text="MIC ARMED", fg_color=t.accent_soft_bg, text_color=t.accent)
+            else:
+                self.mic_ptt_badge.configure(text="MIC OFF", fg_color=t.bg_btn_secondary, text_color=t.text_muted)
 
     def _draw_vu(self, level_l: float, level_r: float) -> None:
         wl = int(max(0.0, min(1.0, level_l)) * 90)
@@ -1290,6 +1383,13 @@ class RecorderTab(ctk.CTkFrame):
             return
         self.ctx.send_to_distill(sess.session_dir)
 
+    def _send_to_formatter(self) -> None:
+        sess = self._selected_session()
+        if sess is None:
+            messagebox.showinfo("Select Session", "Select a recorded session first.")
+            return
+        self.ctx.send_to_formatter(sess.session_dir, None)
+
     def _delete_selected(self) -> None:
         sess = self._selected_session()
         if sess is None:
@@ -1309,12 +1409,29 @@ class RecorderTab(ctk.CTkFrame):
             "Delete Session",
             f"Permanently delete recorded session?\n\n{sess.session_dir}\n({sess.size_mb:.1f} MB)",
         ):
-            try:
-                shutil.rmtree(sess.session_dir)
-                self.ctx.log(f"[HUB] Deleted session: {sess.session_dir}")
-                self._clear_preview_state()
-                self.preview_meta_lbl.configure(text="No session selected")
-                self.refresh_sessions()
-                self.ctx.refresh_disk()
-            except Exception as exc:
-                messagebox.showerror("Delete Failed", str(exc))
+            target_dir = sess.session_dir
+            self._clear_preview_state()
+            self.preview_meta_lbl.configure(text="Deleting session...")
+
+            # H-24: Run multi-GB shutil.rmtree off the Tkinter UI thread so Hub/Safety Guard stay responsive
+            def _delete_worker() -> None:
+                err: str | None = None
+                try:
+                    shutil.rmtree(target_dir)
+                except Exception as exc:
+                    err = str(exc)
+
+                def _after() -> None:
+                    if not self.winfo_exists():
+                        return
+                    if err is not None:
+                        messagebox.showerror("Delete Failed", err)
+                    else:
+                        self.ctx.log(f"[HUB] Deleted session: {target_dir}")
+                    self.preview_meta_lbl.configure(text="No session selected")
+                    self.refresh_sessions()
+                    self.ctx.refresh_disk()
+
+                self.ctx.post_ui(_after)
+
+            threading.Thread(target=_delete_worker, name="EchoSightDeleteSession", daemon=True).start()

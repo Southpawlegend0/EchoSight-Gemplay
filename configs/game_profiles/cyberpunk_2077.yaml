@@ -1,0 +1,8 @@
+slug: cyberpunk_2077
+game_name: Cyberpunk 2077
+goal: Complete quests, navigate Night City, engage in tactical combat/stealth, and manage cyberware and gear.
+key_description: |
+  Movement: W/A/S/D move, Space jump, Shift sprint, C crouch/dodge, Ctrl walk toggle.
+  Combat: LMB fire/attack, RMB aim/block, R reload, Q quick melee, E cyberware/ability, G grenade, X heal, 1/2/3 weapons, Scroll cycle.
+  Interaction & Menus: F interact/loot/enter vehicle, Tab scanner, V call vehicle, M map, I inventory, J journal, K crafting, Esc pause.
+notes: Single-player offline only. Keep Mouse5 (X2) unbound in-game when Think-Aloud PTT is enabled.

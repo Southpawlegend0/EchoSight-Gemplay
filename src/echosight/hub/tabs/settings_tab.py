@@ -2,15 +2,19 @@
 
 from __future__ import annotations
 
+import threading
 import tkinter as tk
 from tkinter import filedialog, messagebox
 
 import customtkinter as ctk
 
+from echosight.capture_audio import list_input_mic_devices
 from echosight.config import CAPTURE_RESOLUTION_PRESETS
 from echosight.hub.tabs.base import HubContext
 from echosight.hub.theme import ThemePalette
 from echosight.safety_guard import WatchlistEntry, get_effective_watchlist
+
+_PTT_KEY_CHOICES: tuple[str, ...] = ("X2", "X1", "CapsLock", "Grave", "RAlt", "RCtrl", "F8", "V", "T")
 
 
 class SettingsTab(ctk.CTkFrame):
@@ -27,14 +31,25 @@ class SettingsTab(ctk.CTkFrame):
         self.raw_dir_var = tk.StringVar(value=s.raw_data_root)
         self.fmt_dir_var = tk.StringVar(value=s.formatted_data_root)
         self.res_var = tk.StringVar(value=s.capture_resolution)
+        self.device_idx_var = tk.StringVar(value=str(s.device_idx))
+        self.monitor_idx_var = tk.StringVar(value=str(s.monitor_idx))
         self.theme_var = tk.StringVar(value=s.ui_theme)
         self.jpeg_q_var = tk.IntVar(value=s.jpeg_quality)
         self.hotkeys_var = tk.BooleanVar(value=s.global_hotkeys_enabled)
         self.chimes_var = tk.BooleanVar(value=s.audio_chimes_enabled)
+        self.store_api_key_var = tk.BooleanVar(value=s.store_api_key_in_config)
         self.safety_guard_var = tk.BooleanVar(value=s.online_safety_guard_enabled)
         self.auto_exit_ac_var = tk.BooleanVar(value=s.online_safety_auto_exit_on_anticheat)
         self.watchlist_sel_var = tk.StringVar(value="")
         self.custom_watch_var = tk.StringVar(value="")
+
+        # Think-Aloud Mic Commentary (§2.3)
+        self.mic_enabled_var = tk.BooleanVar(value=s.mic_thinkaloud_enabled)
+        self.mic_device_var = tk.StringVar(value=s.mic_device or "(System Default Mic)")
+        self.mic_mode_var = tk.StringVar(value="Mute Toggle" if s.mic_mode == "toggle" else "Push-to-Talk")
+        self.mic_ptt_key_var = tk.StringVar(value=s.mic_ptt_key or "X2")
+        self.mic_preroll_var = tk.StringVar(value=str(s.mic_preroll_ms))
+        self.mic_postroll_var = tk.StringVar(value=str(s.mic_postroll_ms))
 
         self.overlay_on_var = tk.BooleanVar(value=s.overlay_enabled)
         self.overlay_auto_var = tk.BooleanVar(value=s.overlay_auto_show_only)
@@ -44,6 +59,7 @@ class SettingsTab(ctk.CTkFrame):
 
         self._build_ui()
         self._refresh_watchlist_dropdown()
+        self._refresh_mic_devices_async()
 
     def _build_ui(self) -> None:
         t = self.ctx.theme
@@ -110,6 +126,7 @@ class SettingsTab(ctk.CTkFrame):
             variable=self.overlay_pos_var,
             values=["top-right", "top-left", "bottom-right", "bottom-left", "custom"],
             width=130,
+            dynamic_resizing=False,
             command=lambda _v: self._apply_overlay(),
         ).pack(side="left")
 
@@ -132,12 +149,17 @@ class SettingsTab(ctk.CTkFrame):
             r0,
             variable=self.res_var,
             values=list(CAPTURE_RESOLUTION_PRESETS),
-            width=160,
+            width=140,
+            dynamic_resizing=False,
             command=lambda _v: self._save_all(),
-        ).pack(side="left", padx=(0, 14))
+        ).pack(side="left", padx=(0, 12))
+        ctk.CTkLabel(r0, text="GPU Device:").pack(side="left", padx=(0, 4))
+        ctk.CTkEntry(r0, textvariable=self.device_idx_var, width=42).pack(side="left", padx=(0, 10))
+        ctk.CTkLabel(r0, text="Monitor:").pack(side="left", padx=(0, 4))
+        ctk.CTkEntry(r0, textvariable=self.monitor_idx_var, width=42).pack(side="left", padx=(0, 12))
         self.res_hint_lbl = ctk.CTkLabel(
             r0,
-            text="('native' saves full display resolution; choose 1080p/720p to reduce disk usage)",
+            text="('native' = full display; GPU 0 = primary display adapter)",
             text_color=t.text_muted,
             font=ctk.CTkFont(size=11),
         )
@@ -179,6 +201,15 @@ class SettingsTab(ctk.CTkFrame):
             command=lambda v: self.q_lbl.configure(text=f"JPEG Quality: {int(float(v))}"),
         ).pack(side="left")
 
+        r3b = ctk.CTkFrame(spad, fg_color="transparent")
+        r3b.pack(fill="x", pady=(0, 10))
+        ctk.CTkSwitch(
+            r3b,
+            text="Persist API keys in local config (Windows DPAPI encrypted — unchecked = session / env var only)",
+            variable=self.store_api_key_var,
+            command=self._save_all,
+        ).pack(side="left")
+
         bar = ctk.CTkFrame(spad, fg_color="transparent")
         bar.pack(fill="x")
         self.btn_save = ctk.CTkButton(
@@ -199,6 +230,89 @@ class SettingsTab(ctk.CTkFrame):
             command=self.ctx.reopen_setup_wizard,
         )
         self.btn_wizard.pack(side="right")
+
+        # Card 2.5: Think-Aloud Microphone Commentary (§2.3)
+        self.mic_card = ctk.CTkFrame(
+            self.scroll, corner_radius=10, fg_color=t.bg_card, border_width=1, border_color=t.border_card
+        )
+        self.mic_card.pack(fill="x", pady=(0, 10))
+        mpad = ctk.CTkFrame(self.mic_card, fg_color="transparent")
+        mpad.pack(fill="x", padx=16, pady=12)
+
+        m_hdr = ctk.CTkFrame(mpad, fg_color="transparent")
+        m_hdr.pack(fill="x", pady=(0, 6))
+        ctk.CTkLabel(
+            m_hdr,
+            text="Think-Aloud Mic Commentary (Optional Human Reasoning Track)",
+            font=ctk.CTkFont(size=14, weight="bold"),
+        ).pack(side="left")
+        ctk.CTkSwitch(
+            m_hdr,
+            text="Enable Think-Aloud Mic",
+            variable=self.mic_enabled_var,
+            command=self._save_all,
+        ).pack(side="right")
+
+        m_r1 = ctk.CTkFrame(mpad, fg_color="transparent")
+        m_r1.pack(fill="x", pady=(0, 6))
+        ctk.CTkLabel(m_r1, text="Microphone Input:", width=140, anchor="w").pack(side="left")
+        self.mic_device_menu = ctk.CTkOptionMenu(
+            m_r1,
+            variable=self.mic_device_var,
+            values=[self.mic_device_var.get()],
+            width=300,
+            dynamic_resizing=False,
+            command=lambda _v: self._save_all(),
+        )
+        self.mic_device_menu.pack(side="left", fill="x", expand=True, padx=(0, 8))
+        self.btn_refresh_mic = ctk.CTkButton(
+            m_r1,
+            text="Refresh Mics",
+            width=105,
+            fg_color=t.bg_btn_secondary,
+            hover_color=t.bg_btn_secondary_hover,
+            command=self._refresh_mic_devices_async,
+        )
+        self.btn_refresh_mic.pack(side="right")
+
+        m_r2 = ctk.CTkFrame(mpad, fg_color="transparent")
+        m_r2.pack(fill="x", pady=(0, 6))
+        ctk.CTkLabel(m_r2, text="Mode:", width=52, anchor="w").pack(side="left")
+        ctk.CTkOptionMenu(
+            m_r2,
+            variable=self.mic_mode_var,
+            values=["Push-to-Talk", "Mute Toggle"],
+            width=130,
+            dynamic_resizing=False,
+            command=lambda _v: self._save_all(),
+        ).pack(side="left", padx=(0, 12))
+        ctk.CTkLabel(m_r2, text="PTT Key (Mouse5=X2):").pack(side="left", padx=(0, 4))
+        ctk.CTkOptionMenu(
+            m_r2,
+            variable=self.mic_ptt_key_var,
+            values=list(_PTT_KEY_CHOICES),
+            width=100,
+            dynamic_resizing=False,
+            command=lambda _v: self._save_all(),
+        ).pack(side="left", padx=(0, 12))
+        ctk.CTkLabel(m_r2, text="Pre-roll ms:").pack(side="left", padx=(0, 4))
+        ctk.CTkEntry(m_r2, textvariable=self.mic_preroll_var, width=54).pack(side="left", padx=(0, 10))
+        ctk.CTkLabel(m_r2, text="Post-roll ms:").pack(side="left", padx=(0, 4))
+        ctk.CTkEntry(m_r2, textvariable=self.mic_postroll_var, width=54).pack(side="left")
+
+        self.mic_note_lbl = ctk.CTkLabel(
+            mpad,
+            text=(
+                "Saves silence-padded 16 kHz mono mic_thinkaloud.wav locally (strictly separate from game audio, "
+                "never uploaded to Gemini unless explicitly enabled). Chosen PTT key is masked out of action_token — "
+                "leave it unbound in target games. Taskbar mic icon lights while recording even during muted silence."
+            ),
+            text_color=t.text_muted,
+            font=ctk.CTkFont(size=11),
+            wraplength=920,
+            justify="left",
+        )
+        self.mic_note_lbl.pack(anchor="w")
 
         # Card 3: Online / Anti-Cheat Safety Guard & Configurable Watchlist
         self.safety_card = ctk.CTkFrame(
@@ -255,6 +369,7 @@ class SettingsTab(ctk.CTkFrame):
             button_color=t.accent,
             button_hover_color=t.accent_hover,
             width=460,
+            dynamic_resizing=False,
         )
         self.watchlist_menu.pack(side="left", fill="x", expand=True, padx=(0, 8))
 
@@ -393,16 +508,43 @@ class SettingsTab(ctk.CTkFrame):
         self._refresh_watchlist_dropdown()
         self.ctx.log("[SAFETY GUARD] Restored all built-in anti-cheat and protected game entries.")
 
+    def _refresh_mic_devices_async(self) -> None:
+        """Enumerate WASAPI/PortAudio microphone input devices off the UI thread (§2.3)."""
+        def _worker() -> None:
+            try:
+                devs = [d.name for d in list_input_mic_devices()]
+            except Exception:
+                devs = []
+            values = ["(System Default Mic)", *devs]
+            self.ctx.post_ui(lambda v=values: self._apply_mic_device_list(v) if self.winfo_exists() else None)
+
+        threading.Thread(target=_worker, name="EchoSightMicScan", daemon=True).start()
+
+    def _apply_mic_device_list(self, values: list[str]) -> None:
+        cur = self.mic_device_var.get()
+        if cur and cur not in values:
+            values = [cur, *values]
+        self.mic_device_menu.configure(values=values)
+
     def sync_from_settings(self) -> None:
         s = self.ctx.settings
         self.raw_dir_var.set(s.raw_data_root)
         self.fmt_dir_var.set(s.formatted_data_root)
         self.res_var.set(s.capture_resolution)
+        self.device_idx_var.set(str(s.device_idx))
+        self.monitor_idx_var.set(str(s.monitor_idx))
         self.theme_var.set(s.ui_theme)
         self.jpeg_q_var.set(s.jpeg_quality)
         self.q_lbl.configure(text=f"JPEG Quality: {s.jpeg_quality}")
         self.hotkeys_var.set(s.global_hotkeys_enabled)
         self.chimes_var.set(s.audio_chimes_enabled)
+        self.store_api_key_var.set(s.store_api_key_in_config)
+        self.mic_enabled_var.set(s.mic_thinkaloud_enabled)
+        self.mic_device_var.set(s.mic_device or "(System Default Mic)")
+        self.mic_mode_var.set("Mute Toggle" if s.mic_mode == "toggle" else "Push-to-Talk")
+        self.mic_ptt_key_var.set(s.mic_ptt_key or "X2")
+        self.mic_preroll_var.set(str(s.mic_preroll_ms))
+        self.mic_postroll_var.set(str(s.mic_postroll_ms))
         self.safety_guard_var.set(s.online_safety_guard_enabled)
         self.auto_exit_ac_var.set(s.online_safety_auto_exit_on_anticheat)
         self._sync_safety_switch_state()
@@ -450,8 +592,10 @@ class SettingsTab(ctk.CTkFrame):
     def apply_theme(self, t: ThemePalette) -> None:
         self.ov_card.configure(fg_color=t.bg_card, border_color=t.border_card)
         self.st_card.configure(fg_color=t.bg_card, border_color=t.border_card)
+        self.mic_card.configure(fg_color=t.bg_card, border_color=t.border_card)
         self.safety_card.configure(fg_color=t.bg_card, border_color=t.border_card)
         self.res_hint_lbl.configure(text_color=t.text_muted)
+        self.mic_note_lbl.configure(text_color=t.text_muted)
         self.safety_desc_lbl.configure(text_color=t.text_muted)
         self.btn_save.configure(fg_color=t.accent, hover_color=t.accent_hover, text_color=t.accent_text)
         self.btn_wizard.configure(fg_color=t.bg_btn_secondary, hover_color=t.bg_btn_secondary_hover)
@@ -477,12 +621,39 @@ class SettingsTab(ctk.CTkFrame):
         s.raw_data_root = self.raw_dir_var.get().strip() or s.raw_data_root
         s.formatted_data_root = self.fmt_dir_var.get().strip() or s.formatted_data_root
         s.capture_resolution = self.res_var.get()
+        try:
+            s.device_idx = max(0, int(self.device_idx_var.get().strip()))
+        except ValueError:
+            s.device_idx = 0
+        try:
+            s.monitor_idx = max(0, int(self.monitor_idx_var.get().strip()))
+        except ValueError:
+            s.monitor_idx = 0
         s.ui_theme = self.theme_var.get()
         s.jpeg_quality = int(self.jpeg_q_var.get())
         s.global_hotkeys_enabled = bool(self.hotkeys_var.get())
         s.audio_chimes_enabled = bool(self.chimes_var.get())
+        s.store_api_key_in_config = bool(self.store_api_key_var.get())
+        s.mic_thinkaloud_enabled = bool(self.mic_enabled_var.get())
+        mic_dev = self.mic_device_var.get().strip()
+        s.mic_device = "" if mic_dev == "(System Default Mic)" else mic_dev
+        s.mic_mode = "toggle" if self.mic_mode_var.get() == "Mute Toggle" else "ptt"
+        ptt = self.mic_ptt_key_var.get().strip() or "X2"
+        if ptt.upper() in ("F9", "F10"):
+            ptt = "X2"
+            self.mic_ptt_key_var.set("X2")
+        s.mic_ptt_key = ptt
+        try:
+            s.mic_preroll_ms = max(0, min(2000, int(self.mic_preroll_var.get().strip())))
+        except ValueError:
+            s.mic_preroll_ms = 300
+        try:
+            s.mic_postroll_ms = max(0, min(2000, int(self.mic_postroll_var.get().strip())))
+        except ValueError:
+            s.mic_postroll_ms = 250
         s.online_safety_guard_enabled = bool(self.safety_guard_var.get())
         s.online_safety_auto_exit_on_anticheat = bool(self.auto_exit_ac_var.get())
         self._apply_overlay()
+        self.ctx.sync_tabs()
         self.ctx.refresh_disk()
         self.ctx.log("[SETTINGS] Preferences saved.")

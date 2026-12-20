@@ -28,20 +28,24 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import BaseModel, Field, ValidationError, field_validator
+
+from echosight.config import find_ffmpeg, is_non_game_fg_window
 
 # ---------------------------------------------------------------------------
 # Constants & Key Classifications (aligned with echosight.win32_input)
 # ---------------------------------------------------------------------------
 
 DEFAULT_MODEL = "gemini-3.8-flash"
-DEFAULT_VIDEO_FPS = 1.0  # Toggleable (1.0 = spec default/cheaper; 5.0 = strict causal accuracy)
+DEFAULT_VIDEO_FPS = 5.0  # Strict causal frame alignment (5.0 Hz matches capture; 1.0 available for low-cost drafts)
 UPLOAD_MAX_AGE_HOURS = 40.0  # Gemini Files API TTL is ~48h; re-upload before expiry
-CHUNK_DURATION_SECONDS = 180  # 3 minutes = 900 frames at 5 Hz
+CHUNK_DURATION_SECONDS = 60  # 60 s = 300 frames at 5 Hz (keeps 5.0 fps token cost bounded)
 MAX_TARGETS_PER_CHUNK = 36
 IDLE_CHUNK_SKIP_THRESHOLD = 0.95  # Skip >95% idle AFK chunks
 DEFAULT_MAX_IDLE_RATIO = 0.08  # Keep pure zero-input windows at ~5-10% (target 8%)
 MAX_IDLE_TARGETS_PER_CHUNK = 3
+HIGH_RES_MIN_UI_EVENTS = 4  # Minimum click/UI windows before upgrading a gameplay chunk to MEDIA_RESOLUTION_HIGH
+HIGH_RES_MIN_UI_RATIO = 0.05  # Or >=5% of valid windows with click/UI activity
 PAN_DX_THRESHOLD = 150
 PAN_DY_THRESHOLD = 100
 DEFAULT_POLL_INTERVAL_S = 30
@@ -49,6 +53,8 @@ TARGET_TEACHER_WIDTH = 1920
 TARGET_TEACHER_HEIGHT = 1080
 TARGET_STUDENT_WIDTH = 1280
 TARGET_STUDENT_HEIGHT = 720
+GEMMA4_THOUGHT_START = "<|channel>thought\n"
+GEMMA4_THOUGHT_END = "\n<channel|>"
 BATCH_SUCCESS_STATES = frozenset(
     {
         "JOB_STATE_SUCCEEDED",
@@ -116,9 +122,16 @@ class TargetAnnotation(BaseModel):
         description="Concise 1-3 sentence first-person agent reasoning grounded strictly in visuals/audio at or before frame_t."
     )
 
+    @field_validator("ui_mode", "event_type", "thought")
+    @classmethod
+    def _reject_blank(cls, v: str) -> str:
+        if not v or not v.strip():
+            raise ValueError("Field must not be empty or whitespace-only.")
+        return v
+
 
 class ChunkAnnotationResponse(BaseModel):
-    """Top-level flat structured JSON returned per 3-minute chunk."""
+    """Top-level flat structured JSON returned per chunk."""
 
     chunk_id: str = Field(description="Exact chunk_id echoed from the request.")
     annotations: list[TargetAnnotation] = Field(
@@ -129,22 +142,24 @@ class ChunkAnnotationResponse(BaseModel):
 RESPONSE_JSON_SCHEMA: dict[str, Any] = {
     "type": "object",
     "properties": {
-        "chunk_id": {"type": "string"},
+        "chunk_id": {"type": "string", "minLength": 1},
         "annotations": {
             "type": "array",
             "items": {
                 "type": "object",
                 "properties": {
                     "window_idx": {"type": "integer"},
-                    "ui_mode": {"type": "string"},
-                    "event_type": {"type": "string"},
-                    "thought": {"type": "string"},
+                    "ui_mode": {"type": "string", "minLength": 1},
+                    "event_type": {"type": "string", "minLength": 1},
+                    "thought": {"type": "string", "minLength": 1},
                 },
                 "required": ["window_idx", "ui_mode", "event_type", "thought"],
+                "additionalProperties": False,
             },
         },
     },
     "required": ["chunk_id", "annotations"],
+    "additionalProperties": False,
 }
 
 # ---------------------------------------------------------------------------
@@ -215,15 +230,100 @@ def _replace_with_retry(src: Path, dst: Path, *, retries: int = 5, delay_s: floa
             time.sleep(delay_s * (attempt + 1))
 
 
+def format_gemma4_thought_assistant(thought: str, action_token: str) -> str:
+    """Format an assistant reasoning + action turn using native Gemma 4 channel tags."""
+    clean = thought.strip()
+    return f"{GEMMA4_THOUGHT_START}{clean}{GEMMA4_THOUGHT_END}{action_token}"
+
+
+def _ensure_contained(path: Path, base_dir: Path, *, label: str = "path", strict_child: bool = True) -> Path:
+    """Resolve *path* and verify it remains strictly inside *base_dir* (prevents traversal, M-3)."""
+    base_resolved = base_dir.resolve()
+    target_resolved = path.resolve()
+    if not target_resolved.is_relative_to(base_resolved) or (strict_child and target_resolved == base_resolved):
+        raise ValueError(f"Refusing {label} outside {base_resolved}: {path}")
+    return target_resolved
+
+
+def _probe_jpeg_dimensions(jpeg_path: Path) -> tuple[int, int] | None:
+    """Read (width, height) from a JPEG SOF marker without importing OpenCV/Pillow."""
+    try:
+        data = jpeg_path.read_bytes()
+    except OSError:
+        return None
+    if len(data) < 4 or data[0:2] != b"\xff\xd8":
+        return None
+    idx = 2
+    n = len(data)
+    while idx + 4 <= n:
+        if data[idx] != 0xFF:
+            idx += 1
+            continue
+        while idx < n and data[idx] == 0xFF:
+            idx += 1
+        if idx >= n:
+            break
+        marker = data[idx]
+        idx += 1
+        if marker in (0xD8, 0xD9, 0x01) or (0xD0 <= marker <= 0xD7):
+            continue
+        if idx + 2 > n:
+            break
+        seg_len = int.from_bytes(data[idx : idx + 2], "big")
+        if seg_len < 2 or idx + seg_len > n:
+            break
+        if marker in (0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF):
+            if seg_len >= 7:
+                height = int.from_bytes(data[idx + 3 : idx + 5], "big")
+                width = int.from_bytes(data[idx + 5 : idx + 7], "big")
+                if width > 0 and height > 0:
+                    return width, height
+            break
+        idx += seg_len
+    return None
+
+
+def _enforce_upload_safety_gate(games: Sequence[str]) -> None:
+    """Block cloud uploads for protected/online games or while anti-cheat activity is running (H-11)."""
+    from echosight.config import ConfigStore
+    from echosight.safety_guard import check_game_name_safety, scan_for_protected_activity
+
+    custom_bl: list[str] = []
+    ignored: list[str] = []
+    try:
+        cfg = ConfigStore().load()
+        custom_bl = list(cfg.online_safety_custom_blocklist)
+        ignored = list(cfg.online_safety_ignored_entries)
+    except Exception:
+        pass
+
+    for game_name in games:
+        reason = check_game_name_safety(str(game_name or ""), custom_blocklist=custom_bl, ignored_entries=ignored)
+        if reason:
+            raise RuntimeError(f"Safety Guard blocked cloud upload for game {game_name!r}: {reason.detail}")
+
+    hits = scan_for_protected_activity(custom_blocklist=custom_bl, ignored_entries=ignored)
+    if hits:
+        first = hits[0]
+        raise RuntimeError(
+            f"Safety Guard blocked cloud upload: protected activity detected ({first.kind}: {first.detail}). "
+            "Close protected/online titles before uploading."
+        )
+
+
 def _session_fingerprint(session_dir: Path) -> dict[str, Any]:
-    """Build a lightweight fingerprint for a raw session's ticks.jsonl to prevent stale work-dir reuse."""
+    """Build a lightweight fingerprint for a raw session's ticks.jsonl + meta.json to prevent stale work-dir reuse."""
     resolved = session_dir.resolve()
     ticks_path = resolved / "ticks.jsonl"
-    stat = ticks_path.stat() if ticks_path.exists() else None
+    meta_path = resolved / "meta.json"
+    t_stat = ticks_path.stat() if ticks_path.exists() else None
+    m_stat = meta_path.stat() if meta_path.exists() else None
     return {
         "session_dir": str(resolved),
-        "ticks_size": int(stat.st_size) if stat is not None else -1,
-        "ticks_mtime_ns": int(stat.st_mtime_ns) if stat is not None else -1,
+        "ticks_size": int(t_stat.st_size) if t_stat is not None else -1,
+        "ticks_mtime_ns": int(t_stat.st_mtime_ns) if t_stat is not None else -1,
+        "meta_size": int(m_stat.st_size) if m_stat is not None else -1,
+        "meta_mtime_ns": int(m_stat.st_mtime_ns) if m_stat is not None else -1,
     }
 
 
@@ -291,24 +391,6 @@ def _format_mmss(seconds: float) -> str:
 
 def _sanitize_filename(text: str) -> str:
     return re.sub(r"[^A-Za-z0-9._-]+", "_", text).strip("_") or "item"
-
-
-def find_ffmpeg() -> str | None:
-    """Locate ffmpeg on PATH, falling back to standard Windows WinGet install locations."""
-    found = shutil.which("ffmpeg")
-    if found:
-        return found
-    local_app = os.environ.get("LOCALAPPDATA", "").strip()
-    if local_app:
-        winget_link = Path(local_app) / "Microsoft" / "WinGet" / "Links" / "ffmpeg.exe"
-        if winget_link.exists():
-            return str(winget_link)
-        pkg_root = Path(local_app) / "Microsoft" / "WinGet" / "Packages"
-        if pkg_root.exists():
-            for cand in sorted(pkg_root.glob("Gyan.FFmpeg*/*/bin/ffmpeg.exe"), reverse=True):
-                if cand.is_file():
-                    return str(cand)
-    return None
 
 
 def check_environment_status(configured_api_key: str = "") -> dict[str, Any]:
@@ -445,6 +527,12 @@ def load_ticks(session_dir: Path) -> list[TickRecord]:
                 frame_rel = ""
                 stale_dxgi = True
 
+            # C-2: Redact alt-tabbed non-game windows (browsers, password managers, Hub) so they
+            # never get muxed into MP4s or uploaded to Gemini!
+            if is_non_game_fg_window(row.get("fg_window")):
+                frame_rel = ""
+                stale_dxgi = True
+
             subticks = row.get("subticks")
             if not isinstance(subticks, list):
                 subticks = []
@@ -496,19 +584,19 @@ def load_ticks(session_dir: Path) -> list[TickRecord]:
 
 
 def _extract_audio_path(session_dir: Path, meta: dict[str, Any]) -> Path | None:
-    """Resolve the continuous stereo WAV path without splitting into small files."""
-    preferred = meta.get("audio_filename")
-    candidates: list[Path] = []
-    if isinstance(preferred, str) and preferred.strip():
-        candidates.append(session_dir / Path(preferred.strip()).name)
-    candidates.extend([session_dir / "audio_stereo.wav", session_dir / "audio_raw.wav"])
-    for cand in candidates:
-        if cand.exists():
-            return cand
-    return None
+    """Resolve the continuous stereo WAV path safely via discover_wav_segments (M-3)."""
+    from echosight.wav_utils import discover_wav_segments
+
+    segs = discover_wav_segments(session_dir, meta)
+    return segs[0][1] if segs else None
 
 
-def _has_multi_segment_audio(meta: dict[str, Any]) -> bool:
+def _has_multi_segment_audio(meta: dict[str, Any], session_dir: Path | None = None) -> bool:
+    """Return True if session has >1 WAV segment (including crash-recovered *_part*.wav, H-13)."""
+    if session_dir is not None:
+        from echosight.wav_utils import discover_wav_segments
+
+        return len(discover_wav_segments(session_dir, meta)) > 1
     segs = meta.get("audio_segments")
     return isinstance(segs, list) and len(segs) > 1
 
@@ -518,9 +606,13 @@ def _has_multi_segment_audio(meta: dict[str, Any]) -> bool:
 # ---------------------------------------------------------------------------
 
 
-def split_into_chunks(records: Sequence[TickRecord], video_hz: int) -> list[list[TickRecord]]:
-    """Split ticks into 3-minute chunks (180 s * video_hz = 900 frames at 5 Hz)."""
-    chunk_size = max(1, int(CHUNK_DURATION_SECONDS * max(1, video_hz)))
+def split_into_chunks(
+    records: Sequence[TickRecord],
+    video_hz: int,
+    chunk_duration_s: int = CHUNK_DURATION_SECONDS,
+) -> list[list[TickRecord]]:
+    """Split ticks into fixed-duration chunks (default 60 s = 300 frames at 5 Hz)."""
+    chunk_size = max(1, int(max(1, chunk_duration_s) * max(1, video_hz)))
     return [list(records[i : i + chunk_size]) for i in range(0, len(records), chunk_size)]
 
 
@@ -626,7 +718,8 @@ def select_target_windows(
     selected: list[TickRecord] = []
     selected_ids: set[int] = set()
 
-    idle_quota = min(max_idle_targets, len(idle_candidates), max_targets)
+    max_idle_cap = min(max_idle_targets, max_targets // 2) if active_candidates else max_targets
+    idle_quota = min(max_idle_cap, len(idle_candidates), max_targets)
     active_quota = max_targets - idle_quota if len(active_candidates) >= (max_targets - idle_quota) else max_targets
 
     ranked_active = sorted(
@@ -677,16 +770,31 @@ def select_target_windows(
     return selected
 
 
-def determine_media_resolution(chunk: Sequence[TickRecord], tag: str) -> tuple[str, str]:
-    """Route UI/click chunks to MEDIA_RESOLUTION_HIGH and plain movement chunks to LOW."""
-    click_windows = sum(1 for r in chunk if not r.stale_dxgi and r.has_click)
-    ui_windows = sum(1 for r in chunk if not r.stale_dxgi and r.has_ui_key)
+def determine_media_resolution(
+    chunk: Sequence[TickRecord],
+    tag: str,
+    *,
+    min_ui_events: int = HIGH_RES_MIN_UI_EVENTS,
+    min_ui_ratio: float = HIGH_RES_MIN_UI_RATIO,
+) -> tuple[str, str]:
+    """Route UI/click-dense chunks to MEDIA_RESOLUTION_HIGH and plain gameplay chunks to LOW (P2-1)."""
+    valid = [r for r in chunk if not r.stale_dxgi]
+    click_windows = sum(1 for r in valid if r.has_click)
+    ui_windows = sum(1 for r in valid if r.has_ui_key)
+    ui_or_click = sum(1 for r in valid if r.has_click or r.has_ui_key)
+    valid_count = len(valid)
+    ratio = (ui_or_click / float(valid_count)) if valid_count > 0 else 0.0
     tag_norm = tag.strip().lower()
 
-    if click_windows > 0 or ui_windows > 0:
-        return "MEDIA_RESOLUTION_HIGH", f"clicks={click_windows}, ui_key_windows={ui_windows}"
     if tag_norm in UI_SESSION_TAGS:
         return "MEDIA_RESOLUTION_HIGH", f"tag={tag_norm}"
+    if ui_or_click >= max(1, min_ui_events) or (ui_or_click > 0 and ratio >= min_ui_ratio):
+        return (
+            "MEDIA_RESOLUTION_HIGH",
+            f"clicks={click_windows}, ui_key_windows={ui_windows} ({ratio * 100:.1f}%)",
+        )
+    if ui_or_click > 0:
+        return "MEDIA_RESOLUTION_LOW", f"sparse_ui(clicks={click_windows}, ui={ui_windows}, {ratio * 100:.1f}%)"
     return "MEDIA_RESOLUTION_LOW", "plain_movement"
 
 
@@ -709,7 +817,7 @@ def _write_segmented_audio_slice(
     """Slice [start_frame, end_frame) across multi-segment WAVs into a temporary WAV for ffmpeg."""
     import wave
 
-    from echosight.format_dataset import _SegmentedWavReader
+    from echosight.wav_utils import _SegmentedWavReader
 
     reader = _SegmentedWavReader(session_dir, meta)
     try:
@@ -746,14 +854,14 @@ def mux_chunk_mp4(
     out_mp4.parent.mkdir(parents=True, exist_ok=True)
     frame_duration = 1.0 / max(1, video_hz)
 
-    # Resolve valid frame paths; repeat previous (or first) valid frame for null/dropped frames (H2)
+    # Resolve valid frame paths with strict containment (P0-3); repeat previous/first valid for null frames (H2)
     valid_paths: list[Path | None] = []
     first_valid: Path | None = None
     missing_explicit: list[str] = []
     for rec in chunk:
         if rec.frame_rel:
-            fp = session_dir / rec.frame_rel
-            if fp.exists():
+            fp = _ensure_contained(session_dir / rec.frame_rel, session_dir, label="frame_rel")
+            if fp.is_file():
                 valid_paths.append(fp)
                 if first_valid is None:
                     first_valid = fp
@@ -808,7 +916,7 @@ def mux_chunk_mp4(
         has_audio = False
         s_start = max(0, chunk[0].audio_sample_start)
         s_end = max(s_start, chunk[-1].audio_sample_end)
-        if s_end > s_start and meta is not None and _has_multi_segment_audio(meta):
+        if s_end > s_start and meta is not None and _has_multi_segment_audio(meta, session_dir=session_dir):
             tmp_audio_fd, tmp_audio_name = tempfile.mkstemp(
                 prefix=".seg_audio_", suffix=".wav", dir=str(out_mp4.parent)
             )
@@ -817,24 +925,39 @@ def mux_chunk_mp4(
             if _write_segmented_audio_slice(session_dir, meta, s_start, s_end, tmp_audio):
                 cmd.extend(["-i", str(tmp_audio)])
                 has_audio = True
-        elif audio_path is not None and audio_path.exists() and audio_sample_rate > 0 and s_end > s_start:
-            audio_ss = s_start / float(audio_sample_rate)
-            audio_dur = (s_end - s_start) / float(audio_sample_rate)
-            cmd.extend(
-                [
-                    "-ss",
-                    f"{audio_ss:.6f}",
-                    "-t",
-                    f"{audio_dur:.6f}",
-                    "-i",
-                    str(audio_path),
-                ]
-            )
-            has_audio = True
+        elif audio_path is not None and audio_path.exists() and s_end > s_start:
+            # Prefer actual WAV header sample rate over meta.json (P1-12)
+            effective_sr = int(audio_sample_rate)
+            try:
+                from echosight.wav_utils import read_wav_header_info
 
-        # RecorderService stores frame_shape as [width, height]
+                hdr_sr, _ch, _sw, _nf = read_wav_header_info(audio_path)
+                if hdr_sr > 0:
+                    effective_sr = hdr_sr
+            except Exception:
+                pass
+            if effective_sr > 0:
+                audio_ss = s_start / float(effective_sr)
+                audio_dur = (s_end - s_start) / float(effective_sr)
+                cmd.extend(
+                    [
+                        "-ss",
+                        f"{audio_ss:.6f}",
+                        "-t",
+                        f"{audio_dur:.6f}",
+                        "-i",
+                        str(audio_path),
+                    ]
+                )
+                has_audio = True
+
+        # Probe actual JPEG dimensions first; fall back to meta frame_shape (P1-12)
         needs_scale = True
-        if frame_shape and len(frame_shape) == 2:
+        probed_dims = _probe_jpeg_dimensions(first_valid)
+        if probed_dims is not None:
+            if probed_dims[0] == TARGET_TEACHER_WIDTH and probed_dims[1] == TARGET_TEACHER_HEIGHT:
+                needs_scale = False
+        elif frame_shape and len(frame_shape) == 2:
             if int(frame_shape[0]) == TARGET_TEACHER_WIDTH and int(frame_shape[1]) == TARGET_TEACHER_HEIGHT:
                 needs_scale = False
 
@@ -872,25 +995,40 @@ def mux_chunk_mp4(
 
         cmd.append(str(tmp_mp4))
 
-        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)  # noqa: S603
+        popen_kwargs: dict[str, Any] = {
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.PIPE,
+            "text": True,
+        }
+        if sys.platform == "win32":
+            popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+
+        proc = subprocess.Popen(cmd, **popen_kwargs)  # noqa: S603
+        stderr = ""
         try:
-            while proc.poll() is None:
+            while True:
                 if cancel_event is not None and cancel_event.is_set():
                     proc.terminate()
                     try:
-                        proc.wait(timeout=3.0)
+                        proc.communicate(timeout=3.0)
                     except subprocess.TimeoutExpired:
                         proc.kill()
-                        proc.wait(timeout=3.0)
+                        proc.communicate(timeout=3.0)
                     raise InterruptedError("Operation cancelled by user.")
-                time.sleep(0.1)
-            _stdout, stderr = proc.communicate()
+                try:
+                    _stdout, stderr = proc.communicate(timeout=0.1)
+                    break
+                except subprocess.TimeoutExpired:
+                    continue
         except InterruptedError:
             raise
         except Exception:
             if proc.poll() is None:
                 proc.kill()
-                proc.wait(timeout=3.0)
+                try:
+                    proc.communicate(timeout=3.0)
+                except Exception:
+                    pass
             raise
 
         if proc.returncode != 0:
@@ -919,11 +1057,12 @@ def prepare_session(
     *,
     max_targets: int = MAX_TARGETS_PER_CHUNK,
     idle_skip_threshold: float = IDLE_CHUNK_SKIP_THRESHOLD,
+    chunk_duration_s: int = CHUNK_DURATION_SECONDS,
     ffmpeg_bin: str | None = None,
     on_progress: ProgressCallback | None = None,
     cancel_event: threading.Event | None = None,
 ) -> dict[str, Any]:
-    """Prepare 3-minute active chunks, event summaries, target lists, and 1080p MP4s."""
+    """Prepare active chunks, event summaries, target lists, and 1080p MP4s for one session."""
     session_dir = session_dir.resolve()
     work_dir = work_dir.resolve()
     chunks_dir = work_dir / "chunks"
@@ -944,6 +1083,16 @@ def prepare_session(
     audio_path = _extract_audio_path(session_dir, meta)
     frame_shape = meta.get("frame_shape")
 
+    if audio_path is not None:
+        try:
+            from echosight.wav_utils import read_wav_header_info
+
+            hdr_sr, _ch, _sw, _nf = read_wav_header_info(audio_path)
+            if hdr_sr > 0:
+                audio_sample_rate = hdr_sr
+        except Exception:
+            pass
+
     if audio_path is None and not _has_multi_segment_audio(meta):
         _emit(
             f"Warning: continuous audio file not found in {session_dir}; muxing video-only MP4s.",
@@ -958,6 +1107,7 @@ def prepare_session(
         )
 
     fingerprint = _session_fingerprint(session_dir)
+    fingerprint["chunk_duration_s"] = int(chunk_duration_s)
     prev_manifest = _load_json(work_dir / "chunks_manifest.json")
     same_session = isinstance(prev_manifest, dict) and prev_manifest.get("session_fingerprint") == fingerprint
     prev_chunk_bounds: dict[str, tuple[int, int]] = {}
@@ -981,7 +1131,7 @@ def prepare_session(
         if old_f720.exists():
             shutil.rmtree(old_f720, ignore_errors=True)
 
-    raw_chunks = split_into_chunks(records, video_hz=video_hz)
+    raw_chunks = split_into_chunks(records, video_hz=video_hz, chunk_duration_s=chunk_duration_s)
     active_chunks: list[dict[str, Any]] = []
     skipped_chunks: list[dict[str, Any]] = []
     reused_mp4s = 0
@@ -1075,6 +1225,11 @@ def prepare_session(
         active_chunks.append(
             {
                 "chunk_id": chunk_id,
+                "session_dir": str(session_dir),
+                "game": game,
+                "game_slug": game_slug,
+                "tag": tag,
+                "video_hz": video_hz,
                 "mp4_rel": mp4_rel,
                 "window_start": chunk[0].window_idx,
                 "window_end": chunk[-1].window_idx,
@@ -1091,8 +1246,27 @@ def prepare_session(
             }
         )
 
+    # Prune any leftover MP4s from previous runs when chunk count shrinks (P2-4 / H5)
+    active_mp4_names = {Path(c["mp4_rel"]).name for c in active_chunks}
+    for existing_mp4 in chunks_dir.glob("*.mp4"):
+        if existing_mp4.name not in active_mp4_names:
+            existing_mp4.unlink(missing_ok=True)
+
+    audio_segments: list[dict[str, Any]] = []
+    if audio_path is not None or _has_multi_segment_audio(meta):
+        try:
+            from echosight.wav_utils import _SegmentedWavReader
+
+            reader = _SegmentedWavReader(session_dir, meta)
+            try:
+                audio_segments = reader.segment_descriptors
+            finally:
+                reader.close()
+        except Exception:
+            audio_segments = list(meta.get("audio_segments") or [])
+
     manifest = {
-        "schema_version": 2,
+        "schema_version": 3,
         "created_utc": _utc_now_iso(),
         "session_dir": str(session_dir),
         "session_fingerprint": fingerprint,
@@ -1101,8 +1275,10 @@ def prepare_session(
         "tag": tag,
         "video_hz": video_hz,
         "input_hz": input_hz,
+        "chunk_duration_s": int(chunk_duration_s),
         "audio_filename": audio_path.name if audio_path is not None else audio_filename,
         "audio_sample_rate": audio_sample_rate,
+        "audio_segments": audio_segments,
         "total_windows": len(records),
         "total_stale_dxgi": sum(1 for r in records if r.stale_dxgi),
         "chunks": active_chunks,
@@ -1119,50 +1295,274 @@ def prepare_session(
     return manifest
 
 
+def prepare_multi_session(
+    session_dirs: Sequence[Path],
+    work_dir: Path,
+    *,
+    max_targets: int = MAX_TARGETS_PER_CHUNK,
+    idle_skip_threshold: float = IDLE_CHUNK_SKIP_THRESHOLD,
+    chunk_duration_s: int = CHUNK_DURATION_SECONDS,
+    ffmpeg_bin: str | None = None,
+    on_progress: ProgressCallback | None = None,
+    cancel_event: threading.Event | None = None,
+) -> dict[str, Any]:
+    """Queue multiple raw sessions into one unified Batch work directory (P2-2)."""
+    resolved_sessions = [Path(s).resolve() for s in session_dirs]
+    if not resolved_sessions:
+        raise ValueError("At least one session_dir is required.")
+    if len(resolved_sessions) == 1:
+        return prepare_session(
+            resolved_sessions[0],
+            work_dir,
+            max_targets=max_targets,
+            idle_skip_threshold=idle_skip_threshold,
+            chunk_duration_s=chunk_duration_s,
+            ffmpeg_bin=ffmpeg_bin,
+            on_progress=on_progress,
+            cancel_event=cancel_event,
+        )
+
+    work_dir = work_dir.resolve()
+    chunks_dir = work_dir / "chunks"
+    chunks_dir.mkdir(parents=True, exist_ok=True)
+
+    resolved_ffmpeg = ffmpeg_bin or find_ffmpeg()
+    if not resolved_ffmpeg:
+        raise RuntimeError(
+            "ffmpeg was not found on PATH. Install it (e.g. 'winget install Gyan.FFmpeg') and retry."
+        )
+
+    combined_fp = {
+        "multi_session": True,
+        "chunk_duration_s": int(chunk_duration_s),
+        "sessions": [_session_fingerprint(s) for s in resolved_sessions],
+    }
+    prev_manifest = _load_json(work_dir / "chunks_manifest.json")
+    same_batch = isinstance(prev_manifest, dict) and prev_manifest.get("session_fingerprint") == combined_fp
+    if isinstance(prev_manifest, dict) and not same_batch:
+        _emit("Detected changed multi-session batch in work_dir; invalidating stale artifacts.", on_progress)
+        for old_mp4 in chunks_dir.glob("*.mp4"):
+            old_mp4.unlink(missing_ok=True)
+        for old_out in work_dir.glob("batch_output_*.jsonl"):
+            old_out.unlink(missing_ok=True)
+        for stale_file in ("batch_state.json", "retry_chunks.txt", "train_gemma4.jsonl", "batch_requests.jsonl"):
+            (work_dir / stale_file).unlink(missing_ok=True)
+
+    all_chunks: list[dict[str, Any]] = []
+    all_skipped: list[dict[str, Any]] = []
+    session_entries: list[dict[str, Any]] = []
+    total_windows = 0
+    total_stale = 0
+    games_seen: list[str] = []
+
+    for s_idx, sdir in enumerate(resolved_sessions):
+        _check_cancelled(cancel_event)
+        meta = load_session_meta(sdir)
+        records = load_ticks(sdir)
+        if not records:
+            continue
+        game = str(meta.get("game") or meta.get("game_slug") or "game")
+        game_slug = str(meta.get("game_slug") or _sanitize_filename(game).lower())
+        tag = str(meta.get("tag") or "gameplay")
+        video_hz = int(meta.get("video_hz", 5))
+        audio_sample_rate = int(meta.get("audio_sample_rate", 96000))
+        audio_filename = str(meta.get("audio_filename") or "audio_stereo.wav")
+        audio_path = _extract_audio_path(sdir, meta)
+        frame_shape = meta.get("frame_shape")
+        if audio_path is not None:
+            try:
+                from echosight.wav_utils import read_wav_header_info
+
+                hdr_sr, _ch, _sw, _nf = read_wav_header_info(audio_path)
+                if hdr_sr > 0:
+                    audio_sample_rate = hdr_sr
+            except Exception:
+                pass
+        if game not in games_seen:
+            games_seen.append(game)
+
+        session_key = f"s{s_idx:03d}_{_sanitize_filename(sdir.name)}"
+        session_entries.append(
+            {
+                "session_key": session_key,
+                "session_dir": str(sdir),
+                "game": game,
+                "game_slug": game_slug,
+                "tag": tag,
+                "video_hz": video_hz,
+                "audio_filename": audio_path.name if audio_path is not None else audio_filename,
+                "audio_sample_rate": audio_sample_rate,
+            }
+        )
+        total_windows += len(records)
+        total_stale += sum(1 for r in records if r.stale_dxgi)
+
+        raw_chunks = split_into_chunks(records, video_hz=video_hz, chunk_duration_s=chunk_duration_s)
+        for c_idx, chunk in enumerate(raw_chunks):
+            _check_cancelled(cancel_event)
+            chunk_id = f"{session_key}_chunk_{c_idx:03d}"
+            idle_ratio = sum(1 for r in chunk if r.is_idle) / float(len(chunk))
+            stale_count = sum(1 for r in chunk if r.stale_dxgi)
+            if idle_ratio > idle_skip_threshold:
+                all_skipped.append(
+                    {
+                        "chunk_id": chunk_id,
+                        "session_dir": str(sdir),
+                        "reason": "idle_afk",
+                        "num_windows": len(chunk),
+                        "idle_ratio": round(idle_ratio, 4),
+                        "stale_count": stale_count,
+                    }
+                )
+                continue
+            targets = select_target_windows(chunk, max_targets=max_targets)
+            if not targets:
+                all_skipped.append(
+                    {
+                        "chunk_id": chunk_id,
+                        "session_dir": str(sdir),
+                        "reason": "no_valid_targets",
+                        "num_windows": len(chunk),
+                        "idle_ratio": round(idle_ratio, 4),
+                        "stale_count": stale_count,
+                    }
+                )
+                continue
+
+            media_resolution, route_reason = determine_media_resolution(chunk, tag=tag)
+            event_summary = compress_chunk_events(chunk)
+            mp4_rel = f"chunks/{chunk_id}.mp4"
+            mp4_path = work_dir / mp4_rel
+            if not (same_batch and mp4_path.exists() and mp4_path.stat().st_size > 0):
+                _emit(f"[{s_idx + 1}/{len(resolved_sessions)}] Muxing {chunk_id}.mp4 ({media_resolution})...", on_progress)
+                mux_chunk_mp4(
+                    ffmpeg_bin=resolved_ffmpeg,
+                    session_dir=sdir,
+                    chunk=chunk,
+                    video_hz=video_hz,
+                    audio_path=audio_path,
+                    audio_sample_rate=audio_sample_rate,
+                    out_mp4=mp4_path,
+                    frame_shape=frame_shape if isinstance(frame_shape, list) else None,
+                    meta=meta,
+                    cancel_event=cancel_event,
+                )
+
+            frame_step_s = 1.0 / max(1, video_hz)
+            pos_by_window = {r.window_idx: pos for pos, r in enumerate(chunk)}
+            target_entries = [
+                {
+                    "window_idx": t.window_idx,
+                    "t_start": round(t.t_start, 6),
+                    "t_end": round(t.t_end, 6),
+                    "local_t": round(pos_by_window[t.window_idx] * frame_step_s, 3),
+                    "local_ts": _format_mmss(pos_by_window[t.window_idx] * frame_step_s),
+                    "frame_t": round(t.frame_t, 6),
+                    "frame_rel": t.frame_rel,
+                    "is_idle": t.is_idle,
+                    "has_click": t.has_click,
+                    "has_ui_key": t.has_ui_key,
+                }
+                for t in targets
+            ]
+            all_chunks.append(
+                {
+                    "chunk_id": chunk_id,
+                    "session_key": session_key,
+                    "session_dir": str(sdir),
+                    "game": game,
+                    "game_slug": game_slug,
+                    "tag": tag,
+                    "video_hz": video_hz,
+                    "mp4_rel": mp4_rel,
+                    "window_start": chunk[0].window_idx,
+                    "window_end": chunk[-1].window_idx,
+                    "num_windows": len(chunk),
+                    "t_start": round(chunk[0].t_start, 6),
+                    "t_end": round(chunk[-1].t_end, 6),
+                    "duration_s": round(len(chunk) * frame_step_s, 3),
+                    "idle_ratio": round(idle_ratio, 4),
+                    "stale_count": stale_count,
+                    "media_resolution": media_resolution,
+                    "route_reason": route_reason,
+                    "event_summary": event_summary,
+                    "targets": target_entries,
+                }
+            )
+
+    primary_game = games_seen[0] if len(games_seen) == 1 else "multi_game"
+    manifest = {
+        "schema_version": 3,
+        "multi_session": True,
+        "created_utc": _utc_now_iso(),
+        "session_dir": str(resolved_sessions[0]),
+        "sessions": session_entries,
+        "session_fingerprint": combined_fp,
+        "game": primary_game,
+        "game_slug": _sanitize_filename(primary_game).lower(),
+        "tag": "multi",
+        "video_hz": 5,
+        "input_hz": 30,
+        "chunk_duration_s": int(chunk_duration_s),
+        "total_windows": total_windows,
+        "total_stale_dxgi": total_stale,
+        "chunks": all_chunks,
+        "skipped_chunks": all_skipped,
+    }
+    _write_json_atomic(work_dir / "chunks_manifest.json", manifest)
+    _emit(
+        f"Prepared multi-session batch: {len(all_chunks)} active chunk(s) across {len(session_entries)} session(s).",
+        on_progress,
+    )
+    return manifest
+
+
 # ---------------------------------------------------------------------------
 # Prompt Construction & Batch Request JSONL Builder
 # ---------------------------------------------------------------------------
 
 
 def build_teacher_system_instruction(game: str, tag: str) -> str:
-    """Build the system instruction addressing causal frame lead and UI false positives."""
+    """Build the system instruction addressing causal frame alignment and UI false positives."""
     return (
         f"You are labeling recorded {game} gameplay (tag: {tag}) to distill concise reasoning traces "
         "for a real-time 5 Hz vision-audio game agent.\n"
         "Critical rules:\n"
         "1. Anchor every thought strictly on what is visible in the video and audible in the audio "
-        "AT OR BEFORE each target's frame_t (~93-106 ms BEFORE t_start). Do not cite outcomes that "
-        "only happen after t_start.\n"
+        "AT OR BEFORE each target's clip timestamp (video_time). Each frame is captured immediately "
+        "before the 200 ms action window begins — do NOT cite outcomes that only appear after video_time.\n"
         "2. Do NOT transcribe raw mouse deltas or key token syntax. Explain the player's perception "
         "and immediate intent in 1-3 concise first-person sentences.\n"
         "3. Watch for STALE_DXGI notes in the input summary; treat stale timestamps as frozen frames "
         "and never speculate about motion during them.\n"
-        "4. Continuous UI false positives (e.g., Palworld Build Mode): red banners like 'Overlaps' "
-        "or 'Insufficient materials' often flash IMMEDIATELY AFTER a successful placement because the "
-        "next ghost spawns. Verify resource, inventory, ammo, or XP deltas (or the newly placed "
-        "object) rather than trusting a flashing red banner alone.\n"
+        "4. Beware transient HUD/UI warning banners (e.g., placement ghost warnings, reload/cooldown "
+        "flashes) that appear immediately after a completed action. Verify actual world state, "
+        "resource, inventory, ammo, health, or XP changes rather than trusting a flashing banner alone.\n"
         "5. Return valid JSON matching the provided schema with exactly one annotation per requested "
         "window_idx, echoing chunk_id verbatim."
     )
 
 
 def build_chunk_prompt(chunk_info: dict[str, Any], manifest: dict[str, Any]) -> str:
-    """Build the user prompt listing event-bucketed inputs and target timestamps."""
+    """Build the user prompt listing event-bucketed inputs and strictly clip-relative timestamps (P0-5)."""
+    game = str(chunk_info.get("game") or manifest["game"])
+    tag = str(chunk_info.get("tag") or manifest["tag"])
+    video_hz = int(chunk_info.get("video_hz") or manifest.get("video_hz", 5))
     target_lines = [
-        f"- window_idx={t['window_idx']} | video_time={t['local_ts']} (local_t={t['local_t']:.1f}s, frame_t={t['frame_t']:.3f}s)"
+        f"- window_idx={t['window_idx']} | video_time={t['local_ts']} (clip_t={t['local_t']:.1f}s)"
         f"{' | IDLE' if t.get('is_idle') else ''}"
         f"{' | CLICK' if t.get('has_click') else ''}"
         f"{' | UI' if t.get('has_ui_key') else ''}"
         for t in chunk_info["targets"]
     ]
     return (
-        f"Game: {manifest['game']} | Tag: {manifest['tag']} | Chunk: {chunk_info['chunk_id']}\n"
+        f"Game: {game} | Tag: {tag} | Chunk: {chunk_info['chunk_id']}\n"
         f"Clip duration: {chunk_info['duration_s']:.1f}s ({chunk_info['num_windows']} frames at "
-        f"{manifest['video_hz']} Hz; windows {chunk_info['window_start']}..{chunk_info['window_end']}).\n"
+        f"{video_hz} Hz; windows {chunk_info['window_start']}..{chunk_info['window_end']}).\n"
         f"Stale DXGI frames in chunk: {chunk_info['stale_count']}.\n\n"
-        "Compressed 30 Hz input events (video-relative timestamps):\n"
+        "Compressed 30 Hz input events (clip-relative video_time):\n"
         f"{chunk_info['event_summary']}\n\n"
-        "Annotate every target window_idx below (remember frame_t leads t_start by ~93-106 ms):\n"
+        "Annotate every target window_idx below using ONLY visuals/audio at or before its video_time:\n"
         + "\n".join(target_lines)
     )
 
@@ -1178,7 +1578,9 @@ def build_batch_request_line(
 ) -> dict[str, Any]:
     """Build one REST camelCase JSONL line for the Gemini file-based Batch API."""
     del model  # Model is specified on client.batches.create(model=...).
-    system_text = build_teacher_system_instruction(manifest["game"], manifest["tag"])
+    chunk_game = str(chunk_info.get("game") or manifest["game"])
+    chunk_tag = str(chunk_info.get("tag") or manifest["tag"])
+    system_text = build_teacher_system_instruction(chunk_game, chunk_tag)
     user_text = build_chunk_prompt(chunk_info, manifest)
     media_resolution = str(chunk_info.get("media_resolution") or "MEDIA_RESOLUTION_HIGH")
     fps_val = float(video_fps)
@@ -1290,6 +1692,79 @@ def _upload_and_wait_active(
 # ---------------------------------------------------------------------------
 
 
+def estimate_batch_cost(
+    work_dir: Path,
+    *,
+    max_chunks: int | None = None,
+    model: str = DEFAULT_MODEL,
+    video_fps: float = DEFAULT_VIDEO_FPS,
+    only_retry: bool = False,
+) -> dict[str, Any]:
+    """Estimate chunk counts, media tiers, token budgets, and Batch USD cost without uploading (P0-3)."""
+    work_dir = work_dir.resolve()
+    manifest_path = work_dir / "chunks_manifest.json"
+    if not manifest_path.exists():
+        raise FileNotFoundError(f"Missing {manifest_path}; run 'prepare' first.")
+    manifest = _load_json(manifest_path)
+
+    candidates = list(manifest.get("chunks", []))
+    if only_retry:
+        retry_path = work_dir / "retry_chunks.txt"
+        if not retry_path.exists():
+            raise FileNotFoundError(f"Missing {retry_path}; nothing to retry.")
+        retry_keys = {ln.strip() for ln in retry_path.read_text(encoding="utf-8").splitlines() if ln.strip()}
+        candidates = [c for c in candidates if c["chunk_id"] in retry_keys]
+    if max_chunks is not None:
+        if max_chunks <= 0:
+            raise ValueError("--max-chunks must be a positive integer.")
+        candidates = candidates[:max_chunks]
+
+    high_chunks = 0
+    low_chunks = 0
+    total_duration_s = 0.0
+    total_targets = 0
+    est_input_tokens = 0
+    est_output_tokens = 0
+    fps_val = max(0.1, float(video_fps))
+
+    for c in candidates:
+        dur = float(c.get("duration_s", 0.0))
+        total_duration_s += dur
+        sampled_frames = max(1, int(round(dur * fps_val)))
+        res = str(c.get("media_resolution") or "MEDIA_RESOLUTION_HIGH")
+        if res == "MEDIA_RESOLUTION_HIGH":
+            high_chunks += 1
+            tokens_per_frame = 258
+        else:
+            low_chunks += 1
+            tokens_per_frame = 66
+        audio_tokens = int(round(dur * 32))
+        prompt_text_tokens = max(250, len(str(c.get("event_summary", ""))) // 4 + 250)
+        est_input_tokens += sampled_frames * tokens_per_frame + audio_tokens + prompt_text_tokens
+        nt = len(c.get("targets", []))
+        total_targets += nt
+        # Include estimated thinkingLevel="LOW" thinking tokens (~400/chunk) in output billing (H-16)
+        est_output_tokens += nt * 65 + 120 + 400
+
+    # Batch API rates for gemini-3.8-flash: promo ($0.375 / $1.875 per 1M) vs standard ($0.75 / $3.75 per 1M)
+    est_usd_promo = (est_input_tokens / 1_000_000.0) * 0.375 + (est_output_tokens / 1_000_000.0) * 1.875
+    est_usd_standard = (est_input_tokens / 1_000_000.0) * 0.75 + (est_output_tokens / 1_000_000.0) * 3.75
+
+    return {
+        "model": model,
+        "video_fps": fps_val,
+        "chunks_count": len(candidates),
+        "high_res_chunks": high_chunks,
+        "low_res_chunks": low_chunks,
+        "total_duration_s": round(total_duration_s, 1),
+        "total_targets": total_targets,
+        "est_input_tokens": est_input_tokens,
+        "est_output_tokens": est_output_tokens,
+        "est_usd_promo": round(est_usd_promo, 4),
+        "est_usd_standard": round(est_usd_standard, 4),
+    }
+
+
 def submit_batch(
     work_dir: Path,
     *,
@@ -1297,17 +1772,59 @@ def submit_batch(
     model: str = DEFAULT_MODEL,
     video_fps: float = DEFAULT_VIDEO_FPS,
     only_retry: bool = False,
+    dry_run: bool = False,
     api_key: str | None = None,
     client: Any | None = None,
     on_progress: ProgressCallback | None = None,
     cancel_event: threading.Event | None = None,
 ) -> dict[str, Any]:
     """Upload active chunk MP4s, write batch_requests.jsonl, and create a Gemini batch job."""
+    if float(video_fps) <= 0:
+        raise ValueError(f"video_fps must be > 0, got {video_fps}")
     work_dir = work_dir.resolve()
     manifest_path = work_dir / "chunks_manifest.json"
     if not manifest_path.exists():
         raise FileNotFoundError(f"Missing {manifest_path}; run 'prepare' first.")
     manifest = _load_json(manifest_path)
+
+    # Pre-upload Safety Guard gate (P0-3 / H-11): check game, game_slug, and session_dir.name
+    games_to_check: list[str] = []
+    for key in ("game", "game_slug"):
+        if manifest.get(key):
+            games_to_check.append(str(manifest[key]))
+    if manifest.get("session_dir"):
+        games_to_check.append(Path(str(manifest["session_dir"])).name)
+    for s_entry in manifest.get("sessions", []):
+        if isinstance(s_entry, dict):
+            for key in ("game", "game_slug"):
+                if s_entry.get(key):
+                    games_to_check.append(str(s_entry[key]))
+            if s_entry.get("session_dir"):
+                games_to_check.append(Path(str(s_entry["session_dir"])).name)
+    for c_entry in manifest.get("chunks", []):
+        if isinstance(c_entry, dict):
+            for key in ("game", "game_slug"):
+                if c_entry.get(key):
+                    games_to_check.append(str(c_entry[key]))
+    _enforce_upload_safety_gate(games_to_check)
+
+    if dry_run:
+        est = estimate_batch_cost(
+            work_dir,
+            max_chunks=max_chunks,
+            model=model,
+            video_fps=video_fps,
+            only_retry=only_retry,
+        )
+        _emit(
+            f"[DRY-RUN] {est['chunks_count']} chunk(s) (HIGH={est['high_res_chunks']}, "
+            f"LOW={est['low_res_chunks']}, {est['total_duration_s']:.1f}s, {est['total_targets']} targets) | "
+            f"model={model} @ {video_fps} fps | est tokens: in={est['est_input_tokens']:,}, "
+            f"out={est['est_output_tokens']:,} | est cost: ${est['est_usd_promo']:.4f} (promo) / "
+            f"${est['est_usd_standard']:.4f} (std)",
+            on_progress,
+        )
+        return {"dry_run": True, **est}
 
     state_path = work_dir / "batch_state.json"
     state: dict[str, Any] = _load_json(state_path, default={}) or {}
@@ -1341,6 +1858,14 @@ def submit_batch(
 
     api = client or _make_genai_client(api_key=api_key)
 
+    # Pre-flight model validation before uploading large MP4s (P0-3 / L1)
+    models_api = getattr(api, "models", None)
+    if models_api is not None and hasattr(models_api, "get"):
+        try:
+            models_api.get(model=model)
+        except Exception as exc:
+            raise RuntimeError(f"Pre-flight model check failed for {model!r}: {exc}") from exc
+
     request_lines: list[str] = []
     submitted_chunk_ids: list[str] = []
     for chunk_info in candidates:
@@ -1348,16 +1873,15 @@ def submit_batch(
         chunk_id = chunk_info["chunk_id"]
         chunk_bounds = [int(chunk_info["window_start"]), int(chunk_info["window_end"])]
         file_rec = uploaded_files.get(chunk_id)
+        # Invalidate legacy uploads missing window_bounds (H5 / P2-4)
         reuse_ok = (
             _is_upload_fresh(file_rec)
-            and (
-                file_rec is not None
-                and (file_rec.get("window_bounds") is None or file_rec.get("window_bounds") == chunk_bounds)
-            )
+            and file_rec is not None
+            and file_rec.get("window_bounds") == chunk_bounds
         )
         if not reuse_ok:
-            mp4_path = work_dir / chunk_info["mp4_rel"]
-            if not mp4_path.exists():
+            mp4_path = _ensure_contained(work_dir / chunk_info["mp4_rel"], work_dir, label="mp4_rel")
+            if not mp4_path.is_file():
                 raise FileNotFoundError(f"Missing chunk MP4: {mp4_path}; re-run 'prepare'.")
             file_rec = _upload_and_wait_active(
                 api,
@@ -1488,14 +2012,31 @@ def _downsample_idle_rows(rows: list[dict[str, Any]], max_idle_ratio: float) -> 
     return [r for r in rows if not r["meta"]["is_idle"] or r["meta"]["window_idx"] in kept_idle]
 
 
+def _extract_usage_metadata(result_row: dict[str, Any]) -> dict[str, int]:
+    """Extract token usage counts from a Batch response row if present (P2-2)."""
+    response = result_row.get("response")
+    if not isinstance(response, dict):
+        return {}
+    usage = response.get("usageMetadata")
+    if not isinstance(usage, dict):
+        return {}
+    out: dict[str, int] = {}
+    for key in ("promptTokenCount", "candidatesTokenCount", "thoughtsTokenCount", "totalTokenCount"):
+        val = usage.get(key)
+        if isinstance(val, (int, float)) and not isinstance(val, bool):
+            out[key] = int(val)
+    return out
+
+
 def _downscale_referenced_frames(
     *,
     session_dir: Path,
     work_dir: Path,
     tick_by_window: dict[int, TickRecord],
     referenced_indices: Iterable[int],
+    out_subdir: str = "frames_720p",
 ) -> int:
-    """Downscale ONLY referenced frames (target + 3 history frames) to 1280x720."""
+    """Downscale ONLY referenced frames (target + 3 history frames) to 1280x720 atomically (P0-4)."""
     try:
         import cv2
         import numpy as np
@@ -1504,7 +2045,7 @@ def _downscale_referenced_frames(
             "opencv-python and numpy are required for --downscale-720p."
         ) from exc
 
-    out_dir = work_dir / "frames_720p"
+    out_dir = _ensure_contained(work_dir / out_subdir, work_dir, label="frames_720p")
     out_dir.mkdir(parents=True, exist_ok=True)
     encode_params = [int(cv2.IMWRITE_JPEG_QUALITY), 90]
     written = 0
@@ -1514,8 +2055,14 @@ def _downscale_referenced_frames(
         if dst.exists() and dst.stat().st_size > 0:
             continue
         tick = tick_by_window.get(idx)
-        src = session_dir / (tick.frame_rel if tick is not None else f"frames/{idx:06d}.jpg")
-        if not src.exists():
+        if tick is not None:
+            if not tick.frame_rel:
+                continue
+            rel = tick.frame_rel
+        else:
+            rel = f"frames/{idx:06d}.jpg"
+        src = _ensure_contained(session_dir / rel, session_dir, label="frame_rel")
+        if not src.is_file():
             continue
         raw = np.fromfile(str(src), dtype=np.uint8)
         img = cv2.imdecode(raw, cv2.IMREAD_COLOR) if raw.size > 0 else None
@@ -1526,8 +2073,16 @@ def _downscale_referenced_frames(
             img = cv2.resize(img, (TARGET_STUDENT_WIDTH, TARGET_STUDENT_HEIGHT), interpolation=cv2.INTER_AREA)
         ok, buf = cv2.imencode(".jpg", img, encode_params)
         if ok:
-            dst.write_bytes(buf.tobytes())
-            written += 1
+            fd, tmp_name = tempfile.mkstemp(prefix=f".{dst.name}.", suffix=".tmp", dir=str(out_dir))
+            tmp_path = Path(tmp_name)
+            try:
+                with os.fdopen(fd, "wb") as fh:
+                    fh.write(buf.tobytes())
+                _replace_with_retry(tmp_path, dst)
+                written += 1
+            except Exception:
+                tmp_path.unlink(missing_ok=True)
+                raise
 
     return written
 
@@ -1537,15 +2092,16 @@ def _cleanup_remote_files(
     state: dict[str, Any],
     collected_jobs: Sequence[dict[str, Any]],
     *,
+    protected_chunk_ids: set[str] | None = None,
     on_progress: ProgressCallback | None = None,
 ) -> int:
-    """Delete uploaded Files API artifacts for collected jobs only, preserving any still-pending jobs (M3)."""
+    """Delete uploaded Files API artifacts for collected jobs only, preserving in-flight & retryable chunks (M3/H-15)."""
     deleted = 0
     uploaded_files: dict[str, dict[str, Any]] = state.get("uploaded_files", {})
     collected_names = {str(j.get("job_name")) for j in collected_jobs if j.get("job_name")}
 
-    # Chunks still needed by uncollected/in-flight jobs must NOT be deleted
-    in_flight_chunks: set[str] = set()
+    # Chunks still needed by uncollected/in-flight jobs or retry_list must NOT be deleted
+    in_flight_chunks: set[str] = set(protected_chunk_ids or ())
     in_flight_inputs: set[str] = set()
     for job in state.get("jobs", []):
         jname = str(job.get("job_name") or "")
@@ -1679,6 +2235,8 @@ def collect_batch(
         job_entry["output_file"] = raw_out_path.name
         job_entry["collected"] = True
         newly_collected.append(job_entry)
+        # Flush state immediately after each downloaded job so mid-loop errors never lose progress (M2)
+        _write_json_atomic(state_path, state)
 
     if still_pending and not newly_collected and not failed_jobs:
         _write_json_atomic(state_path, state)
@@ -1704,23 +2262,37 @@ def collect_batch(
 
     # Only read batch_output_*.jsonl files belonging to jobs in this session's state (H5),
     # ordered oldest -> newest so newer retries always overwrite older outputs (M1).
-    ordered_output_paths: list[Path] = []
+    ordered_output_paths: list[tuple[dict[str, Any], Path]] = []
     seen_paths: set[Path] = set()
     for job_entry in jobs:
         out_name = job_entry.get("output_file") or f"batch_output_{_sanitize_filename(str(job_entry.get('job_name', '')))}.jsonl"
-        p = work_dir / str(out_name)
-        if p.exists() and p.resolve() not in seen_paths:
-            ordered_output_paths.append(p)
-            seen_paths.add(p.resolve())
+        p = _ensure_contained(work_dir / str(out_name), work_dir, label="output_file")
+        if p.exists() and p not in seen_paths:
+            ordered_output_paths.append((job_entry, p))
+            seen_paths.add(p)
 
-    latest_out_path = ordered_output_paths[-1].resolve() if ordered_output_paths else None
+    latest_out_path = ordered_output_paths[-1][1] if ordered_output_paths else None
     seen_ok_all: set[str] = set()
     retry_keys_latest: set[str] = set()
-    annotations_by_window: dict[int, tuple[str, TargetAnnotation]] = {}
+    # Keyed by (session_dir_str, window_idx) so multi-session batches never collide on window_idx
+    annotations_by_key: dict[tuple[str, int], tuple[str, TargetAnnotation]] = {}
+    covered_by_chunk: dict[str, set[int]] = {}
+    total_usage: dict[str, int] = {
+        "promptTokenCount": 0,
+        "candidatesTokenCount": 0,
+        "thoughtsTokenCount": 0,
+        "totalTokenCount": 0,
+    }
 
-    for out_path in ordered_output_paths:
-        is_latest = out_path.resolve() == latest_out_path
+    for job_entry, out_path in ordered_output_paths:
+        is_latest = out_path == latest_out_path
         src_text = out_path.read_text(encoding="utf-8")
+        job_usage: dict[str, int] = {
+            "promptTokenCount": 0,
+            "candidatesTokenCount": 0,
+            "thoughtsTokenCount": 0,
+            "totalTokenCount": 0,
+        }
         for line_no, raw_line in enumerate(src_text.splitlines(), start=1):
             line = raw_line.strip()
             if not line:
@@ -1731,6 +2303,11 @@ def collect_batch(
                 if is_latest:
                     _emit(f"Warning: malformed output JSONL line {line_no}: {exc}", on_progress, is_error=True)
                 continue
+
+            row_usage = _extract_usage_metadata(row)
+            for uk, uv in row_usage.items():
+                job_usage[uk] = job_usage.get(uk, 0) + uv
+                total_usage[uk] = total_usage.get(uk, 0) + uv
 
             chunk_key = str(row.get("key") or "")
             if row.get("error"):
@@ -1772,21 +2349,42 @@ def collect_batch(
                     retry_keys_latest.add(chunk_key)
                 continue
 
+            chunk_session_dir = str(chunk_meta.get("session_dir") or manifest["session_dir"])
             allowed_windows = {int(t["window_idx"]) for t in chunk_meta["targets"]}
             valid_count = 0
+            chunk_cov = covered_by_chunk.setdefault(chunk_key, set())
             for ann in parsed.annotations:
                 if ann.window_idx not in allowed_windows:
                     continue
                 # Newest output file always overwrites older outputs (M1)
-                annotations_by_window[ann.window_idx] = (chunk_key, ann)
+                annotations_by_key[(chunk_session_dir, ann.window_idx)] = (chunk_key, ann)
+                chunk_cov.add(ann.window_idx)
                 valid_count += 1
 
             if valid_count == 0:
                 if is_latest:
                     retry_keys_latest.add(chunk_key)
             else:
-                seen_ok_all.add(chunk_key)
-                retry_keys_latest.discard(chunk_key)
+                # Re-queue partial chunk responses if any requested target windows are still missing (M1)
+                missing_wins = allowed_windows - chunk_cov
+                if missing_wins:
+                    if is_latest:
+                        _emit(
+                            f"Warning: chunk {chunk_key} missing {len(missing_wins)}/{len(allowed_windows)} "
+                            f"target window(s); queueing retry.",
+                            on_progress,
+                            is_error=True,
+                        )
+                        retry_keys_latest.add(chunk_key)
+                else:
+                    seen_ok_all.add(chunk_key)
+                    retry_keys_latest.discard(chunk_key)
+
+        if any(job_usage.values()):
+            job_entry["usage_metadata"] = job_usage
+
+    if any(total_usage.values()):
+        state["usage_metadata"] = total_usage
 
     retry_list = sorted(retry_keys_latest | (all_submitted_ids - seen_ok_all))
     _write_text_atomic(
@@ -1794,57 +2392,105 @@ def collect_batch(
         ("\n".join(retry_list) + "\n") if retry_list else "",
     )
 
-    session_dir = Path(manifest["session_dir"])
-    ticks = load_ticks(session_dir)
-    tick_by_window = {t.window_idx: t for t in ticks}
-    game = manifest["game"]
-    tag = manifest["tag"]
-    audio_filename = manifest.get("audio_filename", "audio_stereo.wav")
-    audio_sample_rate = int(manifest.get("audio_sample_rate", 96000))
+    is_multi = bool(manifest.get("multi_session"))
+    session_ticks_cache: dict[str, dict[int, TickRecord]] = {}
+    session_meta_cache: dict[str, dict[str, Any]] = {}
+    session_wav_readers: dict[str, Any] = {}
 
-    system_prompt = f"<|think|>You are EchoSight, an autonomous {game} agent."
+    def _get_session_context(sdir_str: str) -> tuple[dict[int, TickRecord], dict[str, Any], Any]:
+        if sdir_str not in session_ticks_cache:
+            sdir = Path(sdir_str)
+            s_meta = load_session_meta(sdir)
+            s_ticks = load_ticks(sdir)
+            session_meta_cache[sdir_str] = s_meta
+            session_ticks_cache[sdir_str] = {t.window_idx: t for t in s_ticks}
+            reader = None
+            try:
+                from echosight.wav_utils import _SegmentedWavReader
+
+                r = _SegmentedWavReader(sdir, s_meta)
+                if r.segment_count > 0:
+                    reader = r
+                else:
+                    r.close()
+            except Exception:
+                reader = None
+            session_wav_readers[sdir_str] = reader
+        return session_ticks_cache[sdir_str], session_meta_cache[sdir_str], session_wav_readers[sdir_str]
+
     sft_rows: list[dict[str, Any]] = []
     skipped_stale = 0
+    referenced_by_session: dict[str, tuple[str, set[int]]] = {}
 
-    for w_idx in sorted(annotations_by_window):
-        chunk_key, ann = annotations_by_window[w_idx]
-        tick = tick_by_window.get(w_idx)
-        if tick is None:
-            continue
-        if tick.stale_dxgi:
-            skipped_stale += 1
-            continue
+    try:
+        for sdir_str, w_idx in sorted(annotations_by_key):
+            chunk_key, ann = annotations_by_key[(sdir_str, w_idx)]
+            tick_by_window, s_meta, wav_reader = _get_session_context(sdir_str)
+            tick = tick_by_window.get(w_idx)
+            if tick is None:
+                continue
+            if tick.stale_dxgi:
+                skipped_stale += 1
+                continue
 
-        history_indices = [max(0, w_idx - offset) for offset in (3, 2, 1, 0)]
-        image_refs = [{"type": "image", "path": f"frames_720p/{i:06d}.jpg"} for i in history_indices]
-        audio_ref = {
-            "type": "audio_slice",
-            "path": audio_filename,
-            "sample_start": tick.audio_sample_start,
-            "sample_end": tick.audio_sample_end,
-            "sample_rate": audio_sample_rate,
-        }
-        thought_clean = ann.thought.strip()
+            chunk_meta = chunk_by_id.get(chunk_key, {})
+            game = str(chunk_meta.get("game") or s_meta.get("game") or manifest["game"])
+            tag = str(chunk_meta.get("tag") or s_meta.get("tag") or manifest["tag"])
+            audio_filename = str(s_meta.get("audio_filename") or manifest.get("audio_filename") or "audio_stereo.wav")
+            audio_sample_rate = (
+                wav_reader.sample_rate
+                if wav_reader is not None
+                else int(s_meta.get("audio_sample_rate") or manifest.get("audio_sample_rate", 96000))
+            )
 
-        sft_rows.append(
-            {
-                "system": system_prompt,
-                "user": [*image_refs, audio_ref, {"type": "text", "text": f"Tag: {tag}."}],
-                "assistant": f"<thought>{thought_clean}</thought>\n{tick.action_token}",
-                "meta": {
-                    "window_idx": w_idx,
-                    "chunk_id": chunk_key,
-                    "ui_mode": ann.ui_mode.strip(),
-                    "event_type": ann.event_type.strip(),
-                    "game": game,
-                    "tag": tag,
-                    "is_idle": tick.is_idle,
-                    "frame_t": tick.frame_t,
-                    "t_start": tick.t_start,
-                    "t_end": tick.t_end,
-                },
-            }
-        )
+            # Native Gemma 4 format (P0-1): system stays free of literal <|think|>
+            system_prompt = f"You are EchoSight, an autonomous {game} agent."
+            session_key = str(chunk_meta.get("session_key") or "")
+            frame_prefix = f"frames_720p/{session_key}" if (is_multi and session_key) else "frames_720p"
+
+            history_indices = [max(0, w_idx - offset) for offset in (3, 2, 1, 0)]
+            image_refs = [{"type": "image", "path": f"{frame_prefix}/{i:06d}.jpg"} for i in history_indices]
+            if wav_reader is not None:
+                audio_ref = wav_reader.resolve_slice_ref(
+                    tick.audio_sample_start,
+                    tick.audio_sample_end,
+                    fallback_filename=audio_filename,
+                )
+            else:
+                audio_ref = {
+                    "type": "audio_slice",
+                    "path": audio_filename,
+                    "sample_start": tick.audio_sample_start,
+                    "sample_end": tick.audio_sample_end,
+                    "sample_rate": audio_sample_rate,
+                }
+            thought_clean = ann.thought.strip()
+
+            sft_rows.append(
+                {
+                    "system": system_prompt,
+                    "user": [*image_refs, audio_ref, {"type": "text", "text": f"Tag: {tag}."}],
+                    "assistant": format_gemma4_thought_assistant(thought_clean, tick.action_token),
+                    "meta": {
+                        "window_idx": w_idx,
+                        "chunk_id": chunk_key,
+                        "session_dir": sdir_str,
+                        "ui_mode": ann.ui_mode.strip(),
+                        "event_type": ann.event_type.strip(),
+                        "game": game,
+                        "tag": tag,
+                        "is_idle": tick.is_idle,
+                        "frame_t": tick.frame_t,
+                        "t_start": tick.t_start,
+                        "t_end": tick.t_end,
+                        "enable_thinking": True,
+                    },
+                }
+            )
+    finally:
+        for r in session_wav_readers.values():
+            if r is not None:
+                r.close()
 
     final_rows = _downsample_idle_rows(sft_rows, max_idle_ratio=max_idle_ratio)
     train_path = work_dir / "train_gemma4.jsonl"
@@ -1856,22 +2502,42 @@ def collect_batch(
     downscaled_count = 0
     if downscale_720p and final_rows:
         _emit("Downscaling referenced target + history frames to 1280x720...", on_progress)
-        referenced: set[int] = set()
         for row in final_rows:
+            sdir_str = str(row["meta"].get("session_dir") or manifest["session_dir"])
+            chunk_meta = chunk_by_id.get(str(row["meta"].get("chunk_id") or ""), {})
+            session_key = str(chunk_meta.get("session_key") or "")
+            out_subdir = f"frames_720p/{session_key}" if (is_multi and session_key) else "frames_720p"
+            _, ref_set = referenced_by_session.setdefault(sdir_str, (out_subdir, set()))
             w_idx = int(row["meta"]["window_idx"])
             for offset in (3, 2, 1, 0):
-                referenced.add(max(0, w_idx - offset))
-        downscaled_count = _downscale_referenced_frames(
-            session_dir=session_dir,
-            work_dir=work_dir,
-            tick_by_window=tick_by_window,
-            referenced_indices=referenced,
-        )
+                ref_set.add(max(0, w_idx - offset))
+        for sdir_str, (out_subdir, ref_set) in referenced_by_session.items():
+            tick_map = session_ticks_cache.get(sdir_str) or {t.window_idx: t for t in load_ticks(Path(sdir_str))}
+            downscaled_count += _downscale_referenced_frames(
+                session_dir=Path(sdir_str),
+                work_dir=work_dir,
+                tick_by_window=tick_map,
+                referenced_indices=ref_set,
+                out_subdir=out_subdir,
+            )
 
+    # Allow --cleanup to delete remote files for succeeded collected jobs while protecting retry_list (H-15)
     deleted_remote = 0
-    if cleanup and newly_collected:
-        _emit("Cleaning up remote Files API artifacts for collected job(s)...", on_progress)
-        deleted_remote = _cleanup_remote_files(api, state, collected_jobs=newly_collected, on_progress=on_progress)
+    if cleanup:
+        jobs_to_clean = [
+            j
+            for j in (newly_collected if newly_collected else [j for j in jobs if j.get("collected")])
+            if str(j.get("state") or "") in BATCH_SUCCESS_STATES
+        ]
+        if jobs_to_clean:
+            _emit("Cleaning up remote Files API artifacts for collected job(s)...", on_progress)
+            deleted_remote = _cleanup_remote_files(
+                api,
+                state,
+                collected_jobs=jobs_to_clean,
+                protected_chunk_ids=set(retry_list),
+                on_progress=on_progress,
+            )
 
     _write_json_atomic(state_path, state)
 
@@ -1888,12 +2554,14 @@ def collect_batch(
         _emit(f"Deleted {deleted_remote} remote Files API artifact(s).", on_progress)
 
     return {
-        "status": "succeeded",
+        "status": "partial" if failed_jobs else "succeeded",
+        "failed_jobs": len(failed_jobs),
         "rows_exported": len(final_rows),
         "idle_rows": idle_kept,
         "retry_chunks": retry_list,
         "downscaled_frames": downscaled_count,
         "deleted_remote": deleted_remote,
+        "usage_metadata": total_usage if any(total_usage.values()) else {},
         "train_path": str(train_path),
     }
 
@@ -1910,10 +2578,16 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_prep = sub.add_parser("prepare", help="Chunk session, compress events, select targets, mux 1080p MP4s.")
-    p_prep.add_argument("session_dir", type=Path, help="Path to raw EchoSight session directory.")
+    p_prep = sub.add_parser("prepare", help="Chunk one or more sessions, compress events, select targets, mux 1080p MP4s.")
+    p_prep.add_argument("session_dir", type=Path, nargs="+", help="One or more raw EchoSight session directories.")
     p_prep.add_argument("--out", required=True, type=Path, help="Working directory for chunks and manifests.")
     p_prep.add_argument("--max-targets", type=int, default=MAX_TARGETS_PER_CHUNK, help="Max targets per chunk (default: 36).")
+    p_prep.add_argument(
+        "--chunk-seconds",
+        type=int,
+        default=CHUNK_DURATION_SECONDS,
+        help=f"Chunk duration in seconds (default: {CHUNK_DURATION_SECONDS}s).",
+    )
     p_prep.add_argument(
         "--idle-skip-threshold",
         type=float,
@@ -1929,9 +2603,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--video-fps",
         type=float,
         default=DEFAULT_VIDEO_FPS,
-        help=f"Teacher video sampling FPS (default: {DEFAULT_VIDEO_FPS}; use 5.0 for strict causal frame accuracy).",
+        help=f"Teacher video sampling FPS (default: {DEFAULT_VIDEO_FPS}; 1.0 available for low-cost drafts).",
     )
     p_sub.add_argument("--retry", action="store_true", help="Submit only chunk keys listed in retry_chunks.txt.")
+    p_sub.add_argument("--dry-run", action="store_true", help="Estimate chunks, tokens, and USD cost without uploading.")
 
     p_col = sub.add_parser("collect", help="Poll/collect batch outputs, validate, and export train_gemma4.jsonl.")
     p_col.add_argument("work_dir", type=Path, help="Work directory created by 'prepare' / 'submit'.")
@@ -1964,12 +2639,22 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     try:
         if args.command == "prepare":
-            prepare_session(
-                args.session_dir,
-                args.out,
-                max_targets=args.max_targets,
-                idle_skip_threshold=args.idle_skip_threshold,
-            )
+            if len(args.session_dir) == 1:
+                prepare_session(
+                    args.session_dir[0],
+                    args.out,
+                    max_targets=args.max_targets,
+                    idle_skip_threshold=args.idle_skip_threshold,
+                    chunk_duration_s=args.chunk_seconds,
+                )
+            else:
+                prepare_multi_session(
+                    args.session_dir,
+                    args.out,
+                    max_targets=args.max_targets,
+                    idle_skip_threshold=args.idle_skip_threshold,
+                    chunk_duration_s=args.chunk_seconds,
+                )
             return 0
         if args.command == "submit":
             submit_batch(
@@ -1978,6 +2663,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 model=args.model,
                 video_fps=args.video_fps,
                 only_retry=args.retry,
+                dry_run=args.dry_run,
             )
             return 0
         if args.command == "collect":

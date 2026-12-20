@@ -75,11 +75,13 @@ def run_replay(
 
     service = ReplayService(on_log=print)
     stop_monitor = threading.Event()
+    safety_tripped = threading.Event()
 
     def _safety_monitor() -> None:
         while not stop_monitor.wait(1.0):
             hits = scan_for_protected_activity(custom_blocklist=custom_bl, ignored_entries=ignored)
             if hits:
+                safety_tripped.set()
                 print("\n[SAFETY GUARD] Protected online game or anti-cheat activated — emergency stopping replay!")
                 for h in hits:
                     print(f"  - {h.detail}")
@@ -92,6 +94,12 @@ def run_replay(
         monitor_thread = threading.Thread(target=_safety_monitor, name="EchoSightReplaySafetyGuard", daemon=True)
         monitor_thread.start()
 
+    if safety_tripped.is_set():
+        stop_monitor.set()
+        if monitor_thread is not None:
+            monitor_thread.join(timeout=2.0)
+        return
+
     service.start(
         session_dir=session_dir,
         cfg=cfg,
@@ -99,6 +107,7 @@ def run_replay(
         mouse_scale=mouse_scale,
         use_window_deltas=use_window_deltas,
         dry_run=dry_run,
+        safety_tripped=safety_tripped,
     )
     try:
         service.join(timeout=None)

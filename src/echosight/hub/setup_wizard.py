@@ -330,7 +330,7 @@ class SetupWizard(ctk.CTkToplevel):
         if self.audio_dev_var.get() not in devices:
             devices.append(self.audio_dev_var.get())
 
-        ctk.CTkOptionMenu(pad, variable=self.audio_dev_var, values=devices).pack(fill="x", pady=(0, 12))
+        ctk.CTkOptionMenu(pad, variable=self.audio_dev_var, values=devices, dynamic_resizing=False).pack(fill="x", pady=(0, 12))
 
         ctk.CTkLabel(pad, text="Audio Channel Mode", font=ctk.CTkFont(weight="bold")).pack(anchor="w")
         r3 = ctk.CTkFrame(pad, fg_color="transparent")
@@ -580,6 +580,10 @@ class SetupWizard(ctk.CTkToplevel):
         except ValueError as exc:
             if hasattr(self, "ping_status") and self.ping_status.winfo_exists():
                 self.ping_status.configure(text=str(exc)[:70], text_color=self._theme.danger)
+            else:
+                from tkinter import messagebox
+
+                messagebox.showerror("Invalid Endpoint URL", str(exc))
             return
         s.local_endpoint_url = local_url
         s.local_model_name = self.local_model_var.get().strip() or s.local_model_name

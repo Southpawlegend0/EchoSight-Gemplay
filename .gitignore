@@ -17,6 +17,8 @@ REVIEW_BRIEF.md
 BUG_FIX_PLAN.md
 NEON_AUDIT_FINDINGS.md
 NEON_DISTILL_UI_HANDOFF.md
+NEON_*.md
 ECHOSIGHT_AUDIT_REPORT.md
+*_AUDIT*.md
 echosight_distillation_spec.md
 audit_screenshots/

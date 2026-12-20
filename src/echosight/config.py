@@ -12,6 +12,7 @@ import os
 import re
 import shutil
 import tempfile
+import time
 from ctypes import wintypes
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -262,6 +263,7 @@ class CaptureConfig:
     model_height: int = 720
     video_hz: int = 5
     jpeg_quality: int = 90
+    device_idx: int = 0  # DXGI adapter index (P1-4 dual-GPU RX 9070 + R9700 support)
     monitor_idx: int = 0
 
     # Input capture (30 Hz = 6 sub-ticks per 200 ms observation window)
@@ -273,6 +275,15 @@ class CaptureConfig:
     audio_channel_mode: str = "stereo"  # "stereo" (2ch fold-down) | "raw" (native channels)
     target_mono_sample_rate: int = 16000
     audio_window_ms: int = 200
+
+    # Optional Human Think-Aloud Mic Commentary (§2.3, strictly separate from game audio)
+    mic_thinkaloud_enabled: bool = False
+    mic_device: str = ""
+    mic_mode: str = "ptt"  # "ptt" | "toggle" | "disabled"
+    mic_ptt_key: str = "X2"  # Mouse5 default; masked out of action_token when enabled
+    mic_preroll_ms: int = 300
+    mic_postroll_ms: int = 250
+    mic_sample_rate: int = 16000
 
     # Global fail-safe hotkeys (Windows Virtual-Key codes)
     toggle_hotkey_vk: int = 0x78  # F9: Start / Stop recording or replay
@@ -319,6 +330,7 @@ class HubSettings:
             "freeplay",
         ]
     )
+    device_idx: int = 0
     monitor_idx: int = 0
     capture_resolution: str = "native"
     jpeg_quality: int = 90
@@ -327,6 +339,15 @@ class HubSettings:
     # Audio source & channel mode
     audio_device_name: str = DEFAULT_AUDIO_DEVICE
     audio_channel_mode: str = "stereo"  # "stereo" | "raw"
+
+    # Think-Aloud Mic Commentary (§2.3)
+    mic_thinkaloud_enabled: bool = False
+    mic_device: str = ""
+    mic_mode: str = "ptt"  # "ptt" | "toggle" | "disabled"
+    mic_ptt_key: str = "X2"
+    mic_preroll_ms: int = 300
+    mic_postroll_ms: int = 250
+    mic_sample_rate: int = 16000
 
     # Hotkeys, safety & feedback
     global_hotkeys_enabled: bool = True
@@ -394,11 +415,19 @@ class HubSettings:
         return CaptureConfig(
             raw_data_root=Path(self.raw_data_root),
             formatted_data_root=Path(self.formatted_data_root),
+            device_idx=max(0, int(self.device_idx)),
             monitor_idx=max(0, int(self.monitor_idx)),
             capture_resolution=self.capture_resolution or "native",
             jpeg_quality=max(1, min(100, int(self.jpeg_quality))),
             audio_device_name=self.audio_device_name or DEFAULT_AUDIO_DEVICE,
             audio_channel_mode=self.audio_channel_mode if self.audio_channel_mode in ("stereo", "raw") else "stereo",
+            mic_thinkaloud_enabled=bool(self.mic_thinkaloud_enabled),
+            mic_device=str(self.mic_device or "").strip(),
+            mic_mode=self.mic_mode if self.mic_mode in ("ptt", "toggle", "disabled") else "ptt",
+            mic_ptt_key=str(self.mic_ptt_key or "X2").strip() or "X2",
+            mic_preroll_ms=max(0, min(2000, int(self.mic_preroll_ms))),
+            mic_postroll_ms=max(0, min(2000, int(self.mic_postroll_ms))),
+            mic_sample_rate=16000 if int(self.mic_sample_rate) <= 0 else int(self.mic_sample_rate),
             toggle_hotkey_enabled=bool(self.global_hotkeys_enabled),
             audio_chimes_enabled=bool(self.audio_chimes_enabled),
         )
@@ -433,21 +462,63 @@ def _coerce_optional_int(val: object) -> int | None:
         return None
 
 
+def _coerce_bounded_int(val: object, default: int, lo: int, hi: int) -> int:
+    """Safely coerce JSON int/float into [lo, hi], rejecting bool/NaN/Infinity (H-17)."""
+    if isinstance(val, bool) or val is None:
+        return default
+    try:
+        f = float(val)  # type: ignore[arg-type]
+        if not math.isfinite(f):
+            return default
+        return max(lo, min(hi, int(round(f))))
+    except (TypeError, ValueError, OverflowError):
+        return default
+
+
 def _clamp_settings(settings: HubSettings) -> HubSettings:
+    from echosight.keys import KEY_BY_NAME, normalize_key_name
+
     defaults = HubSettings()
+    # Guard string fields against null/non-string JSON values (H-17)
+    for str_attr in (
+        "raw_data_root",
+        "formatted_data_root",
+        "last_game",
+        "last_tag",
+        "capture_resolution",
+        "ui_theme",
+        "audio_device_name",
+        "audio_channel_mode",
+        "mic_device",
+        "mic_mode",
+        "mic_ptt_key",
+        "overlay_position",
+        "provider_mode",
+        "local_endpoint_url",
+        "local_model_name",
+        "local_api_key",
+        "api_base_url",
+        "api_model_name",
+        "api_key",
+        "api_key_env_var",
+        "gemini_api_key",
+        "distill_model",
+    ):
+        val = getattr(settings, str_attr)
+        if not isinstance(val, str):
+            setattr(settings, str_attr, str(getattr(defaults, str_attr)))
+
+    settings.jpeg_quality = _coerce_bounded_int(settings.jpeg_quality, defaults.jpeg_quality, 1, 100)
     try:
-        settings.jpeg_quality = max(1, min(100, int(settings.jpeg_quality)))
-    except (TypeError, ValueError):
-        settings.jpeg_quality = defaults.jpeg_quality
-    try:
-        op = float(settings.overlay_opacity)
-        settings.overlay_opacity = round(max(0.20, min(1.0, op)), 2) if math.isfinite(op) else defaults.overlay_opacity
-    except (TypeError, ValueError):
+        if isinstance(settings.overlay_opacity, bool):
+            settings.overlay_opacity = defaults.overlay_opacity
+        else:
+            op = float(settings.overlay_opacity)
+            settings.overlay_opacity = round(max(0.20, min(1.0, op)), 2) if math.isfinite(op) else defaults.overlay_opacity
+    except (TypeError, ValueError, OverflowError):
         settings.overlay_opacity = defaults.overlay_opacity
-    try:
-        settings.monitor_idx = max(0, int(settings.monitor_idx))
-    except (TypeError, ValueError):
-        settings.monitor_idx = 0
+    settings.device_idx = _coerce_bounded_int(settings.device_idx, 0, 0, 16)
+    settings.monitor_idx = _coerce_bounded_int(settings.monitor_idx, 0, 0, 16)
     settings.overlay_custom_x = _coerce_optional_int(settings.overlay_custom_x)
     settings.overlay_custom_y = _coerce_optional_int(settings.overlay_custom_y)
     if settings.overlay_position not in ("top-left", "top-right", "bottom-left", "bottom-right", "custom"):
@@ -457,8 +528,12 @@ def _clamp_settings(settings: HubSettings) -> HubSettings:
     raw_res = str(settings.capture_resolution or "").strip()
     if raw_res.lower() == "native":
         settings.capture_resolution = "native"
-    elif parse_resolution(raw_res) is None:
-        settings.capture_resolution = defaults.capture_resolution
+    else:
+        try:
+            if parse_resolution(raw_res) is None:
+                settings.capture_resolution = defaults.capture_resolution
+        except ValueError:
+            settings.capture_resolution = defaults.capture_resolution
     for bool_attr in (
         "setup_completed",
         "global_hotkeys_enabled",
@@ -471,10 +546,23 @@ def _clamp_settings(settings: HubSettings) -> HubSettings:
         "store_api_key_in_config",
         "enable_thinking",
         "mtp_speculative_enabled",
+        "mic_thinkaloud_enabled",
     ):
         val = getattr(settings, bool_attr)
         if not isinstance(val, bool):
             setattr(settings, bool_attr, bool(getattr(defaults, bool_attr)))
+    if settings.mic_mode not in ("ptt", "toggle", "disabled"):
+        settings.mic_mode = defaults.mic_mode
+    ptt_raw = str(settings.mic_ptt_key or "").strip()
+    ptt_norm = normalize_key_name(ptt_raw) if ptt_raw else None
+    if not ptt_norm or ptt_norm not in KEY_BY_NAME or ptt_raw.upper() in ("F9", "F10"):
+        settings.mic_ptt_key = defaults.mic_ptt_key
+    else:
+        settings.mic_ptt_key = ptt_norm
+    settings.mic_preroll_ms = _coerce_bounded_int(settings.mic_preroll_ms, defaults.mic_preroll_ms, 0, 2000)
+    settings.mic_postroll_ms = _coerce_bounded_int(settings.mic_postroll_ms, defaults.mic_postroll_ms, 0, 2000)
+    sr = _coerce_bounded_int(settings.mic_sample_rate, defaults.mic_sample_rate, 8000, 48000)
+    settings.mic_sample_rate = sr if sr in (8000, 16000, 24000, 44100, 48000) else defaults.mic_sample_rate
     if not isinstance(settings.game_presets, list) or not all(isinstance(x, str) for x in settings.game_presets):
         settings.game_presets = list(defaults.game_presets)
     if not isinstance(settings.tag_presets, list) or not all(isinstance(x, str) for x in settings.tag_presets):
@@ -586,6 +674,10 @@ class ConfigStore:
                     payload[secret_field] = ""
                     encrypt_error = exc
 
+        # Fail-closed: if DPAPI encryption failed, do NOT overwrite previously valid on-disk config (H-17)
+        if encrypt_error is not None:
+            raise encrypt_error
+
         serialized = json.dumps(payload, indent=2)
         tmp_path: Path | None = None
         try:
@@ -601,7 +693,14 @@ class ConfigStore:
                 tmp.write(serialized)
                 tmp.flush()
                 os.fsync(tmp.fileno())
-            os.replace(tmp_path, self.path)
+            for attempt in range(5):
+                try:
+                    os.replace(tmp_path, self.path)
+                    break
+                except PermissionError:
+                    if attempt >= 4:
+                        raise
+                    time.sleep(0.05 * (attempt + 1))
             tmp_path = None
         finally:
             if tmp_path is not None and tmp_path.exists():
@@ -609,9 +708,6 @@ class ConfigStore:
                     tmp_path.unlink()
                 except OSError:
                     pass
-
-        if encrypt_error is not None:
-            raise encrypt_error
 
 
 # Single-player offline safety reminder list (from GEMINI.md / lumine-guide V2.md)
@@ -621,3 +717,83 @@ PROTECTED_TITLES_WARNING = (
     "game (e.g., ARC Raiders, Helldivers 2, WARDOGS, EA SPORTS WRC, Bodycam, Rust, "
     "SMITE 2, F1 24, No More Room in Hell 2, The Outlast Trials, GTA V Online)."
 )
+
+
+def find_ffmpeg() -> str | None:
+    """Locate ffmpeg on PATH, falling back to standard Windows WinGet install locations (H-18)."""
+    found = shutil.which("ffmpeg")
+    if found:
+        return found
+    local_app = os.environ.get("LOCALAPPDATA", "").strip()
+    if local_app:
+        winget_link = Path(local_app) / "Microsoft" / "WinGet" / "Links" / "ffmpeg.exe"
+        if winget_link.exists():
+            return str(winget_link)
+        pkg_root = Path(local_app) / "Microsoft" / "WinGet" / "Packages"
+        if pkg_root.exists():
+            for cand in sorted(pkg_root.glob("Gyan.FFmpeg*/*/bin/ffmpeg.exe"), reverse=True):
+                if cand.is_file():
+                    return str(cand)
+    return None
+
+
+_NON_GAME_DESKTOP_EXES = frozenset(
+    {
+        "chrome.exe",
+        "msedge.exe",
+        "firefox.exe",
+        "brave.exe",
+        "opera.exe",
+        "vivaldi.exe",
+        "discord.exe",
+        "slack.exe",
+        "teams.exe",
+        "ms-teams.exe",
+        "code.exe",
+        "explorer.exe",
+        "1password.exe",
+        "bitwarden.exe",
+        "keepass.exe",
+        "keepassxc.exe",
+        "powershell.exe",
+        "pwsh.exe",
+        "windowsterminal.exe",
+        "cmd.exe",
+        "echosight.exe",
+        "python.exe",
+        "pythonw.exe",
+        "notepad.exe",
+        "taskmgr.exe",
+        "applicationframehost.exe",
+        "searchhost.exe",
+        "shellexperiencehost.exe",
+        "lockapp.exe",
+    }
+)
+_SENSITIVE_WINDOW_TITLE_TOKENS = (
+    "1password",
+    "bitwarden",
+    "keepass",
+    "password manager",
+    "echosight // control hub",
+    "gmail",
+    "inbox -",
+    "bank of",
+)
+
+
+def is_non_game_fg_window(fg_window: object, expected_game: str = "") -> bool:
+    """Return True if *fg_window* indicates an alt-tab to a browser, password manager, shell, or Hub (C-2).
+
+    Legacy sessions without `fg_window` metadata return False so existing captures stay valid.
+    """
+    del expected_game
+    if not isinstance(fg_window, dict):
+        return False
+    exe = str(fg_window.get("exe") or "").strip().lower()
+    title = str(fg_window.get("title") or "").strip().lower()
+    if not exe and not title:
+        return False
+    if exe in _NON_GAME_DESKTOP_EXES:
+        return True
+    return any(tok in title for tok in _SENSITIVE_WINDOW_TITLE_TOKENS)

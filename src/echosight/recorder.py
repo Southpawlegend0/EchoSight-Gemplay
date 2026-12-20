@@ -96,7 +96,13 @@ def run_recorder(
                         break
                     time.sleep(0.02)
 
-            service.start(game=game, tag=tag, cfg=cfg, max_seconds=max_seconds)
+            service.start(
+                game=game,
+                tag=tag,
+                cfg=cfg,
+                max_seconds=max_seconds,
+                safety_tripped=safety_tripped,
+            )
             service.join(timeout=None)
 
             if safety_tripped.is_set() or service.was_killed or auto_start or max_seconds is not None:
