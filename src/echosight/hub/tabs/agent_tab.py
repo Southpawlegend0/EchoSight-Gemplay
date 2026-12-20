@@ -344,18 +344,22 @@ class AgentTab(ctk.CTkFrame):
         mode = self.mode_var.get()
         local_url = self.local_url_var.get().strip() or s.local_endpoint_url
         api_url = self.api_url_var.get().strip() or s.api_base_url
-        active_url = local_url if mode == "local" else api_url
         try:
-            validate_endpoint_url(active_url)
+            local_norm, _ = validate_endpoint_url(local_url)
+            api_norm, _ = validate_endpoint_url(api_url)
         except ValueError as exc:
             self.ping_lbl.configure(text=str(exc)[:80], text_color=self.ctx.theme.danger)
             self.ctx.log(f"[GEMPLAY] Invalid endpoint URL: {exc}")
             return
+        safe_local_url = redact_url(local_norm).rstrip("/")
+        safe_api_url = redact_url(api_norm).rstrip("/")
+        self.local_url_var.set(safe_local_url)
+        self.api_url_var.set(safe_api_url)
         s.provider_mode = mode
-        s.local_endpoint_url = local_url
+        s.local_endpoint_url = safe_local_url
         s.local_model_name = self.local_model_var.get().strip() or s.local_model_name
         s.local_api_key = self.local_key_var.get().strip()
-        s.api_base_url = api_url
+        s.api_base_url = safe_api_url
         s.api_model_name = self.api_model_var.get().strip() or s.api_model_name
         s.api_key = self.api_key_var.get().strip()
         s.api_key_env_var = self.api_env_var.get().strip() or "ECHOSIGHT_API_KEY"
@@ -363,6 +367,7 @@ class AgentTab(ctk.CTkFrame):
         s.enable_thinking = bool(self.thinking_var.get())
         s.mtp_speculative_enabled = bool(self.mtp_var.get())
         self.ctx.save_settings()
+        self.ctx.sync_tabs()
         self._update_reflex_badge()
         self.ctx.log(f"[GEMPLAY] Saved provider config ({s.provider_mode}).")
 
@@ -373,6 +378,9 @@ class AgentTab(ctk.CTkFrame):
             raw_url = self.api_url_var.get().strip()
             key = self.api_key_var.get().strip()
             env_name = self.api_env_var.get().strip()
+            if env_name.upper() == "ECHOSIGHT_LOCAL_API_KEY":
+                self.ctx.log("[GEMPLAY] Ignoring ECHOSIGHT_LOCAL_API_KEY for cloud endpoint.")
+                env_name = ""
             if not key and env_name:
                 key = os.environ.get(env_name, "").strip()
             if not key and (not env_name or env_name == "OPENAI_API_KEY"):

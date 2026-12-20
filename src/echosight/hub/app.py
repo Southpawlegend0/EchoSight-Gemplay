@@ -91,6 +91,8 @@ def configure_file_logging() -> Path | None:
         root_logger.addHandler(handler)
         logging.getLogger("httpx").setLevel(logging.WARNING)
         logging.getLogger("httpcore").setLevel(logging.WARNING)
+        logging.getLogger("google_genai").setLevel(logging.WARNING)
+        logging.getLogger("urllib3").setLevel(logging.WARNING)
 
         orig_excepthook = sys.excepthook
 

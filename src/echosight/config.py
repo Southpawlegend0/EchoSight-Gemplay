@@ -182,9 +182,12 @@ def validate_endpoint_url(url: str) -> tuple[str, bool]:
 def redact_url(url: str) -> str:
     """Strip userinfo (user:pass@), query parameters, and fragments from a URL before logging."""
     try:
-        parsed = urlsplit(str(url or "").strip())
+        raw = str(url or "").strip()
+        parsed = urlsplit(raw)
         if not parsed.scheme or not parsed.netloc:
-            return str(url or "")
+            if any(ch in raw for ch in ("@", "?", "#")):
+                return "<invalid-url>"
+            return raw
         host = parsed.hostname or ""
         if ":" in host and not host.startswith("["):
             host = f"[{host}]"
@@ -379,9 +382,12 @@ class HubSettings:
     enable_thinking: bool = False
     mtp_speculative_enabled: bool = True
 
-    # Gemini Distillation Pipeline (Batch API)
+    # Distillation Pipeline (Local OpenAI / Cloud Gemini Batch / Both)
+    distill_backend_mode: str = "local"  # "local" | "cloud" | "both"
     gemini_api_key: str = ""
+    distill_local_api_key: str = ""
     distill_model: str = "gemini-3.8-flash"
+    distill_local_auto_collect: bool = True
 
     def add_game_preset(self, name: str) -> str:
         """Add a custom game tag to game_presets (case-insensitive dedup) and set as last_game."""
@@ -437,6 +443,10 @@ class HubSettings:
         if self.provider_mode == "openai_compatible":
             key = self.api_key.strip()
             env_name = self.api_key_env_var.strip()
+            # Never leak local-only token into a cloud/OpenAI-compatible endpoint
+            if env_name.upper() == "ECHOSIGHT_LOCAL_API_KEY":
+                logger.warning("Ignoring ECHOSIGHT_LOCAL_API_KEY as cloud api_key_env_var for credential isolation.")
+                env_name = ""
             if not key and env_name:
                 key = os.environ.get(env_name, "").strip()
             if not key and (not env_name or env_name == "OPENAI_API_KEY"):
@@ -501,7 +511,9 @@ def _clamp_settings(settings: HubSettings) -> HubSettings:
         "api_model_name",
         "api_key",
         "api_key_env_var",
+        "distill_backend_mode",
         "gemini_api_key",
+        "distill_local_api_key",
         "distill_model",
     ):
         val = getattr(settings, str_attr)
@@ -525,6 +537,8 @@ def _clamp_settings(settings: HubSettings) -> HubSettings:
         settings.overlay_position = defaults.overlay_position
     if settings.ui_theme not in ("echosight", "dark"):
         settings.ui_theme = defaults.ui_theme
+    if settings.distill_backend_mode not in ("local", "cloud", "both"):
+        settings.distill_backend_mode = defaults.distill_backend_mode
     raw_res = str(settings.capture_resolution or "").strip()
     if raw_res.lower() == "native":
         settings.capture_resolution = "native"
@@ -547,6 +561,7 @@ def _clamp_settings(settings: HubSettings) -> HubSettings:
         "enable_thinking",
         "mtp_speculative_enabled",
         "mic_thinkaloud_enabled",
+        "distill_local_auto_collect",
     ):
         val = getattr(settings, bool_attr)
         if not isinstance(val, bool):
@@ -617,7 +632,7 @@ class ConfigStore:
             filtered = {k: v for k, v in raw.items() if k in valid_fields}
             warnings: list[str] = []
 
-            for secret_field in ("api_key", "local_api_key", "gemini_api_key"):
+            for secret_field in ("api_key", "local_api_key", "gemini_api_key", "distill_local_api_key"):
                 if secret_field in filtered:
                     raw_val = filtered[secret_field]
                     if raw_val is None:
@@ -625,7 +640,16 @@ class ConfigStore:
                     else:
                         raw_str = str(raw_val)
                         if raw_str and not raw_str.startswith(DPAPI_PREFIX):
-                            msg = f"Stored '{secret_field}' was unencrypted plaintext; re-save to protect with DPAPI."
+                            if bool(filtered.get("store_api_key_in_config", False)):
+                                msg = (
+                                    f"Stored '{secret_field}' was unencrypted plaintext; "
+                                    "re-save to protect with DPAPI."
+                                )
+                            else:
+                                msg = (
+                                    f"Stored '{secret_field}' was unencrypted plaintext; "
+                                    "key storage is OFF so re-saving will clear it from disk."
+                                )
                             warnings.append(msg)
                         decrypted = unprotect_secret(raw_str)
                         if raw_str.startswith(DPAPI_PREFIX) and not decrypted:
@@ -656,27 +680,32 @@ class ConfigStore:
             payload["api_key"] = ""
             payload["local_api_key"] = ""
             payload["gemini_api_key"] = ""
-            self._preserved_encrypted.clear()
+            payload["distill_local_api_key"] = ""
+            new_preserved: dict[str, str] = {}
         else:
+            new_preserved = dict(self._preserved_encrypted)
             for secret_field, plain_val in (
                 ("api_key", settings.api_key),
                 ("local_api_key", settings.local_api_key),
                 ("gemini_api_key", settings.gemini_api_key),
+                ("distill_local_api_key", settings.distill_local_api_key),
             ):
-                if not plain_val and secret_field in self._preserved_encrypted:
-                    payload[secret_field] = self._preserved_encrypted[secret_field]
+                if not plain_val and secret_field in new_preserved:
+                    payload[secret_field] = new_preserved[secret_field]
                     continue
                 try:
                     payload[secret_field] = protect_secret(plain_val)
-                    self._preserved_encrypted.pop(secret_field, None)
+                    new_preserved.pop(secret_field, None)
                 except RuntimeError as exc:
                     # Never write plaintext on DPAPI failure
                     payload[secret_field] = ""
                     encrypt_error = exc
 
-        # Fail-closed: if DPAPI encryption failed, do NOT overwrite previously valid on-disk config (H-17)
+        # Fail-closed: if DPAPI encryption failed, do NOT overwrite previously valid on-disk config
+        # or mutate _preserved_encrypted in memory (H-17 / F-07).
         if encrypt_error is not None:
             raise encrypt_error
+        self._preserved_encrypted = new_preserved
 
         serialized = json.dumps(payload, indent=2)
         tmp_path: Path | None = None

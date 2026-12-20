@@ -23,7 +23,7 @@ import time
 import wave
 from collections.abc import Callable
 from pathlib import Path
-from typing import TextIO
+from typing import Any, TextIO
 
 import cv2
 import numpy as np
@@ -251,13 +251,13 @@ def load_distill_annotations(
     train_jsonl: Path,
     *,
     session_dir: Path | None = None,
-) -> dict[int, dict[str, str]]:
+) -> dict[int, dict[str, Any]]:
     """Load Gemini teacher annotations keyed by window_idx from train_gemma4.jsonl.
 
     When *session_dir* is given and a row carries ``meta.session_dir`` (multi-session batches),
     only rows belonging to that session are loaded so overlapping window indices never collide (C-3).
     """
-    annotations: dict[int, dict[str, str]] = {}
+    annotations: dict[int, dict[str, Any]] = {}
     if not train_jsonl.exists():
         return annotations
     target_resolved = session_dir.resolve() if session_dir is not None else None
@@ -472,7 +472,7 @@ def format_session(
     manifest_fp: TextIO | None = None,
     used_session_ids: set[str] | None = None,
     skip_stale_dxgi: bool = True,
-    annotations_by_window: dict[int, dict[str, str]] | None = None,
+    annotations_by_window: dict[int, dict[str, Any]] | None = None,
     distill_only: bool = False,
     staging_root: Path | None = None,
 ) -> list[dict]:
@@ -534,6 +534,8 @@ def format_session(
 
     # C-4: Populate needed_history_frames whenever annotations exist (both distill_only and hybrid mode!)
     needed_history_frames: set[int] = set()
+    history_only_written: set[int] = set()
+    referenced_history_frames: set[int] = set()
     if annotations_by_window:
         for w_idx in annotations_by_window:
             for offset in (3, 2, 1, 0):
@@ -628,7 +630,9 @@ def format_session(
                     continue
 
                 if is_history_only:
+                    history_only_written.add(win_idx)
                     continue
+                history_only_written.discard(win_idx)
 
                 try:
                     a_start = max(0, int(row.get("audio_sample_start", 0)))
@@ -689,6 +693,8 @@ def format_session(
                             )
                             ann = None
                     if ann is not None:
+                        for offset in (3, 2, 1, 0):
+                            referenced_history_frames.add(max(0, win_idx - offset))
                         hist_imgs = _build_fixed_history_images(
                             out_frames_dir=out_frames_dir,
                             manifest_root=write_root,
@@ -722,6 +728,13 @@ def format_session(
                     manifest_fp.write(json.dumps(rec, ensure_ascii=False) + "\n")
                 else:
                     records.append(rec)
+
+        # F-13: Remove any history-only JPEGs not referenced by surviving annotated rows
+        for orphan_idx in history_only_written - referenced_history_frames:
+            try:
+                (out_frames_dir / f"{orphan_idx:06d}.jpg").unlink(missing_ok=True)
+            except OSError:
+                pass
     finally:
         audio_reader.close()
 
@@ -794,7 +807,7 @@ def format_dataset(
             for idx, sdir in enumerate(sessions, start=1):
                 if cancel_event is not None and cancel_event.is_set():
                     break
-                annotations: dict[int, dict[str, str]] | None = None
+                annotations: dict[int, dict[str, Any]] | None = None
                 if distill_dir is not None:
                     train_path = _resolve_distill_train_path(
                         sdir,

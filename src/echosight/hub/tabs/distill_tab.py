@@ -14,14 +14,65 @@ from typing import Any
 
 import customtkinter as ctk
 
+from echosight.config import redact_url, validate_endpoint_url
 from echosight.format_dataset import discover_sessions
 from echosight.hub.tabs.base import HubContext
 from echosight.hub.theme import ThemePalette
 from echosight.services.telemetry import TelemetrySnapshot
 
+_SUCCESS_JOB_STATES = frozenset({"JOB_STATE_SUCCEEDED", "JOB_STATE_PARTIALLY_SUCCEEDED"})
+_FAILED_JOB_STATES = frozenset({"JOB_STATE_FAILED", "JOB_STATE_CANCELLED", "JOB_STATE_EXPIRED"})
+
+
+def compute_batch_badge_state(
+    state: dict[str, Any] | None,
+    *,
+    exported_rows: int = 0,
+    retry_count: int = 0,
+) -> tuple[str, str | None, str | None]:
+    """Compute (label, fg_hex_or_None, text_hex_or_None) for the Distill batch status badge (F-04).
+
+    Returning ``None`` for colors signals the caller to use default muted theme colors.
+    """
+    if not state:
+        return ("Batch: Idle", None, None)
+
+    jobs = state.get("jobs", []) if isinstance(state.get("jobs"), list) else []
+    uncollected_local_ok = [
+        j
+        for j in jobs
+        if j.get("backend") == "local"
+        and not j.get("collected")
+        and str(j.get("state") or "") in _SUCCESS_JOB_STATES
+    ]
+    uncollected_cloud = [j for j in jobs if j.get("backend") != "local" and not j.get("collected")]
+    last_state = str(state.get("last_state") or "")
+    latest_job = jobs[-1] if jobs and isinstance(jobs[-1], dict) else None
+    latest_job_state = str(latest_job.get("state") or "") if latest_job else ""
+
+    if uncollected_local_ok:
+        return ("LOCAL DONE — READY TO COLLECT", "#0f3d2e", "#34d399")
+    if uncollected_cloud:
+        if last_state in _SUCCESS_JOB_STATES:
+            return ("CLOUD BATCH READY TO COLLECT", "#0f3d2e", "#34d399")
+        if last_state in _FAILED_JOB_STATES:
+            return (f"CLOUD {last_state}", "#4c1515", "#f87171")
+        return ("CLOUD PENDING (CLICK COLLECT / POLL)", "#4a280a", "#fbbf24")
+    if latest_job is not None and latest_job_state in _FAILED_JOB_STATES:
+        if latest_job.get("backend") == "local":
+            return ("LOCAL BATCH FAILED — CHECK LOG / RETRY", "#4c1515", "#f87171")
+        return (f"CLOUD {latest_job_state}", "#4c1515", "#f87171")
+    if exported_rows > 0 and retry_count > 0:
+        return (f"PARTIAL — {exported_rows} ROWS ({retry_count} RETRY)", "#4a280a", "#fbbf24")
+    if exported_rows > 0:
+        return (f"BATCH DONE — {exported_rows} ROWS COLLECTED", "#0f3d2e", "#34d399")
+    if last_state in _FAILED_JOB_STATES:
+        return (f"BATCH {last_state}", "#4c1515", "#f87171")
+    return ("Batch: Idle", None, None)
+
 
 class DistillTab(ctk.CTkFrame):
-    """GUI frontend for the 3-stage Gemini Batch API distillation pipeline."""
+    """GUI frontend for the EchoSight distillation pipeline (Prepare / Local / Cloud Batch / Collect)."""
 
     def __init__(self, master: ctk.CTkBaseClass, ctx: HubContext) -> None:
         super().__init__(master, fg_color="transparent")
@@ -35,7 +86,8 @@ class DistillTab(ctk.CTkFrame):
         self.session_dir_var = tk.StringVar(value="")
         self.work_dir_var = tk.StringVar(value=str(Path(s.formatted_data_root) / "distill"))
         self.model_var = tk.StringVar(value=s.distill_model or "gemini-3.8-flash")
-        self.backend_var = tk.StringVar(value="Gemini Batch")
+        _mode_map = {"local": "Local", "cloud": "Cloud", "both": "Both"}
+        self.backend_var = tk.StringVar(value=_mode_map.get(s.distill_backend_mode, "Local"))
         self.local_url_var = tk.StringVar(value=s.local_endpoint_url or "http://127.0.0.1:8080/v1")
         self.local_model_var = tk.StringVar(value=s.local_model_name or "gemma-4-12b-unified")
         self.local_batch_size_var = tk.StringVar(value="2")
@@ -46,13 +98,17 @@ class DistillTab(ctk.CTkFrame):
         self.max_idle_ratio_var = tk.StringVar(value="0.08")
         self.api_key_var = tk.StringVar(value=s.gemini_api_key)
         self._show_key_var = tk.BooleanVar(value=False)
+        self.local_api_key_var = tk.StringVar(value=s.distill_local_api_key)
+        self._show_local_key_var = tk.BooleanVar(value=False)
 
         self.poll_var = tk.BooleanVar(value=False)  # Safer default: submit, close Hub, collect later
+        self.auto_collect_local_var = tk.BooleanVar(value=bool(s.distill_local_auto_collect))
         self.downscale_var = tk.BooleanVar(value=True)
         self.cleanup_var = tk.BooleanVar(value=False)
         self.retry_only_var = tk.BooleanVar(value=False)
 
         self._build_ui()
+        self._apply_backend_mode_ui()
         self._refresh_env_pills()
         self._scan_sessions()
         self._refresh_work_status()
@@ -80,21 +136,48 @@ class DistillTab(ctk.CTkFrame):
             hover_color=t.accent_hover,
             text_color=t.accent_text,
             height=34,
-            width=145,
+            width=136,
             font=ctk.CTkFont(size=12, weight="bold"),
             command=self._start_prepare,
         )
         self.btn_prepare.pack(side="left", padx=(8, 6), pady=8)
 
-        self.btn_submit = ctk.CTkButton(
+        # Large prominent mode indicator right beside the Submit buttons
+        self.mode_indicator_lbl = ctk.CTkLabel(
             self.btn_bar,
-            text="2. Submit Batch",
+            text="  LOCAL ONLY  ",
+            fg_color="#0f3d2e",
+            text_color="#34d399",
+            corner_radius=8,
+            height=34,
+            font=ctk.CTkFont(family="Consolas", size=12, weight="bold"),
+            padx=10,
+        )
+        self.mode_indicator_lbl.pack(side="left", padx=(0, 6), pady=8)
+
+        self.btn_run_local = ctk.CTkButton(
+            self.btn_bar,
+            text="2. Run Local",
             fg_color=t.bg_btn_secondary,
             hover_color=t.bg_btn_secondary_hover,
             border_width=1,
             border_color=t.border_card,
             height=34,
-            width=135,
+            width=108,
+            font=ctk.CTkFont(size=12, weight="bold"),
+            command=self._start_run_local,
+        )
+        self.btn_run_local.pack(side="left", padx=(0, 6), pady=8)
+
+        self.btn_submit = ctk.CTkButton(
+            self.btn_bar,
+            text="2. Submit API Batch",
+            fg_color=t.bg_btn_secondary,
+            hover_color=t.bg_btn_secondary_hover,
+            border_width=1,
+            border_color=t.border_card,
+            height=34,
+            width=142,
             font=ctk.CTkFont(size=12, weight="bold"),
             command=self._start_submit,
         )
@@ -102,13 +185,13 @@ class DistillTab(ctk.CTkFrame):
 
         self.btn_collect = ctk.CTkButton(
             self.btn_bar,
-            text="3. Collect Results",
+            text="3. Collect",
             fg_color=t.bg_btn_secondary,
             hover_color=t.bg_btn_secondary_hover,
             border_width=1,
             border_color=t.border_card,
             height=34,
-            width=140,
+            width=96,
             font=ctk.CTkFont(size=12, weight="bold"),
             command=self._start_collect,
         )
@@ -117,7 +200,7 @@ class DistillTab(ctk.CTkFrame):
         self.btn_cancel = ctk.CTkButton(
             self.btn_bar,
             text="Cancel",
-            width=76,
+            width=66,
             height=34,
             fg_color=t.danger_bg,
             state="disabled",
@@ -127,7 +210,8 @@ class DistillTab(ctk.CTkFrame):
 
         self.btn_open_work = ctk.CTkButton(
             self.btn_bar,
-            text="Open Work Folder",
+            text="Work Folder",
+            width=96,
             height=34,
             fg_color=t.bg_btn_secondary,
             hover_color=t.bg_btn_secondary_hover,
@@ -137,7 +221,8 @@ class DistillTab(ctk.CTkFrame):
 
         self.btn_send_fmt = ctk.CTkButton(
             self.btn_bar,
-            text="Send to Formatter →",
+            text="Formatter →",
+            width=102,
             height=34,
             fg_color=t.bg_btn_secondary,
             hover_color=t.bg_btn_secondary_hover,
@@ -147,10 +232,24 @@ class DistillTab(ctk.CTkFrame):
         self.btn_send_fmt.pack(side="right", padx=(0, 6), pady=8)
 
         self.progress_bar = ctk.CTkProgressBar(apad, height=7, progress_color=t.accent)
-        self.progress_bar.pack(fill="x", pady=(0, 3))
+        self.progress_bar.pack(fill="x", pady=(0, 4))
         self.progress_bar.set(0.0)
-        self.status_lbl = ctk.CTkLabel(apad, text="Ready", text_color=t.text_muted, font=ctk.CTkFont(size=11))
-        self.status_lbl.pack(anchor="w")
+
+        status_row = ctk.CTkFrame(apad, fg_color="transparent")
+        status_row.pack(fill="x")
+        self.status_lbl = ctk.CTkLabel(status_row, text="Ready", text_color=t.text_muted, font=ctk.CTkFont(size=11))
+        self.status_lbl.pack(side="left")
+        self.batch_status_badge = ctk.CTkLabel(
+            status_row,
+            text=" Batch: Idle ",
+            fg_color=t.bg_well,
+            text_color=t.text_muted,
+            corner_radius=6,
+            font=ctk.CTkFont(family="Consolas", size=11, weight="bold"),
+            padx=8,
+            pady=2,
+        )
+        self.batch_status_badge.pack(side="right")
 
         self.scroll = ctk.CTkScrollableFrame(self, fg_color="transparent", corner_radius=0)
         self.scroll.pack(fill="both", expand=True)
@@ -159,12 +258,12 @@ class DistillTab(ctk.CTkFrame):
         self.src_card = ctk.CTkFrame(
             self.scroll, corner_radius=10, fg_color=t.bg_card, border_width=1, border_color=t.border_card
         )
-        self.src_card.pack(fill="x", pady=(0, 10))
+        self.src_card.pack(fill="x", pady=(0, 8))
         spad = ctk.CTkFrame(self.src_card, fg_color="transparent")
-        spad.pack(fill="x", padx=16, pady=12)
+        spad.pack(fill="x", padx=14, pady=8)
 
         hdr = ctk.CTkFrame(spad, fg_color="transparent")
-        hdr.pack(fill="x", pady=(0, 4))
+        hdr.pack(fill="x", pady=(0, 2))
         ctk.CTkLabel(
             hdr,
             text="Teacher Distillation (Gemini Batch / Local OpenAI → Gemma 4 12B SFT)",
@@ -187,11 +286,11 @@ class DistillTab(ctk.CTkFrame):
             text_color=t.text_muted,
             font=ctk.CTkFont(size=11),
         )
-        self.subtitle_lbl.pack(anchor="w", pady=(0, 8))
+        self.subtitle_lbl.pack(anchor="w", pady=(0, 6))
 
         # Status pills + Teacher Backend selector row
         pill_row = ctk.CTkFrame(spad, fg_color="transparent")
-        pill_row.pack(fill="x", pady=(0, 10))
+        pill_row.pack(fill="x", pady=(0, 6))
         self.pill_ffmpeg = self._make_pill(pill_row, "ffmpeg")
         self.pill_genai = self._make_pill(pill_row, "google-genai")
         self.pill_pydantic = self._make_pill(pill_row, "pydantic")
@@ -199,7 +298,7 @@ class DistillTab(ctk.CTkFrame):
 
         self.backend_seg = ctk.CTkSegmentedButton(
             pill_row,
-            values=["Gemini Batch", "Local (OpenAI)"],
+            values=["Local", "Cloud", "Both"],
             variable=self.backend_var,
             command=self._on_backend_changed,
             selected_color=t.tab_selected,
@@ -207,7 +306,7 @@ class DistillTab(ctk.CTkFrame):
             text_color=t.text_primary,
         )
         self.backend_seg.pack(side="right")
-        ctk.CTkLabel(pill_row, text="Teacher Backend:", text_color=t.text_muted, font=ctk.CTkFont(size=11)).pack(
+        ctk.CTkLabel(pill_row, text="Teacher Mode:", text_color=t.text_muted, font=ctk.CTkFont(size=11)).pack(
             side="right", padx=(0, 6)
         )
 
@@ -265,79 +364,112 @@ class DistillTab(ctk.CTkFrame):
         self.cfg_card = ctk.CTkFrame(
             self.scroll, corner_radius=10, fg_color=t.bg_card, border_width=1, border_color=t.border_card
         )
-        self.cfg_card.pack(fill="x", pady=(0, 10))
+        self.cfg_card.pack(fill="x", pady=(0, 8))
         cpad = ctk.CTkFrame(self.cfg_card, fg_color="transparent")
-        cpad.pack(fill="x", padx=16, pady=12)
+        cpad.pack(fill="x", padx=14, pady=8)
 
         ctk.CTkLabel(cpad, text="Pipeline Settings", font=ctk.CTkFont(size=14, weight="bold")).pack(
-            anchor="w", pady=(0, 8)
+            anchor="w", pady=(0, 5)
         )
 
+        g_loc = ctk.CTkFrame(cpad, fg_color="transparent")
+        g_loc.pack(fill="x", pady=(0, 5))
+        ctk.CTkLabel(g_loc, text="Local URL:", width=82, anchor="w").pack(side="left")
+        self.local_url_entry = ctk.CTkEntry(
+            g_loc,
+            textvariable=self.local_url_var,
+            placeholder_text="http://127.0.0.1:8080/v1",
+        )
+        self.local_url_entry.pack(side="left", fill="x", expand=True, padx=(0, 8))
+        ctk.CTkLabel(g_loc, text="Local Model:").pack(side="left", padx=(0, 4))
+        self.local_model_entry = ctk.CTkEntry(
+            g_loc,
+            textvariable=self.local_model_var,
+            width=170,
+            placeholder_text="gemma-4-12b-unified",
+        )
+        self.local_model_entry.pack(side="left", padx=(0, 8))
+        ctk.CTkLabel(g_loc, text="Batch:").pack(side="left", padx=(0, 4))
+        self.local_batch_entry = ctk.CTkEntry(g_loc, textvariable=self.local_batch_size_var, width=40)
+        self.local_batch_entry.pack(side="left")
+
+        g3 = ctk.CTkFrame(cpad, fg_color="transparent")
+        g3.pack(fill="x", pady=(0, 5))
+        ctk.CTkLabel(g3, text="Local Token:", width=82, anchor="w").pack(side="left")
+        self.local_key_entry = ctk.CTkEntry(
+            g3,
+            textvariable=self.local_api_key_var,
+            show="•",
+            placeholder_text="Optional — blank uses Setup/GemPlay Local Key or ECHOSIGHT_LOCAL_API_KEY (DPAPI if saved)",
+        )
+        self.local_key_entry.pack(side="left", fill="x", expand=True, padx=(0, 6))
+        self.chk_show_local_key = ctk.CTkCheckBox(
+            g3,
+            text="Show",
+            variable=self._show_local_key_var,
+            width=56,
+            command=self._toggle_local_key_visibility,
+        )
+        self.chk_show_local_key.pack(side="left", padx=(0, 6))
+        self.btn_save_local_key = ctk.CTkButton(
+            g3,
+            text="Save Local Key",
+            width=112,
+            fg_color=t.bg_btn_secondary,
+            hover_color=t.bg_btn_secondary_hover,
+            command=self._save_local_api_key,
+        )
+        self.btn_save_local_key.pack(side="right")
+
         g1 = ctk.CTkFrame(cpad, fg_color="transparent")
-        g1.pack(fill="x", pady=(0, 6))
-        ctk.CTkLabel(g1, text="Model:", width=52, anchor="w").pack(side="left")
-        ctk.CTkEntry(g1, textvariable=self.model_var, width=148).pack(side="left", padx=(0, 10))
-        ctk.CTkLabel(g1, text="Video FPS (5.0=exact):").pack(side="left", padx=(0, 4))
+        g1.pack(fill="x", pady=(0, 5))
+        ctk.CTkLabel(g1, text="Cloud Model:", width=82, anchor="w").pack(side="left")
+        self.model_entry = ctk.CTkEntry(g1, textvariable=self.model_var, width=136)
+        self.model_entry.pack(side="left", padx=(0, 8))
+        ctk.CTkLabel(g1, text="Video FPS:").pack(side="left", padx=(0, 4))
         self.fps_seg = ctk.CTkSegmentedButton(
             g1,
             values=["1.0", "5.0"],
             variable=self.video_fps_var,
-            width=84,
+            width=80,
             selected_color=t.tab_selected,
             selected_hover_color=t.accent_hover,
             text_color=t.text_primary,
         )
-        self.fps_seg.pack(side="left", padx=(0, 10))
-        ctk.CTkLabel(g1, text="Targets/Chunk:").pack(side="left", padx=(0, 4))
-        ctk.CTkEntry(g1, textvariable=self.max_targets_var, width=48).pack(side="left", padx=(0, 10))
+        self.fps_seg.pack(side="left", padx=(0, 8))
+        ctk.CTkLabel(g1, text="Targets:").pack(side="left", padx=(0, 4))
+        ctk.CTkEntry(g1, textvariable=self.max_targets_var, width=44).pack(side="left", padx=(0, 8))
         ctk.CTkLabel(g1, text="Idle Skip >:").pack(side="left", padx=(0, 4))
-        ctk.CTkEntry(g1, textvariable=self.idle_skip_var, width=48).pack(side="left", padx=(0, 10))
-        ctk.CTkLabel(g1, text="Max Chunks (pilot cap):").pack(side="left", padx=(0, 4))
-        ctk.CTkEntry(g1, textvariable=self.max_chunks_var, width=48, placeholder_text="all").pack(
-            side="left", padx=(0, 10)
+        ctk.CTkEntry(g1, textvariable=self.idle_skip_var, width=44).pack(side="left", padx=(0, 8))
+        ctk.CTkLabel(g1, text="Max Chunks:").pack(side="left", padx=(0, 4))
+        ctk.CTkEntry(g1, textvariable=self.max_chunks_var, width=44, placeholder_text="all").pack(
+            side="left", padx=(0, 8)
         )
-        ctk.CTkLabel(g1, text="Max Idle Mix:").pack(side="left", padx=(0, 4))
-        ctk.CTkEntry(g1, textvariable=self.max_idle_ratio_var, width=48).pack(side="left")
-
-        g_loc = ctk.CTkFrame(cpad, fg_color="transparent")
-        g_loc.pack(fill="x", pady=(0, 6))
-        ctk.CTkLabel(g_loc, text="Local URL:", width=76, anchor="w").pack(side="left")
-        ctk.CTkEntry(
-            g_loc,
-            textvariable=self.local_url_var,
-            placeholder_text="http://127.0.0.1:8080/v1",
-        ).pack(side="left", fill="x", expand=True, padx=(0, 10))
-        ctk.CTkLabel(g_loc, text="Local Model:").pack(side="left", padx=(0, 4))
-        ctk.CTkEntry(
-            g_loc,
-            textvariable=self.local_model_var,
-            width=180,
-            placeholder_text="gemma-4-12b-unified",
-        ).pack(side="left", padx=(0, 10))
-        ctk.CTkLabel(g_loc, text="Local Batch:").pack(side="left", padx=(0, 4))
-        ctk.CTkEntry(g_loc, textvariable=self.local_batch_size_var, width=42).pack(side="left")
+        ctk.CTkLabel(g1, text="Idle Mix:").pack(side="left", padx=(0, 4))
+        ctk.CTkEntry(g1, textvariable=self.max_idle_ratio_var, width=44).pack(side="left")
 
         g2 = ctk.CTkFrame(cpad, fg_color="transparent")
-        g2.pack(fill="x", pady=(2, 8))
-        ctk.CTkLabel(g2, text="Gemini API Key:", width=110, anchor="w").pack(side="left")
+        g2.pack(fill="x", pady=(0, 6))
+        ctk.CTkLabel(g2, text="Gemini Key:", width=82, anchor="w").pack(side="left")
         self.api_key_entry = ctk.CTkEntry(
             g2,
             textvariable=self.api_key_var,
             show="•",
-            placeholder_text="Leave blank to use GEMINI_API_KEY env var",
+            placeholder_text="Cloud only — blank uses GEMINI_API_KEY env var (DPAPI-encrypted if saved)",
         )
         self.api_key_entry.pack(side="left", fill="x", expand=True, padx=(0, 6))
-        ctk.CTkCheckBox(
+        self.chk_show_key = ctk.CTkCheckBox(
             g2,
             text="Show",
             variable=self._show_key_var,
             width=56,
             command=self._toggle_key_visibility,
-        ).pack(side="left", padx=(0, 6))
+        )
+        self.chk_show_key.pack(side="left", padx=(0, 6))
         self.btn_save_key = ctk.CTkButton(
             g2,
-            text="Save Key",
-            width=88,
+            text="Save Cloud Key",
+            width=112,
             fg_color=t.bg_btn_secondary,
             hover_color=t.bg_btn_secondary_hover,
             command=self._save_api_key,
@@ -346,10 +478,21 @@ class DistillTab(ctk.CTkFrame):
 
         sw = ctk.CTkFrame(cpad, fg_color="transparent")
         sw.pack(fill="x")
-        ctk.CTkSwitch(sw, text="Poll until done", variable=self.poll_var).pack(side="left", padx=(0, 16))
-        ctk.CTkSwitch(sw, text="Downscale 720p frames", variable=self.downscale_var).pack(side="left", padx=(0, 16))
-        ctk.CTkSwitch(sw, text="Cleanup remote files", variable=self.cleanup_var).pack(side="left", padx=(0, 16))
-        ctk.CTkSwitch(sw, text="Retry failed only", variable=self.retry_only_var).pack(side="left")
+        self.sw_auto_collect = ctk.CTkSwitch(
+            sw,
+            text="Auto-collect local",
+            variable=self.auto_collect_local_var,
+            command=self._on_auto_collect_toggled,
+        )
+        self.sw_auto_collect.pack(side="left", padx=(0, 14))
+        self.sw_poll = ctk.CTkSwitch(sw, text="Poll cloud until done", variable=self.poll_var)
+        self.sw_poll.pack(side="left", padx=(0, 14))
+        self.sw_downscale = ctk.CTkSwitch(sw, text="Downscale 720p", variable=self.downscale_var)
+        self.sw_downscale.pack(side="left", padx=(0, 14))
+        self.sw_cleanup = ctk.CTkSwitch(sw, text="Cleanup cloud files", variable=self.cleanup_var)
+        self.sw_cleanup.pack(side="left", padx=(0, 14))
+        self.sw_retry = ctk.CTkSwitch(sw, text="Retry failed only", variable=self.retry_only_var)
+        self.sw_retry.pack(side="left")
 
         # Card 3: Chunk & Output Inspector
         self.info_card = ctk.CTkFrame(
@@ -424,6 +567,9 @@ class DistillTab(ctk.CTkFrame):
         self.btn_submit.configure(
             fg_color=t.bg_btn_secondary, hover_color=t.bg_btn_secondary_hover, border_color=t.border_card
         )
+        self.btn_run_local.configure(
+            fg_color=t.bg_btn_secondary, hover_color=t.bg_btn_secondary_hover, border_color=t.border_card
+        )
         self.btn_collect.configure(
             fg_color=t.bg_btn_secondary, hover_color=t.bg_btn_secondary_hover, border_color=t.border_card
         )
@@ -436,14 +582,18 @@ class DistillTab(ctk.CTkFrame):
             self.btn_browse_session,
             self.btn_browse_work,
             self.btn_save_key,
+            self.btn_save_local_key,
             self.btn_open_work,
             self.btn_send_fmt,
             self.btn_open_frames,
         ):
             btn.configure(fg_color=t.bg_btn_secondary, hover_color=t.bg_btn_secondary_hover)
+        self._apply_backend_mode_ui()
         self._refresh_env_pills()
 
     def sync_from_settings(self) -> None:
+        _mode_map = {"local": "Local", "cloud": "Cloud", "both": "Both"}
+        self.backend_var.set(_mode_map.get(self.ctx.settings.distill_backend_mode, "Local"))
         self.model_var.set(self.ctx.settings.distill_model or "gemini-3.8-flash")
         if self.ctx.settings.local_endpoint_url:
             self.local_url_var.set(self.ctx.settings.local_endpoint_url)
@@ -451,13 +601,68 @@ class DistillTab(ctk.CTkFrame):
             self.local_model_var.set(self.ctx.settings.local_model_name)
         if self.ctx.settings.gemini_api_key and not self.api_key_var.get():
             self.api_key_var.set(self.ctx.settings.gemini_api_key)
+        if self.ctx.settings.distill_local_api_key and not self.local_api_key_var.get():
+            self.local_api_key_var.set(self.ctx.settings.distill_local_api_key)
+        self.auto_collect_local_var.set(bool(self.ctx.settings.distill_local_auto_collect))
+        self._apply_backend_mode_ui()
         self._refresh_env_pills()
 
+    def _current_mode(self) -> str:
+        val = self.backend_var.get().strip().lower()
+        return val if val in ("local", "cloud", "both") else "local"
+
     def _on_backend_changed(self, value: str) -> None:
-        if value == "Local (OpenAI)":
-            self.btn_submit.configure(text="2. Run Local Distill")
+        mode = value.strip().lower()
+        if mode not in ("local", "cloud", "both"):
+            mode = "local"
+        self.ctx.settings.distill_backend_mode = mode
+        self.ctx.save_settings()
+        self._apply_backend_mode_ui()
+        self._refresh_env_pills()
+
+    def _on_auto_collect_toggled(self) -> None:
+        self.ctx.settings.distill_local_auto_collect = bool(self.auto_collect_local_var.get())
+        self.ctx.save_settings()
+
+    def _apply_backend_mode_ui(self) -> None:
+        """Strictly enable/disable Local vs Cloud controls and update the large mode indicator."""
+        mode = self._current_mode()
+        allow_local = mode in ("local", "both")
+        allow_cloud = mode in ("cloud", "both")
+
+        if mode == "local":
+            self.mode_indicator_lbl.configure(
+                text="  LOCAL ONLY  ",
+                fg_color="#0f3d2e",
+                text_color="#34d399",
+            )
+        elif mode == "cloud":
+            self.mode_indicator_lbl.configure(
+                text="  CLOUD API  ",
+                fg_color="#4a280a",
+                text_color="#fbbf24",
+            )
         else:
-            self.btn_submit.configure(text="2. Submit Batch")
+            self.mode_indicator_lbl.configure(
+                text=" LOCAL + CLOUD ",
+                fg_color="#103652",
+                text_color="#38bdf8",
+            )
+
+        cloud_state = "normal" if (allow_cloud and not self._running) else "disabled"
+        local_state = "normal" if (allow_local and not self._running) else "disabled"
+        ctrl_state = "normal" if not self._running else "disabled"
+
+        self.btn_submit.configure(state=cloud_state)
+        self.btn_run_local.configure(state=local_state)
+        self.backend_seg.configure(state=ctrl_state)
+
+        for w in (self.model_entry, self.fps_seg, self.api_key_entry, self.chk_show_key, self.btn_save_key, self.sw_poll, self.sw_cleanup):
+            w.configure(state=cloud_state)
+        for w in (self.local_url_entry, self.local_model_entry, self.local_batch_entry, self.local_key_entry, self.chk_show_local_key, self.btn_save_local_key, self.sw_auto_collect):
+            w.configure(state=local_state)
+        for w in (self.sw_downscale, self.sw_retry):
+            w.configure(state=ctrl_state)
 
     # ------------------------------------------------------------------
     # Discovery & Status Refresh
@@ -494,7 +699,13 @@ class DistillTab(ctk.CTkFrame):
         self._set_pill(self.pill_ffmpeg, "ffmpeg: OK" if ffmpeg_ok else "ffmpeg: MISSING", ffmpeg_ok, warn=not ffmpeg_ok)
         self._set_pill(self.pill_genai, "google-genai: OK" if genai_ok else "google-genai: MISSING", genai_ok)
         self._set_pill(self.pill_pydantic, "pydantic: OK" if pydantic_ok else "pydantic: MISSING", pydantic_ok)
-        if env_key:
+        if self._current_mode() == "local":
+            self.pill_key.configure(
+                text=" Cloud Key: LOCAL ONLY ",
+                fg_color=self.ctx.theme.bg_well,
+                text_color=self.ctx.theme.text_muted,
+            )
+        elif env_key:
             self._set_pill(self.pill_key, "API Key: ENV", True)
         elif ui_key:
             self._set_pill(self.pill_key, "API Key: SET", True)
@@ -574,6 +785,9 @@ class DistillTab(ctk.CTkFrame):
     def _toggle_key_visibility(self) -> None:
         self.api_key_entry.configure(show="" if self._show_key_var.get() else "•")
 
+    def _toggle_local_key_visibility(self) -> None:
+        self.local_key_entry.configure(show="" if self._show_local_key_var.get() else "•")
+
     def _save_api_key(self) -> None:
         key = self.api_key_var.get().strip()
         self.ctx.settings.gemini_api_key = key
@@ -583,12 +797,37 @@ class DistillTab(ctk.CTkFrame):
         if not saved_ok:
             self.ctx.log("[DISTILL] Failed persisting settings to disk (see error dialog); key kept in memory only.")
         elif self.ctx.settings.store_api_key_in_config:
-            self.ctx.log("[DISTILL] Saved Gemini API key (DPAPI-encrypted) and model preference.")
+            self.ctx.log("[DISTILL] Saved Cloud Gemini API key (DPAPI-encrypted) and model preference.")
         else:
             self.ctx.log(
                 "[DISTILL] Saved model preference; Gemini API key is session-only (enable DPAPI key storage in Settings to persist)."
             )
         self._refresh_env_pills()
+
+    def _save_local_api_key(self) -> None:
+        raw_url = self.local_url_var.get().strip() or "http://127.0.0.1:8080/v1"
+        try:
+            norm_url, _insecure = validate_endpoint_url(raw_url)
+        except ValueError as exc:
+            messagebox.showerror("Invalid Local URL", str(exc))
+            self.ctx.log(f"[DISTILL] Rejected invalid local endpoint URL: {exc}")
+            return
+        safe_url = redact_url(norm_url).rstrip("/")
+        key = self.local_api_key_var.get().strip()
+        self.local_url_var.set(safe_url)
+        self.ctx.settings.distill_local_api_key = key
+        self.ctx.settings.local_endpoint_url = safe_url
+        self.ctx.settings.local_model_name = self.local_model_var.get().strip() or "gemma-4-12b-unified"
+        saved_ok = self.ctx.save_settings()
+        self.ctx.sync_tabs()
+        if not saved_ok:
+            self.ctx.log("[DISTILL] Failed persisting settings to disk (see error dialog); local token kept in memory only.")
+        elif self.ctx.settings.store_api_key_in_config:
+            self.ctx.log("[DISTILL] Saved Local Distill API token (DPAPI-encrypted) and local endpoint settings.")
+        else:
+            self.ctx.log(
+                "[DISTILL] Saved local endpoint settings; Local API token is session-only (enable DPAPI key storage in Settings to persist)."
+            )
 
     def _open_work_dir(self) -> None:
         wd = self.work_dir_var.get().strip()
@@ -655,7 +894,7 @@ class DistillTab(ctk.CTkFrame):
         if manifest is None:
             self.summary_badge.configure(text="Not prepared")
             lines.append(f"Work directory: {work_dir}")
-            lines.append("Run '1. Prepare Chunks' to slice this session into 3-minute 1080p MP4 chunks.")
+            lines.append("Run '1. Prepare Chunks' to slice this session into 60-second 1080p MP4 chunks.")
         else:
             chunks = manifest.get("chunks", [])
             skipped = manifest.get("skipped_chunks", [])
@@ -692,6 +931,30 @@ class DistillTab(ctk.CTkFrame):
                 )
 
         self._set_inspector("\n".join(lines))
+        self._update_batch_status_badge(state, exported_rows=exported_rows, retry_count=len(retry_chunks))
+
+    def _set_batch_badge(self, text: str, *, fg: str, text_color: str) -> None:
+        if self.winfo_exists():
+            self.batch_status_badge.configure(text=f" {text} ", fg_color=fg, text_color=text_color)
+
+    def _update_batch_status_badge(
+        self,
+        state: dict[str, Any] | None,
+        *,
+        exported_rows: int = 0,
+        retry_count: int = 0,
+    ) -> None:
+        t = self.ctx.theme
+        label, fg, text_color = compute_batch_badge_state(
+            state,
+            exported_rows=exported_rows,
+            retry_count=retry_count,
+        )
+        self._set_batch_badge(
+            label,
+            fg=fg if fg is not None else t.bg_well,
+            text_color=text_color if text_color is not None else t.text_muted,
+        )
 
     def _set_inspector(self, text: str) -> None:
         self.inspector_box.configure(state="normal")
@@ -712,9 +975,9 @@ class DistillTab(ctk.CTkFrame):
         self._running = busy
         state = "disabled" if busy else "normal"
         self.btn_prepare.configure(state=state)
-        self.btn_submit.configure(state=state)
         self.btn_collect.configure(state=state)
         self.btn_cancel.configure(state="normal" if busy else "disabled")
+        self._apply_backend_mode_ui()
         if busy:
             self.progress_bar.configure(mode="indeterminate")
             self.progress_bar.start()
@@ -722,7 +985,13 @@ class DistillTab(ctk.CTkFrame):
             self.progress_bar.stop()
             self.progress_bar.configure(mode="determinate")
 
-    def _run_stage(self, label: str, fn: Any) -> None:
+    def _run_stage(
+        self,
+        label: str,
+        fn: Any,
+        *,
+        running_badge: tuple[str, str, str] | None = None,
+    ) -> None:
         if self._running:
             return
         ok_lock, owner = self.ctx.try_acquire_busy("Distill")
@@ -734,6 +1003,9 @@ class DistillTab(ctk.CTkFrame):
             return
         self._cancel_event.clear()
         self._set_busy(True)
+        if running_badge is not None:
+            b_text, b_fg, b_clr = running_badge
+            self._set_batch_badge(b_text, fg=b_fg, text_color=b_clr)
         self.status_lbl.configure(text=f"{label}...")
         self.ctx.telemetry.publish(TelemetrySnapshot(state="DISTILLING", health="OK", health_note=f"{label}..."))
 
@@ -743,29 +1015,58 @@ class DistillTab(ctk.CTkFrame):
 
         def _worker() -> None:
             ok = False
+            override_badge: tuple[str, str, str] | None = None
             try:
-                fn(_on_prog)
-                ok = True
+                res = fn(_on_prog)
+                if isinstance(res, dict):
+                    st = str(res.get("status") or "")
+                    rows = int(res.get("rows_exported") or 0)
+                    retry_len = len(res.get("retry_chunks") or [])
+                    if st == "failed":
+                        ok = False
+                        override_badge = ("LOCAL BATCH FAILED — CHECK LOG / RETRY", "#4c1515", "#f87171")
+                    elif st == "pending":
+                        ok = True
+                        override_badge = ("CLOUD STILL RUNNING — CHECK LATER", "#4a280a", "#fbbf24")
+                    elif st == "partial":
+                        ok = True
+                        override_badge = (f"PARTIAL — {rows} ROWS ({retry_len} RETRY)", "#4a280a", "#fbbf24")
+                    elif st == "ready_to_collect":
+                        ok = True
+                        override_badge = ("LOCAL DONE — READY TO COLLECT", "#0f3d2e", "#34d399")
+                    else:
+                        ok = True
+                else:
+                    ok = True
             except InterruptedError:
+                override_badge = (f"{label.upper()} CANCELLED", "#4a280a", "#fbbf24")
                 self.ctx.log(f"[DISTILL] {label} cancelled.")
                 self.ctx.post_ui(
                     lambda: self.status_lbl.configure(text=f"{label} cancelled.") if self.winfo_exists() else None
                 )
             except Exception as exc:
-                err_txt = f"Error: {exc}"
-                self.ctx.log(f"[ERROR] Distill {label} failed: {exc}")
+                from echosight.distillation import _sanitize_error_text
+
+                safe_exc = _sanitize_error_text(exc)
+                err_txt = f"Error: {safe_exc}"
+                self.ctx.log(f"[ERROR] Distill {label} failed: {safe_exc}")
                 self.ctx.post_ui(lambda m=err_txt: self.status_lbl.configure(text=m) if self.winfo_exists() else None)
             finally:
                 self.ctx.release_busy("Distill")
-                self.ctx.post_ui(lambda done=ok: self._on_stage_done(done) if self.winfo_exists() else None)
+                self.ctx.post_ui(
+                    lambda done=ok, ov=override_badge: self._on_stage_done(done, ov) if self.winfo_exists() else None
+                )
 
         threading.Thread(target=_worker, name=f"EchoSightDistill-{label}", daemon=True).start()
 
-    def _on_stage_done(self, ok: bool) -> None:
+    def _on_stage_done(self, ok: bool, override_badge: tuple[str, str, str] | None = None) -> None:
         self._set_busy(False)
         self.progress_bar.set(1.0 if ok else 0.0)
         self._refresh_env_pills()
         self._refresh_work_status()
+        if override_badge is not None:
+            b_text, b_fg, b_clr = override_badge
+            self._set_batch_badge(b_text, fg=b_fg, text_color=b_clr)
         self.ctx.refresh_disk()
 
     def _parse_int_field(self, var: tk.StringVar, name: str, *, allow_blank: bool = False) -> int | None:
@@ -819,7 +1120,66 @@ class DistillTab(ctk.CTkFrame):
 
         self._run_stage("Prepare", _do)
 
+    def _start_run_local(self) -> None:
+        if self._current_mode() not in ("local", "both"):
+            messagebox.showwarning("Local Disabled", "Switch Teacher Mode to 'Local' or 'Both' to run local distillation.")
+            return
+        wdir_str = self.work_dir_var.get().strip()
+        if not wdir_str or not (Path(wdir_str) / "chunks_manifest.json").exists():
+            messagebox.showwarning("Not Prepared", "Run '1. Prepare Chunks' first.")
+            return
+        try:
+            max_chunks = self._parse_int_field(self.max_chunks_var, "Max Chunks", allow_blank=True)
+            batch_size = self._parse_int_field(self.local_batch_size_var, "Local Batch") or 2
+            max_idle_ratio = self._parse_float_field(self.max_idle_ratio_var, "Max Idle Mix", 0.0, 1.0)
+        except ValueError as exc:
+            messagebox.showerror("Invalid Setting", str(exc))
+            return
+
+        base_url = self.local_url_var.get().strip() or "http://127.0.0.1:8080/v1"
+        local_model = self.local_model_var.get().strip() or "gemma-4-12b-unified"
+        only_retry = bool(self.retry_only_var.get())
+        downscale = bool(self.downscale_var.get())
+        auto_collect = bool(self.auto_collect_local_var.get())
+        # Separate local distill token first, falling back to Setup/GemPlay local_api_key (never uses gemini_api_key)
+        local_api_key = (
+            self.local_api_key_var.get().strip()
+            or (self.ctx.settings.local_api_key or "").strip()
+            or None
+        )
+
+        def _do_local(on_prog: Any) -> dict[str, Any]:
+            from echosight.distillation import distill_local
+
+            return distill_local(
+                Path(wdir_str),
+                base_url=base_url,
+                model=local_model,
+                api_key=local_api_key,
+                batch_size=batch_size,
+                max_chunks=max_chunks,
+                only_retry=only_retry,
+                max_idle_ratio=max_idle_ratio,
+                downscale_720p=downscale,
+                auto_collect=auto_collect,
+                on_progress=on_prog,
+                cancel_event=self._cancel_event,
+            )
+
+        self._run_stage(
+            "Local Distill",
+            _do_local,
+            running_badge=("RUNNING LOCAL DISTILL...", "#103652", "#38bdf8"),
+        )
+
     def _start_submit(self) -> None:
+        if self._current_mode() not in ("cloud", "both"):
+            messagebox.showwarning(
+                "Cloud API Disabled",
+                "Teacher Mode is set to 'Local' — Cloud API uploads are blocked.\n"
+                "Switch Teacher Mode to 'Cloud' or 'Both' to submit to Gemini Cloud.",
+            )
+            return
         wdir_str = self.work_dir_var.get().strip()
         if not wdir_str or not (Path(wdir_str) / "chunks_manifest.json").exists():
             messagebox.showwarning("Not Prepared", "Run '1. Prepare Chunks' first.")
@@ -830,50 +1190,38 @@ class DistillTab(ctk.CTkFrame):
             messagebox.showerror("Invalid Setting", str(exc))
             return
 
-        if self.backend_var.get() == "Local (OpenAI)":
-            try:
-                batch_size = self._parse_int_field(self.local_batch_size_var, "Local Batch") or 2
-                max_idle_ratio = self._parse_float_field(self.max_idle_ratio_var, "Max Idle Mix", 0.0, 1.0)
-            except ValueError as exc:
-                messagebox.showerror("Invalid Setting", str(exc))
-                return
-            base_url = self.local_url_var.get().strip() or "http://127.0.0.1:8080/v1"
-            local_model = self.local_model_var.get().strip() or "gemma-4-12b-unified"
-            only_retry = bool(self.retry_only_var.get())
-            downscale = bool(self.downscale_var.get())
-            # Local API key comes ONLY from DPAPI-backed settings or ECHOSIGHT_LOCAL_API_KEY env var
-            local_api_key = (self.ctx.settings.local_api_key or "").strip() or None
-
-            def _do_local(on_prog: Any) -> None:
-                from echosight.distillation import distill_local
-
-                distill_local(
-                    Path(wdir_str),
-                    base_url=base_url,
-                    model=local_model,
-                    api_key=local_api_key,
-                    batch_size=batch_size,
-                    max_chunks=max_chunks,
-                    only_retry=only_retry,
-                    max_idle_ratio=max_idle_ratio,
-                    downscale_720p=downscale,
-                    on_progress=on_prog,
-                    cancel_event=self._cancel_event,
-                )
-
-            self._run_stage("Local Distill", _do_local)
-            return
-
         model = self.model_var.get().strip() or "gemini-3.8-flash"
         try:
             video_fps = float(self.video_fps_var.get().strip())
         except ValueError:
             video_fps = 5.0
         only_retry = bool(self.retry_only_var.get())
+        if only_retry:
+            retry_path = Path(wdir_str) / "retry_chunks.txt"
+            if not retry_path.exists() or not retry_path.read_text(encoding="utf-8").strip():
+                messagebox.showwarning("No Retry Queue", "retry_chunks.txt is missing or empty; nothing to retry.")
+                return
+        chunks_desc = "retry_chunks.txt only" if only_retry else (f"up to {max_chunks} chunk(s)" if max_chunks else "all prepared chunks")
+
+        confirmed = messagebox.askyesno(
+            "Confirm Cloud API Upload",
+            f"You are about to upload gameplay video/audio chunks to Google's Gemini Cloud Batch API.\n\n"
+            f"  • Model: {model} ({video_fps:.1f} FPS)\n"
+            f"  • Scope: {chunks_desc}\n"
+            f"  • Work Dir: {wdir_str}\n\n"
+            "Ensure these recordings are strictly offline single-player gameplay.\n"
+            "Are you sure you want to send this batch to the Cloud API?",
+        )
+        if not confirmed:
+            self.ctx.log("[DISTILL] Cloud Batch submission cancelled by user confirmation.")
+            return
+
         api_key = self.api_key_var.get().strip() or None
         if self.ctx.settings.distill_model != model:
             self.ctx.settings.distill_model = model
             self.ctx.save_settings()
+
+        allow_cloud = self._current_mode() in ("cloud", "both")
 
         def _do(on_prog: Any) -> None:
             from echosight.distillation import submit_batch
@@ -884,17 +1232,22 @@ class DistillTab(ctk.CTkFrame):
                 model=model,
                 video_fps=video_fps,
                 only_retry=only_retry,
+                allow_cloud=allow_cloud,
                 api_key=api_key,
                 on_progress=on_prog,
                 cancel_event=self._cancel_event,
             )
 
-        self._run_stage("Submit", _do)
+        self._run_stage(
+            "Submit Cloud",
+            _do,
+            running_badge=("UPLOADING TO CLOUD API...", "#4a280a", "#fbbf24"),
+        )
 
     def _start_collect(self) -> None:
         wdir_str = self.work_dir_var.get().strip()
         if not wdir_str or not (Path(wdir_str) / "batch_state.json").exists():
-            messagebox.showwarning("No Batch Job", "Run '2. Submit Batch' first.")
+            messagebox.showwarning("No Batch Job", "Run '2. Run Local' or '2. Cloud Batch' first.")
             return
         try:
             max_idle_ratio = self._parse_float_field(self.max_idle_ratio_var, "Max Idle Mix", 0.0, 1.0)
@@ -902,23 +1255,32 @@ class DistillTab(ctk.CTkFrame):
             messagebox.showerror("Invalid Setting", str(exc))
             return
 
-        poll = bool(self.poll_var.get())
+        mode = self._current_mode()
+        allow_cloud = mode in ("cloud", "both")
+        poll = bool(self.poll_var.get()) if allow_cloud else False
         downscale = bool(self.downscale_var.get())
-        cleanup = bool(self.cleanup_var.get())
-        api_key = self.api_key_var.get().strip() or None
+        cleanup = bool(self.cleanup_var.get()) if allow_cloud else False
+        api_key = (self.api_key_var.get().strip() or None) if allow_cloud else None
 
-        def _do(on_prog: Any) -> None:
+        run_badge = (
+            ("POLLING CLOUD BATCH...", "#4a280a", "#fbbf24")
+            if poll
+            else ("COLLECTING RESULTS...", "#103652", "#38bdf8")
+        )
+
+        def _do(on_prog: Any) -> dict[str, Any]:
             from echosight.distillation import collect_batch
 
-            collect_batch(
+            return collect_batch(
                 Path(wdir_str),
                 poll=poll,
                 cleanup=cleanup,
                 downscale_720p=downscale,
                 max_idle_ratio=max_idle_ratio,
+                allow_cloud=allow_cloud,
                 api_key=api_key,
                 on_progress=on_prog,
                 cancel_event=self._cancel_event,
             )
 
-        self._run_stage("Collect", _do)
+        self._run_stage("Collect", _do, running_badge=run_badge)

@@ -395,6 +395,17 @@ _TITLE_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     (title, re.compile(rf"(?<!\w){re.escape(title)}(?!\w)", re.IGNORECASE))
     for title in PROTECTED_GAME_TITLES
 ]
+# Optional inter-word whitespace for game names/slugs/folder names (e.g., 'helldivers2', 'arcraiders')
+_GAME_NAME_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
+    (
+        title,
+        re.compile(
+            r"(?<!\w)" + r"\s*".join(re.escape(part) for part in title.split()) + r"(?!\w)",
+            re.IGNORECASE,
+        ),
+    )
+    for title in PROTECTED_GAME_TITLES
+]
 
 
 def _list_running_process_map() -> dict[int, str]:
@@ -523,7 +534,7 @@ def check_game_name_safety(
     ignored = {str(x).strip().lower() for x in ignored_entries if str(x).strip()}
     ignored_game_labels = _compute_ignored_game_labels(ignored)
     normalized = cleaned.replace("_", " ").replace("-", " ")
-    for title, pattern in _TITLE_PATTERNS:
+    for title, pattern in _GAME_NAME_PATTERNS:
         if title.lower() in ignored or title.lower() in ignored_game_labels:
             continue
         if pattern.search(normalized):

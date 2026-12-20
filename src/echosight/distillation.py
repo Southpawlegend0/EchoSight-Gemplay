@@ -24,6 +24,7 @@ import sys
 import tempfile
 import threading
 import time
+import uuid
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -32,7 +33,7 @@ from urllib.parse import urlsplit, urlunsplit
 
 from pydantic import BaseModel, Field, ValidationError, field_validator
 
-from echosight.config import find_ffmpeg, is_non_game_fg_window
+from echosight.config import find_ffmpeg, is_non_game_fg_window, redact_url, validate_endpoint_url
 
 # ---------------------------------------------------------------------------
 # Constants & Key Classifications (aligned with echosight.win32_input)
@@ -255,7 +256,7 @@ class ChunkAnnotationResponse(BaseModel):
 RESPONSE_JSON_SCHEMA: dict[str, Any] = {
     "type": "object",
     "properties": {
-        "chunk_id": {"type": "string", "minLength": 1},
+        "chunk_id": {"type": "string"},
         "annotations": {
             "type": "array",
             "items": {
@@ -266,7 +267,7 @@ RESPONSE_JSON_SCHEMA: dict[str, Any] = {
                     "event_type": {"type": "string", "enum": list(EVENT_TYPE_TAGS)},
                     "audio_cue": {"type": "boolean"},
                     "needs_thought": {"type": "boolean"},
-                    "thought": {"type": "string", "minLength": 1},
+                    "thought": {"type": "string"},
                 },
                 "required": ["window_idx", "ui_mode", "event_type", "audio_cue", "needs_thought", "thought"],
                 "additionalProperties": False,
@@ -396,6 +397,49 @@ def _probe_jpeg_dimensions(jpeg_path: Path) -> tuple[int, int] | None:
             break
         idx += seg_len
     return None
+
+
+_URL_IN_TEXT_RE = re.compile(r"https?://[^\s'\"<>)]+")
+_BEARER_IN_TEXT_RE = re.compile(r"(?i)\bBearer\s+[^\s'\"]+")
+_QUERY_SECRET_RE = re.compile(r"(?i)([?&](?:api_?key|key|token|access_token|secret)=)[^&\s'\"]+")
+
+
+def _sanitize_error_text(exc: BaseException | str, *, secret: str | None = None) -> str:
+    """Redact credentials, Bearer tokens, and query-bearing URLs from exception/error strings (F-02)."""
+    text = str(exc)
+    if secret:
+        cleaned_secret = secret.strip()
+        if len(cleaned_secret) >= 4:
+            text = text.replace(cleaned_secret, "[REDACTED]")
+    text = _BEARER_IN_TEXT_RE.sub("Bearer [REDACTED]", text)
+    text = _QUERY_SECRET_RE.sub(r"\1[REDACTED]", text)
+    text = _URL_IN_TEXT_RE.sub(lambda m: redact_url(m.group(0)), text)
+    return text
+
+
+def _collect_manifest_game_tokens(manifest: dict[str, Any]) -> list[str]:
+    """Collect game name, slug, and session folder tokens from a manifest for Safety Guard checks (F-03)."""
+    tokens: list[str] = []
+    for key in ("game", "game_slug"):
+        if manifest.get(key):
+            tokens.append(str(manifest[key]))
+    if manifest.get("session_dir"):
+        tokens.append(Path(str(manifest["session_dir"])).name)
+    for s_entry in manifest.get("sessions", []):
+        if isinstance(s_entry, dict):
+            for key in ("game", "game_slug"):
+                if s_entry.get(key):
+                    tokens.append(str(s_entry[key]))
+            if s_entry.get("session_dir"):
+                tokens.append(Path(str(s_entry["session_dir"])).name)
+    for c_entry in manifest.get("chunks", []):
+        if isinstance(c_entry, dict):
+            for key in ("game", "game_slug"):
+                if c_entry.get(key):
+                    tokens.append(str(c_entry[key]))
+            if c_entry.get("session_dir"):
+                tokens.append(Path(str(c_entry["session_dir"])).name)
+    return tokens
 
 
 def _enforce_upload_safety_gate(games: Sequence[str]) -> None:
@@ -1191,6 +1235,7 @@ def prepare_session(
     game = str(meta.get("game") or meta.get("game_slug") or "game")
     game_slug = str(meta.get("game_slug") or _sanitize_filename(game).lower())
     tag = str(meta.get("tag") or "gameplay")
+    _enforce_upload_safety_gate([game, game_slug, session_dir.name])
     video_hz = int(meta.get("video_hz", 5))
     input_hz = int(meta.get("input_hz", 30))
     audio_sample_rate = int(meta.get("audio_sample_rate", 96000))
@@ -1479,6 +1524,7 @@ def prepare_multi_session(
         game = str(meta.get("game") or meta.get("game_slug") or "game")
         game_slug = str(meta.get("game_slug") or _sanitize_filename(game).lower())
         tag = str(meta.get("tag") or "gameplay")
+        _enforce_upload_safety_gate([game, game_slug, sdir.name])
         video_hz = int(meta.get("video_hz", 5))
         audio_sample_rate = int(meta.get("audio_sample_rate", 96000))
         audio_filename = str(meta.get("audio_filename") or "audio_stereo.wav")
@@ -1644,19 +1690,43 @@ def _format_event_type_taxonomy() -> str:
     )
 
 
-def build_teacher_system_instruction(game: str, tag: str) -> str:
+def build_teacher_system_instruction(
+    game: str,
+    tag: str,
+    *,
+    has_audio: bool = True,
+    has_images: bool = True,
+) -> str:
     """Build the system instruction addressing causal alignment, audio grounding, agent POV, and taxonomies."""
     taxonomy_block = _format_event_type_taxonomy()
     ui_modes_str = ", ".join(UI_MODE_TAGS)
+    if has_audio and has_images:
+        rule_1 = (
+            "1. Causal grounding & audio: Anchor every thought strictly on what is visible in the video "
+            "and audible in the audio AT OR BEFORE each target's clip timestamp (video_time). Each frame "
+            "is captured immediately before the 200 ms action window begins — NEVER cite outcomes that only "
+            "appear after video_time. Whenever a gameplay-relevant sound occurs (footsteps, growl, gunfire, "
+            "reload click, hit confirm, UI chime), explicitly cite it in `thought` and set `audio_cue: true`."
+        )
+    elif has_images:
+        rule_1 = (
+            "1. Causal grounding (NO audio attached): Anchor every thought strictly on what is visible in the "
+            "provided frames AT OR BEFORE each target's clip timestamp (video_time). Each frame is captured "
+            "immediately before the 200 ms action window begins — NEVER cite outcomes that only appear after "
+            "video_time. NO audio track is attached to this request: always set `audio_cue: false` and do NOT "
+            "invent sounds or use `audio_react` unless unmistakable on-screen captions/HUD cues indicate audio."
+        )
+    else:
+        rule_1 = (
+            "1. Causal grounding (text-only, NO audio or images attached): Anchor every thought strictly on "
+            "the compressed input events AT OR BEFORE each target's clip timestamp (video_time). Do NOT invent "
+            "visual details or sounds, always set `audio_cue: false`, and do NOT use `audio_react`."
+        )
     return (
         f"You are labeling recorded {game} gameplay (tag: {tag}) to distill concise reasoning traces "
         "for a real-time 5 Hz vision-audio game agent.\n"
         "Critical rules:\n"
-        "1. Causal grounding & audio: Anchor every thought strictly on what is visible in the video "
-        "and audible in the audio AT OR BEFORE each target's clip timestamp (video_time). Each frame "
-        "is captured immediately before the 200 ms action window begins — NEVER cite outcomes that only "
-        "appear after video_time. Whenever a gameplay-relevant sound occurs (footsteps, growl, gunfire, "
-        "reload click, hit confirm, UI chime), explicitly cite it in `thought` and set `audio_cue: true`.\n"
+        f"{rule_1}\n"
         "2. Agent POV, brevity & action consistency: Write `thought` in pure first-person present tense "
         "using 1-2 short sentences (<=35 words) in an Observation -> Immediate Intent pattern. NEVER use "
         "meta or video-captioner phrasing ('In this frame', 'The player', 'At 00:14', 'Based on the video', "
@@ -1914,12 +1984,18 @@ def submit_batch(
     video_fps: float = DEFAULT_VIDEO_FPS,
     only_retry: bool = False,
     dry_run: bool = False,
+    allow_cloud: bool = True,
     api_key: str | None = None,
     client: Any | None = None,
     on_progress: ProgressCallback | None = None,
     cancel_event: threading.Event | None = None,
 ) -> dict[str, Any]:
     """Upload active chunk MP4s, write batch_requests.jsonl, and create a Gemini batch job."""
+    if not allow_cloud and not dry_run:
+        raise RuntimeError(
+            "Cloud API uploads are blocked in Local mode (allow_cloud=False). "
+            "Switch Teacher Mode to 'Cloud' or 'Both' to submit to Gemini Cloud."
+        )
     if float(video_fps) <= 0:
         raise ValueError(f"video_fps must be > 0, got {video_fps}")
     work_dir = work_dir.resolve()
@@ -1928,26 +2004,8 @@ def submit_batch(
         raise FileNotFoundError(f"Missing {manifest_path}; run 'prepare' first.")
     manifest = _load_json(manifest_path)
 
-    # Pre-upload Safety Guard gate (P0-3 / H-11): check game, game_slug, and session_dir.name
-    games_to_check: list[str] = []
-    for key in ("game", "game_slug"):
-        if manifest.get(key):
-            games_to_check.append(str(manifest[key]))
-    if manifest.get("session_dir"):
-        games_to_check.append(Path(str(manifest["session_dir"])).name)
-    for s_entry in manifest.get("sessions", []):
-        if isinstance(s_entry, dict):
-            for key in ("game", "game_slug"):
-                if s_entry.get(key):
-                    games_to_check.append(str(s_entry[key]))
-            if s_entry.get("session_dir"):
-                games_to_check.append(Path(str(s_entry["session_dir"])).name)
-    for c_entry in manifest.get("chunks", []):
-        if isinstance(c_entry, dict):
-            for key in ("game", "game_slug"):
-                if c_entry.get(key):
-                    games_to_check.append(str(c_entry[key]))
-    _enforce_upload_safety_gate(games_to_check)
+    # Pre-upload Safety Guard gate (P0-3 / H-11 / F-03): check game, game_slug, and session_dir.name
+    _enforce_upload_safety_gate(_collect_manifest_game_tokens(manifest))
 
     if dry_run:
         est = estimate_batch_cost(
@@ -2005,7 +2063,8 @@ def submit_batch(
         try:
             models_api.get(model=model)
         except Exception as exc:
-            raise RuntimeError(f"Pre-flight model check failed for {model!r}: {exc}") from exc
+            safe_err = _sanitize_error_text(exc, secret=api_key)
+            raise RuntimeError(f"Pre-flight model check failed for {model!r}: {safe_err}") from None
 
     request_lines: list[str] = []
     submitted_chunk_ids: list[str] = []
@@ -2277,7 +2336,8 @@ def _cleanup_remote_files(
             client.files.delete(name=file_name)
             deleted += 1
         except Exception as exc:
-            _emit(f"Warning: failed to delete remote file {file_name}: {exc}", on_progress, is_error=True)
+            safe_err = _sanitize_error_text(exc)
+            _emit(f"Warning: failed to delete remote file {file_name}: {safe_err}", on_progress, is_error=True)
 
     for cid_str in chunks_to_drop:
         uploaded_files.pop(cid_str, None)
@@ -2297,6 +2357,7 @@ def collect_batch(
     cleanup: bool = False,
     downscale_720p: bool = False,
     max_idle_ratio: float = DEFAULT_MAX_IDLE_RATIO,
+    allow_cloud: bool = True,
     api_key: str | None = None,
     client: Any | None = None,
     on_progress: ProgressCallback | None = None,
@@ -2325,12 +2386,25 @@ def collect_batch(
         )
 
     remote_jobs = [j for j in jobs if j.get("backend") != "local"]
-    pending_jobs = [j for j in remote_jobs if not j.get("collected")]
-    if not pending_jobs and remote_jobs:
-        # Re-check the latest remote job if all were already marked collected
-        pending_jobs = [remote_jobs[-1]]
-
-    api = (client or _make_genai_client(api_key=api_key)) if (pending_jobs or cleanup) else None
+    # Hard code-level isolation (F-01): never initialize Gemini client, poll, or cleanup when allow_cloud=False
+    if not allow_cloud:
+        uncollected_remote = [j for j in remote_jobs if not j.get("collected")]
+        if uncollected_remote:
+            _emit(
+                f"Local mode (allow_cloud=False): skipping {len(uncollected_remote)} uncollected cloud job(s).",
+                on_progress,
+            )
+        pending_jobs: list[dict[str, Any]] = []
+        poll = False
+        cleanup = False
+        api: Any | None = None
+    else:
+        pending_jobs = [j for j in remote_jobs if not j.get("collected")]
+        if not pending_jobs and remote_jobs:
+            latest_remote = remote_jobs[-1]
+            if str(latest_remote.get("state") or "") not in BATCH_TERMINAL_STATES:
+                pending_jobs = [latest_remote]
+        api = (client or _make_genai_client(api_key=api_key)) if (pending_jobs or cleanup) else None
 
     newly_collected: list[dict[str, Any]] = []
     still_pending: list[dict[str, Any]] = []
@@ -2357,8 +2431,9 @@ def collect_batch(
 
         if state_name not in BATCH_SUCCESS_STATES:
             err = getattr(job, "error", None)
-            err_str = str(err) if err else "no error detail"
+            err_str = _sanitize_error_text(err, secret=api_key) if err else "no error detail"
             state["last_error"] = err_str
+            job_entry["completed_utc"] = _utc_now_iso()
             job_entry["collected"] = True
             failed_jobs.append((job_entry, state_name, err_str))
             continue
@@ -2375,6 +2450,7 @@ def collect_batch(
         _write_text_atomic(raw_out_path, raw_text)
         job_entry["result_file_name"] = result_file_name
         job_entry["output_file"] = raw_out_path.name
+        job_entry["completed_utc"] = _utc_now_iso()
         job_entry["collected"] = True
         newly_collected.append(job_entry)
         # Flush state immediately after each downloaded job so mid-loop errors never lose progress (M2)
@@ -2403,15 +2479,24 @@ def collect_batch(
         all_submitted_ids.update(job_entry.get("chunk_ids", []))
 
     # Only read batch_output_*.jsonl files belonging to jobs in this session's state (H5),
-    # ordered oldest -> newest so newer retries always overwrite older outputs (M1).
-    ordered_output_paths: list[tuple[dict[str, Any], Path]] = []
+    # ordered oldest -> newest by completion/creation time so newer collected retries always
+    # overwrite older outputs in hybrid cloud+local runs (M1 / F-08).
+    ordered_candidates: list[tuple[tuple[str, int], dict[str, Any], Path]] = []
     seen_paths: set[Path] = set()
-    for job_entry in jobs:
+    for orig_idx, job_entry in enumerate(jobs):
         out_name = job_entry.get("output_file") or f"batch_output_{_sanitize_filename(str(job_entry.get('job_name', '')))}.jsonl"
         p = _ensure_contained(work_dir / str(out_name), work_dir, label="output_file")
         if p.exists() and p not in seen_paths:
-            ordered_output_paths.append((job_entry, p))
+            sort_ts = str(job_entry.get("completed_utc") or job_entry.get("created_utc") or "")
+            ordered_candidates.append(((sort_ts, orig_idx), job_entry, p))
             seen_paths.add(p)
+    ordered_candidates.sort(key=lambda item: item[0])
+    ordered_output_paths: list[tuple[dict[str, Any], Path]] = [(je, p) for _sk, je, p in ordered_candidates]
+
+    latest_job_pos_by_chunk: dict[str, int] = {}
+    for pos, (je, _p) in enumerate(ordered_output_paths):
+        for cid in je.get("chunk_ids", []):
+            latest_job_pos_by_chunk[str(cid)] = pos
 
     latest_out_path = ordered_output_paths[-1][1] if ordered_output_paths else None
     seen_ok_all: set[str] = set()
@@ -2426,7 +2511,7 @@ def collect_batch(
         "totalTokenCount": 0,
     }
 
-    for job_entry, out_path in ordered_output_paths:
+    for job_pos, (job_entry, out_path) in enumerate(ordered_output_paths):
         is_latest = out_path == latest_out_path
         job_teacher_model = str(job_entry.get("model") or state.get("model") or DEFAULT_MODEL)
         src_text = out_path.read_text(encoding="utf-8")
@@ -2453,16 +2538,17 @@ def collect_batch(
                 total_usage[uk] = total_usage.get(uk, 0) + uv
 
             chunk_key = str(row.get("key") or "")
+            is_chunk_latest = is_latest or latest_job_pos_by_chunk.get(chunk_key) == job_pos
             if row.get("error"):
-                if is_latest:
-                    _emit(f"Warning: chunk {chunk_key} returned error: {row['error']}", on_progress, is_error=True)
+                if is_chunk_latest:
+                    _emit(f"Warning: chunk {chunk_key} returned error: {_sanitize_error_text(row['error'])}", on_progress, is_error=True)
                     if chunk_key:
                         retry_keys_latest.add(chunk_key)
                 continue
 
             text_payload = _extract_response_text(row)
             if not text_payload:
-                if is_latest:
+                if is_chunk_latest:
                     _emit(f"Warning: chunk {chunk_key} returned empty response text.", on_progress, is_error=True)
                     if chunk_key:
                         retry_keys_latest.add(chunk_key)
@@ -2471,7 +2557,7 @@ def collect_batch(
             try:
                 parsed = ChunkAnnotationResponse.model_validate_json(text_payload)
             except ValidationError as exc:
-                if is_latest:
+                if is_chunk_latest:
                     _emit(f"Warning: chunk {chunk_key} failed Pydantic validation: {exc}", on_progress, is_error=True)
                     if chunk_key:
                         retry_keys_latest.add(chunk_key)
@@ -2479,11 +2565,11 @@ def collect_batch(
 
             chunk_meta = chunk_by_id.get(chunk_key)
             if chunk_meta is None:
-                if is_latest:
+                if is_chunk_latest:
                     _emit(f"Warning: unexpected chunk key in batch output: {chunk_key}", on_progress, is_error=True)
                 continue
             if parsed.chunk_id != chunk_key:
-                if is_latest:
+                if is_chunk_latest:
                     _emit(
                         f"Warning: chunk_id mismatch for key {chunk_key} (got {parsed.chunk_id!r}); queueing retry.",
                         on_progress,
@@ -2495,25 +2581,29 @@ def collect_batch(
             chunk_session_dir = str(chunk_meta.get("session_dir") or manifest["session_dir"])
             allowed_windows = {int(t["window_idx"]) for t in chunk_meta["targets"]}
             valid_count = 0
+            row_cov: set[int] = set()
             chunk_cov = covered_by_chunk.setdefault(chunk_key, set())
             for ann in parsed.annotations:
                 if ann.window_idx not in allowed_windows:
                     continue
-                # Newest output file always overwrites older outputs (M1)
+                # Newest output file always overwrites older outputs (M1 / F-08)
                 annotations_by_key[(chunk_session_dir, ann.window_idx)] = (chunk_key, ann, job_teacher_model)
+                row_cov.add(ann.window_idx)
                 chunk_cov.add(ann.window_idx)
                 valid_count += 1
 
             if valid_count == 0:
-                if is_latest:
+                if is_chunk_latest:
                     retry_keys_latest.add(chunk_key)
             else:
-                # Re-queue partial chunk responses if any requested target windows are still missing (M1)
+                # Track completeness per chunk's latest attempt as well as union coverage (M1 / F-08)
                 missing_wins = allowed_windows - chunk_cov
-                if missing_wins:
-                    if is_latest:
+                latest_missing = allowed_windows - row_cov
+                if missing_wins or (is_chunk_latest and latest_missing):
+                    if is_chunk_latest:
+                        miss_n = len(missing_wins) if missing_wins else len(latest_missing)
                         _emit(
-                            f"Warning: chunk {chunk_key} missing {len(missing_wins)}/{len(allowed_windows)} "
+                            f"Warning: chunk {chunk_key} missing {miss_n}/{len(allowed_windows)} "
                             f"target window(s); queueing retry.",
                             on_progress,
                             is_error=True,
@@ -2672,7 +2762,7 @@ def collect_batch(
 
     # Allow --cleanup to delete remote files for succeeded collected jobs while protecting retry_list (H-15)
     deleted_remote = 0
-    if cleanup and api is not None:
+    if allow_cloud and cleanup and api is not None:
         jobs_to_clean = [
             j
             for j in (newly_collected if newly_collected else [j for j in remote_jobs if j.get("collected")])
@@ -2687,6 +2777,11 @@ def collect_batch(
                 protected_chunk_ids=set(retry_list),
                 on_progress=on_progress,
             )
+
+    # Mark any local jobs as collected once merged into train_gemma4.jsonl
+    for j in jobs:
+        if j.get("backend") == "local" and not j.get("collected"):
+            j["collected"] = True
 
     _write_json_atomic(state_path, state)
 
@@ -2777,11 +2872,11 @@ def _filter_event_summary_for_targets(
     *,
     window_pad: int = 25,
 ) -> str:
-    """Keep event-summary lines within +/- window_pad of the mini-batch's target windows."""
+    """Keep causal event-summary lines within [min - window_pad, max] of the mini-batch's targets (F-10)."""
     if not event_summary.strip() or not target_windows:
         return event_summary
     lo = min(target_windows) - window_pad
-    hi = max(target_windows) + window_pad
+    hi = max(target_windows)
     kept: list[str] = []
     win_re = re.compile(r"\bw(\d+)(?:-w(\d+))?:")
     for line in event_summary.splitlines():
@@ -2793,7 +2888,7 @@ def _filter_event_summary_for_targets(
         w1 = int(m.group(2)) if m.group(2) else w0
         if w1 >= lo and w0 <= hi:
             kept.append(line)
-    return "\n".join(kept) if kept else event_summary
+    return "\n".join(kept) if kept else "(no notable prior key/pan/scroll events before target window)"
 
 
 def _build_local_chat_payload(
@@ -2811,7 +2906,12 @@ def _build_local_chat_payload(
     game = str(chunk_info.get("game") or manifest["game"])
     tag = str(chunk_info.get("tag") or manifest["tag"])
     video_hz = int(chunk_info.get("video_hz") or manifest.get("video_hz", 5))
-    system_text = build_teacher_system_instruction(game, tag)
+    system_text = build_teacher_system_instruction(
+        game,
+        tag,
+        has_audio=False,
+        has_images=include_images,
+    )
 
     target_indices = [int(t["window_idx"]) for t in targets]
     filtered_summary = _filter_event_summary_for_targets(
@@ -2825,14 +2925,19 @@ def _build_local_chat_payload(
         f"{' | UI' if t.get('has_ui_key') else ''}"
         for t in targets
     ]
+    modality_note = (
+        f"Capture rate: {video_hz} Hz (frames shown are the chronological 4-frame history w-3..w "
+        "immediately preceding each target window; NO audio attached).\n"
+        if include_images
+        else f"Capture rate: {video_hz} Hz (text-only pass; NO images or audio attached).\n"
+    )
     user_text = (
         f"Game: {game} | Tag: {tag} | Chunk: {chunk_info['chunk_id']}\n"
-        f"Capture rate: {video_hz} Hz (frames shown are the chronological 4-frame history w-3..w "
-        "immediately preceding each target window).\n"
+        f"{modality_note}"
         f"Stale DXGI frames in chunk: {chunk_info['stale_count']}.\n\n"
-        "Compressed 30 Hz input events near these targets:\n"
+        "Compressed 30 Hz input events at or before these targets:\n"
         f"{filtered_summary}\n\n"
-        "Annotate every target window_idx below using ONLY visuals/audio at or before its video_time:\n"
+        "Annotate every target window_idx below using ONLY evidence at or before its video_time:\n"
         + "\n".join(target_lines)
     )
 
@@ -2864,6 +2969,7 @@ def _build_local_chat_payload(
     return {
         "model": model,
         "temperature": 0.2,
+        "max_tokens": max(512, 220 * len(targets)),
         "messages": [
             {"role": "system", "content": system_text},
             {"role": "user", "content": user_parts},
@@ -2885,23 +2991,57 @@ def _default_local_post(
     *,
     api_key: str | None = None,
     timeout_s: float = 180.0,
+    cancel_event: threading.Event | None = None,
 ) -> dict[str, Any]:
-    """POST a chat completion request to a local OpenAI-compatible server via httpx."""
+    """POST a chat completion request to a local OpenAI-compatible server via closeable httpx.Client (F-08)."""
     try:
         import httpx
     except ImportError as exc:
         raise RuntimeError("httpx is required for local distillation (pip install httpx).") from exc
 
+    norm_url, insecure_remote_http = validate_endpoint_url(url)
     headers = {"Content-Type": "application/json"}
     key = (api_key or os.environ.get("ECHOSIGHT_LOCAL_API_KEY") or "").strip()
+    if insecure_remote_http and key:
+        raise RuntimeError(
+            f"Blocked insecure remote http:// request with API key to {redact_url(norm_url)} (use https:// or loopback)."
+        )
     if key:
         headers["Authorization"] = f"Bearer {key}"
 
-    resp = httpx.post(url, json=payload, headers=headers, timeout=timeout_s)
+    _check_cancelled(cancel_event)
+    done_event = threading.Event()
+    timeout = httpx.Timeout(connect=10.0, read=float(timeout_s), write=30.0, pool=10.0)
+    with httpx.Client(timeout=timeout) as client:
+        watcher: threading.Thread | None = None
+        if cancel_event is not None:
+
+            def _watch_cancel() -> None:
+                while not done_event.is_set():
+                    if cancel_event.wait(0.05):
+                        try:
+                            client.close()
+                        except Exception:
+                            pass
+                        return
+
+            watcher = threading.Thread(target=_watch_cancel, daemon=True)
+            watcher.start()
+        try:
+            _check_cancelled(cancel_event)
+            resp = client.post(norm_url, json=payload, headers=headers)
+        except Exception:
+            if cancel_event is not None and cancel_event.is_set():
+                raise InterruptedError("Operation cancelled by user.") from None
+            raise
+        finally:
+            done_event.set()
+            if watcher is not None:
+                watcher.join(timeout=0.5)
     resp.raise_for_status()
     data = resp.json()
     if not isinstance(data, dict):
-        raise ValueError(f"Expected JSON object from {url}, got {type(data).__name__}")
+        raise ValueError(f"Expected JSON object from {redact_url(norm_url)}, got {type(data).__name__}")
     return data
 
 
@@ -2943,6 +3083,7 @@ def distill_local(
     only_retry: bool = False,
     max_idle_ratio: float = DEFAULT_MAX_IDLE_RATIO,
     downscale_720p: bool = False,
+    auto_collect: bool = True,
     include_images: bool = True,
     timeout_s: float = 180.0,
     on_progress: ProgressCallback | None = None,
@@ -2964,11 +3105,8 @@ def distill_local(
     if not manifest or not manifest.get("chunks"):
         raise FileNotFoundError(f"Missing or empty {manifest_path}; run 'prepare' first.")
 
-    # Single-player offline safety guardrail applies to local distillation too
-    games_in_manifest = sorted(
-        {str(c.get("game") or manifest.get("game") or "") for c in manifest["chunks"] if c.get("game") or manifest.get("game")}
-    )
-    _enforce_upload_safety_gate(games_in_manifest)
+    # Single-player offline safety guardrail applies to local distillation too (F-03)
+    _enforce_upload_safety_gate(_collect_manifest_game_tokens(manifest))
 
     chunks: list[dict[str, Any]] = list(manifest["chunks"])
     if only_retry:
@@ -2978,24 +3116,36 @@ def distill_local(
         retry_keys = {ln.strip() for ln in retry_path.read_text(encoding="utf-8").splitlines() if ln.strip()}
         chunks = [c for c in chunks if c["chunk_id"] in retry_keys]
     if max_chunks is not None:
-        chunks = chunks[: max(0, max_chunks)]
+        if max_chunks <= 0:
+            raise ValueError("--max-chunks must be a positive integer.")
+        chunks = chunks[:max_chunks]
     if not chunks:
         raise RuntimeError("No chunks selected for local distillation.")
 
-    endpoint = base_url.rstrip("/")
-    if not endpoint.endswith("/chat/completions"):
-        endpoint = f"{endpoint}/chat/completions"
+    norm_base, insecure_remote_http = validate_endpoint_url(base_url)
+    effective_key = (api_key or os.environ.get("ECHOSIGHT_LOCAL_API_KEY") or "").strip()
+    if insecure_remote_http and effective_key:
+        raise RuntimeError(
+            f"Blocked insecure remote http:// request with API key to {redact_url(norm_base)} "
+            "(use https:// or a loopback endpoint)."
+        )
+    parsed_base = urlsplit(norm_base)
+    ep_path = parsed_base.path.rstrip("/")
+    if not ep_path.endswith("/chat/completions"):
+        ep_path = f"{ep_path}/chat/completions"
+    endpoint = urlunsplit((parsed_base.scheme, parsed_base.netloc, ep_path, parsed_base.query, ""))
+    sanitized_endpoint = redact_url(endpoint)
 
     post_fn = http_post or _default_local_post
-    teacher_label = model if "/" in model else f"local/{model}"
-    run_id = dt.datetime.now(dt.UTC).strftime("%Y%m%dT%H%M%SZ")
+    teacher_label = model if model.startswith("local/") else f"local/{model}"
+    run_id = f"{dt.datetime.now(dt.UTC).strftime('%Y%m%dT%H%M%S_%fZ')}_{uuid.uuid4().hex[:6]}"
     job_name = f"local/{_sanitize_filename(model)}_{run_id}"
     out_filename = f"batch_output_{_sanitize_filename(job_name)}.jsonl"
     out_path = work_dir / out_filename
 
     _emit(
         f"Starting local distillation: {len(chunks)} chunk(s), batch_size={batch_size}, "
-        f"model={teacher_label} -> {endpoint}",
+        f"model={teacher_label} -> {sanitized_endpoint}",
         on_progress,
     )
 
@@ -3014,7 +3164,7 @@ def distill_local(
         tick_by_window = session_ticks_cache[sdir_str]
 
         targets = list(chunk.get("targets", []))
-        chunk_annotations: list[dict[str, Any]] = []
+        chunk_annotations_by_win: dict[int, dict[str, Any]] = {}
         chunk_usage: dict[str, int] = {
             "promptTokenCount": 0,
             "candidatesTokenCount": 0,
@@ -3034,8 +3184,29 @@ def distill_local(
                 tick_by_window=tick_by_window,
                 include_images=include_images,
             )
+            if include_images:
+                img_count = sum(
+                    1
+                    for part in payload["messages"][1]["content"]
+                    if isinstance(part, dict) and part.get("type") == "image_url"
+                )
+                if img_count > 8:
+                    _emit(
+                        f"Warning: {chunk_id} mini-batch sends {img_count} images (consider lowering --batch-size "
+                        "to avoid context overflow on local servers).",
+                        on_progress,
+                    )
             try:
-                raw_resp = post_fn(endpoint, payload, api_key=api_key, timeout_s=timeout_s)
+                if http_post is None:
+                    raw_resp = _default_local_post(
+                        endpoint,
+                        payload,
+                        api_key=api_key,
+                        timeout_s=timeout_s,
+                        cancel_event=cancel_event,
+                    )
+                else:
+                    raw_resp = post_fn(endpoint, payload, api_key=api_key, timeout_s=timeout_s)
                 text_out, sub_usage = _extract_openai_chat_text(raw_resp)
                 for uk, uv in sub_usage.items():
                     chunk_usage[uk] = chunk_usage.get(uk, 0) + uv
@@ -3047,11 +3218,15 @@ def distill_local(
                 allowed = {int(t["window_idx"]) for t in sub_targets}
                 for ann in parsed.annotations:
                     if ann.window_idx in allowed:
-                        chunk_annotations.append(ann.model_dump())
+                        chunk_annotations_by_win[ann.window_idx] = ann.model_dump()
+            except InterruptedError:
+                raise
             except Exception as exc:
-                chunk_err = f"mini-batch {b_start}..{b_start + len(sub_targets) - 1}: {exc}"
+                safe_exc = _sanitize_error_text(exc, secret=effective_key)
+                chunk_err = f"mini-batch {b_start}..{b_start + len(sub_targets) - 1}: {safe_exc}"
                 _emit(f"Warning: local distill {chunk_id} failed ({chunk_err})", on_progress, is_error=True)
 
+        chunk_annotations = [chunk_annotations_by_win[k] for k in sorted(chunk_annotations_by_win)]
         if chunk_annotations:
             merged_payload = {"chunk_id": chunk_id, "annotations": chunk_annotations}
             output_lines.append(
@@ -3075,6 +3250,8 @@ def distill_local(
             )
             failed_chunks += 1
 
+        # Incremental atomic flush per chunk so cancellation/crash keeps completed outputs (F-08)
+        _write_text_atomic(out_path, "\n".join(output_lines) + "\n")
         _emit(
             f"Local distill [{idx}/{len(chunks)}] {chunk_id}: {len(chunk_annotations)}/{len(targets)} target(s).",
             on_progress,
@@ -3084,13 +3261,15 @@ def distill_local(
 
     state_path = work_dir / "batch_state.json"
     state: dict[str, Any] = _load_json(state_path, default={}) or {}
+    manifest_fp = manifest.get("session_fingerprint")
+    if manifest_fp and state.get("session_fingerprint") and state.get("session_fingerprint") != manifest_fp:
+        state = {}
+    if manifest_fp:
+        state["session_fingerprint"] = manifest_fp
     jobs: list[dict[str, Any]] = list(state.get("jobs", []))
     chunk_ids = [str(c["chunk_id"]) for c in chunks]
-    parsed_ep = urlsplit(endpoint)
-    safe_netloc = parsed_ep.hostname or ""
-    if parsed_ep.port:
-        safe_netloc = f"{safe_netloc}:{parsed_ep.port}"
-    sanitized_endpoint = urlunsplit((parsed_ep.scheme, safe_netloc, parsed_ep.path, "", "")) if safe_netloc else endpoint
+    now_iso = _utc_now_iso()
+    job_state = "JOB_STATE_SUCCEEDED" if succeeded_chunks > 0 else "JOB_STATE_FAILED"
 
     jobs.append(
         {
@@ -3099,24 +3278,43 @@ def distill_local(
             "base_url": sanitized_endpoint,
             "model": teacher_label,
             "chunk_ids": chunk_ids,
-            "state": "JOB_STATE_SUCCEEDED" if succeeded_chunks > 0 else "JOB_STATE_FAILED",
+            "state": job_state,
             "output_file": out_filename,
-            "collected": True,
-            "created_utc": _utc_now_iso(),
+            "collected": bool(auto_collect),
+            "created_utc": now_iso,
+            "completed_utc": now_iso,
         }
     )
     submitted_set = set(state.get("submitted_chunks", []))
     submitted_set.update(chunk_ids)
     state["jobs"] = jobs
     state["job_name"] = job_name
+    state["last_state"] = job_state
     state["submitted_chunks"] = sorted(submitted_set)
-    state["updated_utc"] = _utc_now_iso()
+    state["updated_utc"] = now_iso
     _write_json_atomic(state_path, state)
+
+    if not auto_collect:
+        _emit(
+            f"Local batch complete ({succeeded_chunks}/{len(chunks)} chunk(s) ok); "
+            "auto-collect is OFF — run 'collect' to merge and export train_gemma4.jsonl.",
+            on_progress,
+        )
+        return {
+            "status": "ready_to_collect" if succeeded_chunks > 0 else "failed",
+            "backend": "local",
+            "teacher_model": teacher_label,
+            "local_chunks_ok": succeeded_chunks,
+            "local_chunks_failed": failed_chunks,
+            "rows_exported": 0,
+            "output_file": str(out_path),
+        }
 
     result = collect_batch(
         work_dir,
         poll=False,
         cleanup=False,
+        allow_cloud=False,
         downscale_720p=downscale_720p,
         max_idle_ratio=max_idle_ratio,
         on_progress=on_progress,
@@ -3229,6 +3427,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Downscale referenced target+history frames to 1280x720 into <work_dir>/frames_720p/.",
     )
     p_loc.add_argument(
+        "--no-auto-collect",
+        action="store_true",
+        help="Write local batch output without automatically exporting train_gemma4.jsonl (collect manually later).",
+    )
+    p_loc.add_argument(
         "--max-idle-ratio",
         type=float,
         default=DEFAULT_MAX_IDLE_RATIO,
@@ -3297,6 +3500,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 only_retry=args.retry,
                 max_idle_ratio=args.max_idle_ratio,
                 downscale_720p=args.downscale_720p,
+                auto_collect=not args.no_auto_collect,
                 include_images=not args.no_images,
                 timeout_s=args.timeout,
             )

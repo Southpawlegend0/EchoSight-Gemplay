@@ -23,6 +23,7 @@ from echosight.config import (
     CAPTURE_RESOLUTION_PRESETS,
     DEFAULT_AUDIO_DEVICE,
     HubSettings,
+    redact_url,
     safe_disk_usage_gb,
     validate_endpoint_url,
 )
@@ -241,7 +242,7 @@ class SetupWizard(ctk.CTkToplevel):
         checks = [
             (f"Windows Display Scaling: {scaling}%", scaling == 100, "Recommended: 100%"),
             (f"Enhance Pointer Precision: {'ON' if epp else 'OFF'}", not epp, "Must be OFF for 1:1 mouse replay"),
-            (disk_title, disk_ok, "1440p 5 Hz uses ~3–5 GB/hr"),
+            (disk_title, disk_ok, "1440p 5 Hz uses ~10–14 GB/hr"),
         ]
         card = ctk.CTkFrame(pad, fg_color=t.bg_well, corner_radius=8)
         card.pack(fill="x", pady=(0, 14))
@@ -491,9 +492,12 @@ class SetupWizard(ctk.CTkToplevel):
             if is_local:
                 api_key = os.environ.get("ECHOSIGHT_LOCAL_API_KEY", "").strip()
             else:
-                env_name = (self._settings.api_key_env_var or "ECHOSIGHT_API_KEY").strip()
-                api_key = os.environ.get(env_name, "").strip()
-                if not api_key and env_name == "OPENAI_API_KEY":
+                env_name = (self._settings.api_key_env_var or "").strip()
+                if env_name.upper() == "ECHOSIGHT_LOCAL_API_KEY":
+                    env_name = ""
+                if env_name:
+                    api_key = os.environ.get(env_name, "").strip()
+                if not api_key and (not env_name or env_name == "OPENAI_API_KEY"):
                     api_key = os.environ.get("OPENAI_API_KEY", "").strip()
 
         try:
@@ -574,9 +578,9 @@ class SetupWizard(ctk.CTkToplevel):
         s.provider_mode = self.provider_mode_var.get()
         local_url = self.local_url_var.get().strip() or s.local_endpoint_url
         api_url = self.api_url_var.get().strip() or s.api_base_url
-        active_url = local_url if s.provider_mode == "local" else api_url
         try:
-            validate_endpoint_url(active_url)
+            local_norm, _ = validate_endpoint_url(local_url)
+            api_norm, _ = validate_endpoint_url(api_url)
         except ValueError as exc:
             if hasattr(self, "ping_status") and self.ping_status.winfo_exists():
                 self.ping_status.configure(text=str(exc)[:70], text_color=self._theme.danger)
@@ -585,10 +589,10 @@ class SetupWizard(ctk.CTkToplevel):
 
                 messagebox.showerror("Invalid Endpoint URL", str(exc))
             return
-        s.local_endpoint_url = local_url
+        s.local_endpoint_url = redact_url(local_norm).rstrip("/")
         s.local_model_name = self.local_model_var.get().strip() or s.local_model_name
         s.local_api_key = self.local_key_var.get().strip()
-        s.api_base_url = api_url
+        s.api_base_url = redact_url(api_norm).rstrip("/")
         s.api_model_name = self.api_model_var.get().strip() or s.api_model_name
         s.api_key = self.api_key_var.get().strip()
         s.store_api_key_in_config = bool(self.store_key_var.get())

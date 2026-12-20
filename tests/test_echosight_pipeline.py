@@ -814,11 +814,20 @@ def test_p0_3_path_traversal_and_safety_gate_block_uploads(tmp_path: Path, monke
             out_mp4=tmp_path / "out.mp4",
         )
 
-    # 2. Protected game blocked before any upload
+    # 2. Protected game blocked at prepare AND submit before any upload (P0-3 / F-03)
     bad_session = _make_session(tmp_path / "bad_game", num_windows=6, game="ARC Raiders", click_indices={2})
     work_bad = tmp_path / "work_bad"
     monkeypatch.setattr(ep, "mux_chunk_mp4", lambda **kw: kw["out_mp4"].write_bytes(b"fake"))
-    ep.prepare_session(bad_session, work_bad, ffmpeg_bin="ffmpeg")
+    with pytest.raises(RuntimeError, match="Safety Guard blocked cloud upload"):
+        ep.prepare_session(bad_session, work_bad, ffmpeg_bin="ffmpeg")
+
+    # Even if a tampered manifest already exists on disk, submit_batch still blocks before upload
+    ep.prepare_session(session_dir, work_bad, ffmpeg_bin="ffmpeg")
+    bad_manifest_path = work_bad / "chunks_manifest.json"
+    bad_manifest = json.loads(bad_manifest_path.read_text(encoding="utf-8"))
+    bad_manifest["game"] = "ARC Raiders"
+    bad_manifest["chunks"][0]["game"] = "ARC Raiders"
+    bad_manifest_path.write_text(json.dumps(bad_manifest), encoding="utf-8")
     fake_client = SimpleNamespace(files=_FakeFilesAPI(), batches=_FakeBatchesAPI())
     with pytest.raises(RuntimeError, match="Safety Guard blocked cloud upload"):
         ep.submit_batch(work_bad, client=fake_client)
@@ -1204,3 +1213,507 @@ def test_distill_local_openai_compatible_batching(tmp_path: Path, monkeypatch: p
     assert rows[0]["meta"]["ui_mode"] == "build_mode"
     assert rows[0]["meta"]["needs_thought"] is True
     assert rows[0]["assistant"].startswith("<|channel>thought\nFoundation snapped green; placing it now.\n<channel|>")
+
+
+def test_distill_local_manual_collect_and_separate_dpapi_keys(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """auto_collect=False stages local batch as ready_to_collect until collect_batch runs; keys stay separate & DPAPI-protected."""
+    from echosight.config import DPAPI_PREFIX, ConfigStore, HubSettings
+
+    # 1. Separate DPAPI key storage check (never plaintext on disk)
+    cfg_path = tmp_path / "echosight_config.json"
+    store = ConfigStore(path=cfg_path)
+    s = HubSettings(
+        store_api_key_in_config=True,
+        gemini_api_key="cloud-gemini-secret-xyz",
+        distill_local_api_key="local-distill-token-abc",
+        distill_backend_mode="local",
+        distill_local_auto_collect=False,
+    )
+    store.save(s)
+    raw_disk = cfg_path.read_text(encoding="utf-8")
+    assert "cloud-gemini-secret-xyz" not in raw_disk
+    assert "local-distill-token-abc" not in raw_disk
+    disk_json = json.loads(raw_disk)
+    assert disk_json["gemini_api_key"].startswith(DPAPI_PREFIX)
+    assert disk_json["distill_local_api_key"].startswith(DPAPI_PREFIX)
+    loaded = store.load()
+    assert loaded.gemini_api_key == "cloud-gemini-secret-xyz"
+    assert loaded.distill_local_api_key == "local-distill-token-abc"
+    assert loaded.distill_backend_mode == "local"
+    assert loaded.distill_local_auto_collect is False
+
+    # 2. Local batch with auto_collect=False -> ready_to_collect -> manual collect_batch exports rows
+    session_dir = _make_session(tmp_path / "raw", num_windows=20, click_indices={5})
+    _write_real_jpegs(session_dir, 21)
+    work_dir = tmp_path / "work_manual"
+    monkeypatch.setattr(ep, "mux_chunk_mp4", lambda **kw: kw["out_mp4"].write_bytes(b"fake"))
+    manifest = ep.prepare_session(session_dir, work_dir, max_targets=1, ffmpeg_bin="ffmpeg")
+    c0 = manifest["chunks"][0]
+    w0 = c0["targets"][0]["window_idx"]
+
+    def _fake_post(url: str, payload: dict[str, object], *, api_key: str | None = None, timeout_s: float = 180.0) -> dict[str, object]:
+        del url, payload, api_key, timeout_s
+        body = {
+            "chunk_id": c0["chunk_id"],
+            "annotations": [
+                {
+                    "window_idx": w0,
+                    "ui_mode": "gameplay",
+                    "event_type": "world_interact",
+                    "audio_cue": False,
+                    "needs_thought": True,
+                    "thought": "Interacting with crate ahead.",
+                }
+            ],
+        }
+        return {"choices": [{"message": {"content": json.dumps(body)}}]}
+
+    res_stage = ep.distill_local(work_dir, auto_collect=False, max_idle_ratio=1.0, http_post=_fake_post)
+    assert res_stage["status"] == "ready_to_collect"
+    assert res_stage["rows_exported"] == 0
+    assert not (work_dir / "train_gemma4.jsonl").exists()
+
+    res_col = ep.collect_batch(work_dir, poll=False, cleanup=False, max_idle_ratio=1.0)
+    assert res_col["status"] == "succeeded"
+    assert res_col["rows_exported"] == 1
+    assert (work_dir / "train_gemma4.jsonl").exists()
+
+
+def test_f01_local_mode_blocks_cloud_client_init_in_collect_and_submit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F-01: allow_cloud=False and distill_local(auto_collect=True) never initialize Gemini client."""
+    session_dir = _make_session(tmp_path / "raw", num_windows=20, click_indices={5})
+    _write_real_jpegs(session_dir, 21)
+    work_dir = tmp_path / "work_hybrid_local"
+    monkeypatch.setattr(ep, "mux_chunk_mp4", lambda **kw: kw["out_mp4"].write_bytes(b"fake"))
+    manifest = ep.prepare_session(session_dir, work_dir, max_targets=1, ffmpeg_bin="ffmpeg")
+    c0 = manifest["chunks"][0]
+    w0 = c0["targets"][0]["window_idx"]
+
+    # Seed an uncollected remote Gemini job in batch_state.json
+    (work_dir / "batch_state.json").write_text(
+        json.dumps(
+            {
+                "session_fingerprint": manifest["session_fingerprint"],
+                "job_name": "batches/remote-pending-1",
+                "last_state": "JOB_STATE_PENDING",
+                "submitted_chunks": [c0["chunk_id"]],
+                "jobs": [
+                    {
+                        "job_name": "batches/remote-pending-1",
+                        "chunk_ids": [c0["chunk_id"]],
+                        "state": "JOB_STATE_PENDING",
+                        "collected": False,
+                        "created_utc": "2026-12-20T00:00:00+00:00",
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    def _boom_client(*args: object, **kwargs: object) -> None:
+        raise AssertionError(f"Gemini client must NEVER be initialized in Local mode! ({args}, {kwargs})")
+
+    monkeypatch.setattr(ep, "_make_genai_client", _boom_client)
+
+    with pytest.raises(RuntimeError, match="allow_cloud=False"):
+        ep.submit_batch(work_dir, allow_cloud=False)
+
+    def _fake_post(url: str, payload: dict[str, object], *, api_key: str | None = None, timeout_s: float = 180.0) -> dict[str, object]:
+        del url, payload, api_key, timeout_s
+        body = {
+            "chunk_id": c0["chunk_id"],
+            "annotations": [
+                {
+                    "window_idx": w0,
+                    "ui_mode": "gameplay",
+                    "event_type": "world_interact",
+                    "audio_cue": False,
+                    "needs_thought": True,
+                    "thought": "Opening the crate right ahead.",
+                }
+            ],
+        }
+        return {"choices": [{"message": {"content": json.dumps(body)}}]}
+
+    res = ep.distill_local(work_dir, auto_collect=True, max_idle_ratio=1.0, http_post=_fake_post)
+    assert res["status"] == "succeeded"
+    assert res["rows_exported"] == 1
+
+    # Also verify terminal remote job is not re-polled even when allow_cloud=True
+    state = json.loads((work_dir / "batch_state.json").read_text(encoding="utf-8"))
+    state["jobs"][0]["state"] = "JOB_STATE_SUCCEEDED"
+    state["jobs"][0]["collected"] = True
+    (work_dir / "batch_state.json").write_text(json.dumps(state), encoding="utf-8")
+    res_terminal = ep.collect_batch(work_dir, allow_cloud=True, poll=False, cleanup=False, max_idle_ratio=1.0)
+    assert res_terminal["status"] == "succeeded"
+
+
+def test_f02_local_url_validation_ipv6_redaction_and_error_sanitization(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F-02: Block insecure remote HTTP with key, bracket IPv6 URLs, and redact secrets from errors/artifacts."""
+    from echosight.config import redact_url
+
+    assert redact_url("http://user:pw@127.0.0.1:8080/v1?token=SUPERSECRET#frag") == "http://127.0.0.1:8080/v1"
+    assert redact_url("http://user:pw@[::1]:8080/v1?token=SECRET") == "http://[::1]:8080/v1"
+    assert redact_url("user:pw@host/v1") == "<invalid-url>"
+
+    session_dir = _make_session(tmp_path / "raw", num_windows=12, click_indices={4})
+    _write_real_jpegs(session_dir, 13)
+    work_dir = tmp_path / "work_sec"
+    monkeypatch.setattr(ep, "mux_chunk_mp4", lambda **kw: kw["out_mp4"].write_bytes(b"fake"))
+    ep.prepare_session(session_dir, work_dir, max_targets=1, ffmpeg_bin="ffmpeg")
+
+    # Insecure non-loopback http:// with API key must be blocked in both distill_local and _default_local_post
+    with pytest.raises(RuntimeError, match="insecure remote http"):
+        ep.distill_local(
+            work_dir,
+            base_url="http://remote.example.com:8080/v1",
+            api_key="tok-secret-1234",
+            auto_collect=False,
+        )
+    with pytest.raises(RuntimeError, match="insecure remote http"):
+        ep._default_local_post(
+            "http://remote.example.com:8080/v1/chat/completions",
+            {},
+            api_key="tok-secret-1234",
+        )
+
+    # Error messages and progress logs must redact Bearer tokens, keys, and query-bearing URLs
+    emitted: list[str] = []
+
+    def _failing_post(url: str, payload: dict[str, object], *, api_key: str | None = None, timeout_s: float = 180.0) -> dict[str, object]:
+        del url, payload, api_key, timeout_s
+        raise RuntimeError(
+            "POST http://user:pw@[::1]:8080/v1/chat/completions?api_key=MYSECRETKEY "
+            "failed with Bearer MYBEARERTOK"
+        )
+
+    res = ep.distill_local(
+        work_dir,
+        base_url="http://user:pw@[::1]:8080/v1?token=URLSECRET",
+        model="org/gemma-4-12b",
+        api_key="MYSECRETKEY",
+        auto_collect=False,
+        on_progress=emitted.append,
+        http_post=_failing_post,
+    )
+    assert res["status"] == "failed"
+    joined_logs = "\n".join(emitted)
+    for forbidden in ("user:pw", "MYSECRETKEY", "MYBEARERTOK", "URLSECRET"):
+        assert forbidden not in joined_logs
+    state = json.loads((work_dir / "batch_state.json").read_text(encoding="utf-8"))
+    assert state["jobs"][-1]["base_url"] == "http://[::1]:8080/v1/chat/completions"
+    assert state["jobs"][-1]["model"] == "local/org/gemma-4-12b"
+    assert state["last_state"] == "JOB_STATE_FAILED"
+    out_text = Path(res["output_file"]).read_text(encoding="utf-8")
+    for forbidden in ("user:pw", "MYSECRETKEY", "MYBEARERTOK", "URLSECRET"):
+        assert forbidden not in out_text
+
+
+def test_f03_f05_f06_f08_f10_f12_local_safety_prompts_and_edge_cases(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F-03/F-05/F-06/F-08/F-10/F-12: Slug safety check, no-audio prompt, max_tokens, causal summary, unique run_id."""
+    session_dir = _make_session(tmp_path / "raw", num_windows=20, click_indices={5, 12})
+    _write_real_jpegs(session_dir, 21)
+    work_dir = tmp_path / "work_edges"
+    monkeypatch.setattr(ep, "mux_chunk_mp4", lambda **kw: kw["out_mp4"].write_bytes(b"fake"))
+    manifest = ep.prepare_session(session_dir, work_dir, max_targets=2, ffmpeg_bin="ffmpeg")
+    c0 = manifest["chunks"][0]
+
+    # F-03: Tampered game_slug must still be blocked by distill_local
+    tampered = json.loads((work_dir / "chunks_manifest.json").read_text(encoding="utf-8"))
+    tampered["game"] = "safe_game"
+    tampered["game_slug"] = "helldivers2"
+    tampered["chunks"][0]["game"] = "safe_game"
+    tampered["chunks"][0]["game_slug"] = "helldivers2"
+    tampered_path = tmp_path / "work_tampered"
+    tampered_path.mkdir()
+    (tampered_path / "chunks_manifest.json").write_text(json.dumps(tampered), encoding="utf-8")
+    def _never_post(*args: object, **kwargs: object) -> dict[str, object]:
+        raise AssertionError(f"http_post must not be called when blocked ({args}, {kwargs})")
+
+    with pytest.raises(RuntimeError, match="Safety Guard blocked cloud upload"):
+        ep.distill_local(tampered_path, auto_collect=False, http_post=_never_post)
+
+    # F-12: max_chunks <= 0 raises ValueError
+    with pytest.raises(ValueError, match="positive integer"):
+        ep.distill_local(work_dir, max_chunks=0, auto_collect=False)
+
+    # F-05: Local prompt explicitly forbids hallucinated audio cues and supports text-only mode
+    sys_no_audio = ep.build_teacher_system_instruction("Palworld", "building", has_audio=False, has_images=True)
+    assert "NO audio track is attached" in sys_no_audio
+    assert "audio_cue: false" in sys_no_audio
+    sys_text_only = ep.build_teacher_system_instruction("Palworld", "building", has_audio=False, has_images=False)
+    assert "text-only, NO audio or images attached" in sys_text_only
+
+    # F-10: Event summary filter must NOT include future windows past max(target_windows)
+    sample_summary = "[00:00.2] w2: press:W\n[00:01.0] w5: press:E\n[00:02.0] w10: press:LMB\n[00:04.0] w20: press:R"
+    filtered = ep._filter_event_summary_for_targets(sample_summary, [5])
+    assert "w2:" in filtered
+    assert "w5:" in filtered
+    assert "w10:" not in filtered
+    assert "w20:" not in filtered
+
+    # F-06: Local payload includes max_tokens & uses no-audio instruction
+    ticks = {t.window_idx: t for t in ep.load_ticks(session_dir)}
+    payload = ep._build_local_chat_payload(
+        chunk_info=c0,
+        manifest=manifest,
+        targets=c0["targets"],
+        model="gemma-4-12b-unified",
+        session_dir=session_dir,
+        tick_by_window=ticks,
+        include_images=True,
+    )
+    assert payload["max_tokens"] >= 512
+    assert "NO audio track is attached" in payload["messages"][0]["content"]
+
+    # F-08 + F-12: Two runs in same second yield unique job_name/output_file and dedup window_idx
+    w0 = c0["targets"][0]["window_idx"]
+
+    def _dup_post(url: str, p: dict[str, object], *, api_key: str | None = None, timeout_s: float = 180.0) -> dict[str, object]:
+        del url, p, api_key, timeout_s
+        body = {
+            "chunk_id": c0["chunk_id"],
+            "annotations": [
+                {
+                    "window_idx": w0,
+                    "ui_mode": "gameplay",
+                    "event_type": "world_interact",
+                    "audio_cue": False,
+                    "needs_thought": True,
+                    "thought": "First pass.",
+                },
+                {
+                    "window_idx": w0,
+                    "ui_mode": "gameplay",
+                    "event_type": "world_loot",
+                    "audio_cue": False,
+                    "needs_thought": True,
+                    "thought": "Second pass wins.",
+                },
+            ],
+        }
+        return {"choices": [{"message": {"content": json.dumps(body)}}]}
+
+    r1 = ep.distill_local(work_dir, batch_size=2, auto_collect=False, http_post=_dup_post)
+    r2 = ep.distill_local(work_dir, batch_size=2, auto_collect=False, http_post=_dup_post)
+    assert r1["output_file"] != r2["output_file"]
+    lines = [json.loads(ln) for ln in Path(r2["output_file"]).read_text(encoding="utf-8").splitlines() if ln.strip()]
+    anns = json.loads(lines[0]["response"]["candidates"][0]["content"]["parts"][0]["text"])["annotations"]
+    assert len(anns) == 1
+    assert anns[0]["event_type"] == "world_loot"
+
+
+def test_f04_distill_tab_badge_state_machine() -> None:
+    """F-04: compute_batch_badge_state never shows green READY on failed local jobs and flags partial/failed runs."""
+    from echosight.hub.tabs.distill_tab import compute_batch_badge_state
+
+    assert compute_batch_badge_state(None)[0] == "Batch: Idle"
+
+    failed_local = {
+        "last_state": "JOB_STATE_FAILED",
+        "jobs": [{"backend": "local", "state": "JOB_STATE_FAILED", "collected": False}],
+    }
+    lbl, fg, _ = compute_batch_badge_state(failed_local, exported_rows=0)
+    assert "FAILED" in lbl
+    assert fg == "#4c1515"
+
+    ready_local = {
+        "last_state": "JOB_STATE_SUCCEEDED",
+        "jobs": [{"backend": "local", "state": "JOB_STATE_SUCCEEDED", "collected": False}],
+    }
+    assert compute_batch_badge_state(ready_local)[0] == "LOCAL DONE — READY TO COLLECT"
+
+    failed_cloud_with_old_rows = {
+        "last_state": "JOB_STATE_FAILED",
+        "jobs": [
+            {"backend": "local", "state": "JOB_STATE_SUCCEEDED", "collected": True},
+            {"job_name": "batches/x", "state": "JOB_STATE_FAILED", "collected": True},
+        ],
+    }
+    assert "JOB_STATE_FAILED" in compute_batch_badge_state(failed_cloud_with_old_rows, exported_rows=10)[0]
+
+    partial_ok = {
+        "last_state": "JOB_STATE_SUCCEEDED",
+        "jobs": [{"backend": "local", "state": "JOB_STATE_SUCCEEDED", "collected": True}],
+    }
+    assert "PARTIAL — 10 ROWS (2 RETRY)" == compute_batch_badge_state(partial_ok, exported_rows=10, retry_count=2)[0]
+    assert "BATCH DONE — 10 ROWS COLLECTED" == compute_batch_badge_state(partial_ok, exported_rows=10, retry_count=0)[0]
+
+
+def test_f07_config_store_partial_dpapi_failure_preserves_blobs_and_env_isolation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F-07/F-14: Failed save does not drop preserved blobs; legacy warning matches opt-in flag; cloud ignores local env."""
+    import echosight.config as cfg_mod
+
+    cfg_path = tmp_path / "echosight_config.json"
+    cfg_path.write_text(
+        json.dumps(
+            {
+                "store_api_key_in_config": False,
+                "api_key": "legacy-plain",
+            }
+        ),
+        encoding="utf-8",
+    )
+    store = cfg_mod.ConfigStore(path=cfg_path)
+    _ = store.load()
+    assert store.last_load_warning is not None
+    assert "will clear it from disk" in store.last_load_warning
+
+    # Simulate two unreadable DPAPI blobs where replacing field 2 fails DPAPI encryption
+    store._preserved_encrypted = {"api_key": "dpapi:blob1", "gemini_api_key": "dpapi:blob2"}
+
+    def _flaky_protect(plain: str) -> str:
+        if plain == "new-gem":
+            raise RuntimeError("DPAPI boom")
+        return f"dpapi:enc:{plain}"
+
+    monkeypatch.setattr(cfg_mod, "protect_secret", _flaky_protect)
+    s = cfg_mod.HubSettings(store_api_key_in_config=True, api_key="new-api", gemini_api_key="new-gem")
+    with pytest.raises(RuntimeError, match="DPAPI boom"):
+        store.save(s)
+    assert store._preserved_encrypted == {"api_key": "dpapi:blob1", "gemini_api_key": "dpapi:blob2"}
+
+    # Cloud provider must ignore ECHOSIGHT_LOCAL_API_KEY even if set as api_key_env_var
+    monkeypatch.setenv("ECHOSIGHT_LOCAL_API_KEY", "local-only-secret")
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    cloud = cfg_mod.HubSettings(
+        provider_mode="openai_compatible",
+        api_key="",
+        api_key_env_var="ECHOSIGHT_LOCAL_API_KEY",
+    )
+    _url, _model, resolved_key = cloud.resolve_active_endpoint()
+    assert resolved_key == ""
+
+
+def test_f06_response_schema_omits_minlength_while_pydantic_rejects_blank() -> None:
+    """F-06: RESPONSE_JSON_SCHEMA omits minLength for GBNF compat while Pydantic still rejects blank fields."""
+    from pydantic import ValidationError
+
+    from echosight.distillation import RESPONSE_JSON_SCHEMA, TargetAnnotation
+
+    assert "minLength" not in json.dumps(RESPONSE_JSON_SCHEMA)
+    with pytest.raises(ValidationError):
+        TargetAnnotation(
+            window_idx=1,
+            ui_mode="gameplay",
+            event_type="combat_aim",
+            audio_cue=False,
+            needs_thought=True,
+            thought="   ",
+        )
+
+
+def test_f08_default_local_post_cancels_midflight(monkeypatch: pytest.MonkeyPatch) -> None:
+    """F-08: Setting cancel_event closes the active httpx.Client and raises InterruptedError."""
+    import threading
+
+    import httpx
+
+    from echosight.distillation import _default_local_post
+
+    cancel_event = threading.Event()
+    closed = threading.Event()
+    entered_post = threading.Event()
+
+    class _BlockingClient:
+        def __init__(self, **_kwargs: object) -> None:
+            pass
+
+        def __enter__(self) -> _BlockingClient:
+            return self
+
+        def __exit__(self, *_args: object) -> None:
+            self.close()
+
+        def close(self) -> None:
+            closed.set()
+
+        def post(self, *_args: object, **_kwargs: object) -> object:
+            entered_post.set()
+            assert closed.wait(timeout=2.0), "client.close() was not called on cancel"
+            raise httpx.ReadError("connection closed by cancel")
+
+    monkeypatch.setattr(httpx, "Client", _BlockingClient)
+
+    def _trigger_cancel() -> None:
+        if entered_post.wait(timeout=2.0):
+            cancel_event.set()
+
+    t = threading.Thread(target=_trigger_cancel, daemon=True)
+    t.start()
+    try:
+        with pytest.raises(InterruptedError, match="cancelled"):
+            _default_local_post(
+                "http://127.0.0.1:8080/v1/chat/completions",
+                {"model": "test"},
+                cancel_event=cancel_event,
+            )
+    finally:
+        t.join(timeout=2.0)
+    assert closed.is_set()
+
+
+def test_f13_format_session_cleans_orphan_history_only_jpeg_on_rejected_target(tmp_path: Path) -> None:
+    """F-13: Stale history-only JPEG is removed if its annotated target is rejected for action_token mismatch."""
+    import cv2
+    import numpy as np
+
+    from echosight.format_dataset import format_session
+
+    sdir = tmp_path / "raw_session"
+    frames_dir = sdir / "frames"
+    frames_dir.mkdir(parents=True)
+    img = np.zeros((90, 160, 3), dtype=np.uint8)
+    for idx in range(3):
+        cv2.imwrite(str(frames_dir / f"{idx:06d}.jpg"), img)
+
+    (sdir / "session_meta.json").write_text(
+        json.dumps({"game": "TestGame", "tag": "gameplay", "audio_sample_rate": 16000}),
+        encoding="utf-8",
+    )
+    # Window 0 = normal, Window 1 = stale DXGI (same dxgi_frame_ts as 0, history-only), Window 2 = annotated target
+    rows = [
+        {"window_idx": 0, "dxgi_frame_ts": 100.0, "frame_rel": "frames/000000.jpg", "action_token": "A0"},
+        {"window_idx": 1, "dxgi_frame_ts": 100.0, "frame_rel": "frames/000001.jpg", "action_token": "A1"},
+        {"window_idx": 2, "dxgi_frame_ts": 101.0, "frame_rel": "frames/000002.jpg", "action_token": "A2_ACTUAL"},
+    ]
+    (sdir / "ticks.jsonl").write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+
+    out_root = tmp_path / "formatted"
+    annotations = {
+        2: {
+            "thought": "Test thought.",
+            "ui_mode": "gameplay",
+            "event_type": "combat_aim",
+            "event_category": "combat",
+            "audio_cue": False,
+            "needs_thought": True,
+            "teacher_model": "local/test",
+            "chunk_id": "chunk_000",
+            "expected_action_token": "A2_DIFFERENT",
+        }
+    }
+    recs = format_session(
+        session_dir=sdir,
+        out_root=out_root,
+        target_width=160,
+        target_height=90,
+        skip_stale_dxgi=True,
+        annotations_by_window=annotations,
+        distill_only=False,
+    )
+    assert [r["window_idx"] for r in recs] == [0, 2]
+    assert recs[1]["has_thought"] is False
+    out_frames = (out_root / recs[0]["image"]).parent
+    assert (out_frames / "000000.jpg").exists()
+    assert not (out_frames / "000001.jpg").exists()
+    assert (out_frames / "000002.jpg").exists()
