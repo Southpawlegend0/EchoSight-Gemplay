@@ -14,9 +14,11 @@ import signal
 import sys
 import threading
 import time
-from collections.abc import Iterable, Sequence
+from collections import deque
+from collections.abc import Callable, Iterable, Sequence
 from ctypes import wintypes
-from dataclasses import dataclass
+
+from echosight.keys import KEY_BY_NAME, KEY_BY_VK, TRACKED_KEYS, KeySpec
 
 logger = logging.getLogger(__name__)
 
@@ -33,12 +35,43 @@ WM_APP = 0x8000
 _WM_STOP_LOOP = WM_APP + 1
 RID_INPUT = 0x10000003
 RIM_TYPEMOUSE = 0
+RIM_TYPEKEYBOARD = 1
 RIDEV_INPUTSINK = 0x00000100
 RIDEV_REMOVE = 0x00000001
 HID_USAGE_PAGE_GENERIC = 0x01
 HID_USAGE_GENERIC_MOUSE = 0x02
+HID_USAGE_GENERIC_KEYBOARD = 0x06
 MOUSE_MOVE_ABSOLUTE = 0x01
+RI_MOUSE_LEFT_BUTTON_DOWN = 0x0001
+RI_MOUSE_LEFT_BUTTON_UP = 0x0002
+RI_MOUSE_RIGHT_BUTTON_DOWN = 0x0004
+RI_MOUSE_RIGHT_BUTTON_UP = 0x0008
+RI_MOUSE_MIDDLE_BUTTON_DOWN = 0x0010
+RI_MOUSE_MIDDLE_BUTTON_UP = 0x0020
+RI_MOUSE_BUTTON_4_DOWN = 0x0040
+RI_MOUSE_BUTTON_4_UP = 0x0080
+RI_MOUSE_BUTTON_5_DOWN = 0x0100
+RI_MOUSE_BUTTON_5_UP = 0x0200
 RI_MOUSE_WHEEL = 0x0400
+RI_KEY_BREAK = 0x0001
+RI_KEY_E0 = 0x0002
+RI_KEY_E1 = 0x0004
+CURSOR_SHOWING = 0x00000001
+SPI_GETMOUSESPEED = 0x0070
+SPI_GETWHEELSCROLLLINES = 0x0068
+
+_RI_MOUSE_BUTTON_MAP: tuple[tuple[int, str, bool], ...] = (
+    (RI_MOUSE_LEFT_BUTTON_DOWN, "LMB", True),
+    (RI_MOUSE_LEFT_BUTTON_UP, "LMB", False),
+    (RI_MOUSE_RIGHT_BUTTON_DOWN, "RMB", True),
+    (RI_MOUSE_RIGHT_BUTTON_UP, "RMB", False),
+    (RI_MOUSE_MIDDLE_BUTTON_DOWN, "MMB", True),
+    (RI_MOUSE_MIDDLE_BUTTON_UP, "MMB", False),
+    (RI_MOUSE_BUTTON_4_DOWN, "X1", True),
+    (RI_MOUSE_BUTTON_4_UP, "X1", False),
+    (RI_MOUSE_BUTTON_5_DOWN, "X2", True),
+    (RI_MOUSE_BUTTON_5_UP, "X2", False),
+)
 
 # SendInput constants
 INPUT_MOUSE = 0
@@ -91,111 +124,12 @@ VK_F9 = 0x78
 VK_F10 = 0x79
 
 
-@dataclass(frozen=True)
-class KeySpec:
-    """Canonical key definition for polling (VK) and scan-code injection."""
-
-    name: str
-    vk: int
-    scancode: int = 0
-    extended: bool = False
-    is_mouse: bool = False
-
-
-# Ordered canonical ANSI key set (keeps token ordering deterministic across ticks; F9/F10 reserved)
-TRACKED_KEYS: tuple[KeySpec, ...] = (
-    # Mouse buttons
-    KeySpec("LMB", 0x01, is_mouse=True),
-    KeySpec("RMB", 0x02, is_mouse=True),
-    KeySpec("MMB", 0x04, is_mouse=True),
-    KeySpec("X1", 0x05, is_mouse=True),
-    KeySpec("X2", 0x06, is_mouse=True),
-    # Modifiers & control keys
-    KeySpec("Shift", 0xA0, scancode=0x2A),       # Left Shift
-    KeySpec("RShift", 0xA1, scancode=0x36),
-    KeySpec("Ctrl", 0xA2, scancode=0x1D),        # Left Ctrl
-    KeySpec("RCtrl", 0xA3, scancode=0x1D, extended=True),
-    KeySpec("Alt", 0xA4, scancode=0x38),         # Left Alt
-    KeySpec("RAlt", 0xA5, scancode=0x38, extended=True),
-    KeySpec("CapsLock", 0x14, scancode=0x3A),
-    KeySpec("Space", 0x20, scancode=0x39),
-    KeySpec("Tab", 0x09, scancode=0x0F),
-    KeySpec("Esc", 0x1B, scancode=0x01),
-    KeySpec("Enter", 0x0D, scancode=0x1C),
-    KeySpec("Backspace", 0x08, scancode=0x0E),
-    # Movement & letters
-    KeySpec("W", 0x57, scancode=0x11),
-    KeySpec("A", 0x41, scancode=0x1E),
-    KeySpec("S", 0x53, scancode=0x1F),
-    KeySpec("D", 0x44, scancode=0x20),
-    KeySpec("E", 0x45, scancode=0x12),
-    KeySpec("F", 0x46, scancode=0x21),
-    KeySpec("Q", 0x51, scancode=0x10),
-    KeySpec("R", 0x52, scancode=0x13),
-    KeySpec("T", 0x54, scancode=0x14),
-    KeySpec("G", 0x47, scancode=0x22),
-    KeySpec("C", 0x43, scancode=0x2E),
-    KeySpec("V", 0x56, scancode=0x2F),
-    KeySpec("X", 0x58, scancode=0x2D),
-    KeySpec("Z", 0x5A, scancode=0x2C),
-    KeySpec("I", 0x49, scancode=0x17),
-    KeySpec("M", 0x4D, scancode=0x32),
-    KeySpec("B", 0x42, scancode=0x30),
-    KeySpec("H", 0x48, scancode=0x23),
-    KeySpec("J", 0x4A, scancode=0x24),
-    KeySpec("K", 0x4B, scancode=0x25),
-    KeySpec("L", 0x4C, scancode=0x26),
-    KeySpec("N", 0x4E, scancode=0x31),
-    KeySpec("O", 0x4F, scancode=0x18),
-    KeySpec("P", 0x50, scancode=0x19),
-    KeySpec("U", 0x55, scancode=0x16),
-    KeySpec("Y", 0x59, scancode=0x15),
-    # Hotbar digits
-    KeySpec("1", 0x31, scancode=0x02),
-    KeySpec("2", 0x32, scancode=0x03),
-    KeySpec("3", 0x33, scancode=0x04),
-    KeySpec("4", 0x34, scancode=0x05),
-    KeySpec("5", 0x35, scancode=0x06),
-    KeySpec("6", 0x36, scancode=0x07),
-    KeySpec("7", 0x37, scancode=0x08),
-    KeySpec("8", 0x38, scancode=0x09),
-    KeySpec("9", 0x39, scancode=0x0A),
-    KeySpec("0", 0x30, scancode=0x0B),
-    # Function keys (F9/F10 intentionally excluded — reserved for harness)
-    KeySpec("F1", 0x70, scancode=0x3B),
-    KeySpec("F2", 0x71, scancode=0x3C),
-    KeySpec("F3", 0x72, scancode=0x3D),
-    KeySpec("F4", 0x73, scancode=0x3E),
-    KeySpec("F5", 0x74, scancode=0x3F),
-    KeySpec("F6", 0x75, scancode=0x40),
-    KeySpec("F7", 0x76, scancode=0x41),
-    KeySpec("F8", 0x77, scancode=0x42),
-    # Punctuation & symbols
-    KeySpec("Grave", 0xC0, scancode=0x29),
-    KeySpec("Minus", 0xBD, scancode=0x0C),
-    KeySpec("Equal", 0xBB, scancode=0x0D),
-    KeySpec("LBracket", 0xDB, scancode=0x1A),
-    KeySpec("RBracket", 0xDD, scancode=0x1B),
-    KeySpec("Backslash", 0xDC, scancode=0x2B),
-    KeySpec("Semicolon", 0xBA, scancode=0x27),
-    KeySpec("Apostrophe", 0xDE, scancode=0x28),
-    KeySpec("Comma", 0xBC, scancode=0x33),
-    KeySpec("Period", 0xBE, scancode=0x34),
-    KeySpec("Slash", 0xBF, scancode=0x35),
-    # Navigation & arrow keys (extended scan codes)
-    KeySpec("Up", 0x26, scancode=0x48, extended=True),
-    KeySpec("Down", 0x28, scancode=0x50, extended=True),
-    KeySpec("Left", 0x25, scancode=0x4B, extended=True),
-    KeySpec("Right", 0x27, scancode=0x4D, extended=True),
-    KeySpec("Insert", 0x2D, scancode=0x52, extended=True),
-    KeySpec("Delete", 0x2E, scancode=0x53, extended=True),
-    KeySpec("Home", 0x24, scancode=0x47, extended=True),
-    KeySpec("End", 0x23, scancode=0x4F, extended=True),
-    KeySpec("PageUp", 0x21, scancode=0x49, extended=True),
-    KeySpec("PageDown", 0x22, scancode=0x51, extended=True),
-)
-
-KEY_BY_NAME: dict[str, KeySpec] = {spec.name: spec for spec in TRACKED_KEYS}
+# KeySpec, TRACKED_KEYS, KEY_BY_NAME, KEY_BY_VK are imported from pure-Python echosight.keys
+_SCANCODE_TO_KEY_NAME: dict[tuple[int, bool], str] = {
+    (spec.scancode, spec.extended): spec.name
+    for spec in TRACKED_KEYS
+    if not spec.is_mouse and spec.scancode > 0
+}
 
 
 # ---------------------------------------------------------------------------
@@ -319,6 +253,33 @@ class INPUT(ctypes.Structure):
     _fields_ = [
         ("type", wintypes.DWORD),
         ("_u", _INPUT_UNION),
+    ]
+
+
+class RAWKEYBOARD(ctypes.Structure):
+    _fields_ = [
+        ("MakeCode", wintypes.USHORT),
+        ("Flags", wintypes.USHORT),
+        ("Reserved", wintypes.USHORT),
+        ("VKey", wintypes.USHORT),
+        ("Message", wintypes.UINT),
+        ("ExtraInformation", wintypes.ULONG),
+    ]
+
+
+class RAWINPUT_KEYBOARD_PACKET(ctypes.Structure):
+    _fields_ = [
+        ("header", RAWINPUTHEADER),
+        ("keyboard", RAWKEYBOARD),
+    ]
+
+
+class CURSORINFO(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wintypes.DWORD),
+        ("flags", wintypes.DWORD),
+        ("hCursor", ctypes.c_void_p),
+        ("ptScreenPos", wintypes.POINT),
     ]
 
 
@@ -763,11 +724,19 @@ class RawMouseListener:
     Guards against concurrent instances unregistering an active recorder's WM_INPUT sink.
     """
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        *,
+        on_key_edge: Callable[[str, bool, float], None] | None = None,
+    ) -> None:
         self._lock = threading.Lock()
         self._dx = 0
         self._dy = 0
         self._dz_raw = 0
+        self._input_edges: deque[dict[str, object]] = deque(maxlen=512)
+        self._pressed_keys: set[str] = set()
+        self._on_key_edge = on_key_edge
+        self._raw_buf = ctypes.create_string_buffer(256)
         self._thread: threading.Thread | None = None
         self._hwnd: int | None = None
         self._ready = threading.Event()
@@ -837,6 +806,17 @@ class RawMouseListener:
             self._dx = 0
             self._dy = 0
             self._dz_raw = 0
+            self._input_edges.clear()
+            self._pressed_keys.clear()
+
+    def pop_input_edges(self) -> list[dict[str, object]]:
+        """Atomically drain edge-timestamped WM_INPUT key/button events since last call."""
+        with self._lock:
+            if not self._input_edges:
+                return []
+            out = list(self._input_edges)
+            self._input_edges.clear()
+            return out
 
     def pop_deltas(self) -> tuple[int, int, int]:
         """Atomically drain accumulated (dX, dY, dZ_notches) since last call."""
@@ -892,14 +872,22 @@ class RawMouseListener:
                 self._ready.set()
                 return
 
-            rid = RAWINPUTDEVICE(
-                usUsagePage=HID_USAGE_PAGE_GENERIC,
-                usUsage=HID_USAGE_GENERIC_MOUSE,
-                dwFlags=RIDEV_INPUTSINK,
-                hwndTarget=hwnd,
+            rids = (RAWINPUTDEVICE * 2)(
+                RAWINPUTDEVICE(
+                    usUsagePage=HID_USAGE_PAGE_GENERIC,
+                    usUsage=HID_USAGE_GENERIC_MOUSE,
+                    dwFlags=RIDEV_INPUTSINK,
+                    hwndTarget=hwnd,
+                ),
+                RAWINPUTDEVICE(
+                    usUsagePage=HID_USAGE_PAGE_GENERIC,
+                    usUsage=HID_USAGE_GENERIC_KEYBOARD,
+                    dwFlags=RIDEV_INPUTSINK,
+                    hwndTarget=hwnd,
+                ),
             )
             if not user32.RegisterRawInputDevices(
-                ctypes.byref(rid), 1, ctypes.sizeof(RAWINPUTDEVICE)
+                rids, 2, ctypes.sizeof(RAWINPUTDEVICE)
             ):
                 err = ctypes.get_last_error()
                 self._error = OSError(f"RegisterRawInputDevices failed with error {err}")
@@ -916,14 +904,22 @@ class RawMouseListener:
                 user32.DispatchMessageW(ctypes.byref(msg))
         finally:
             if raw_registered:
-                rid_remove = RAWINPUTDEVICE(
-                    usUsagePage=HID_USAGE_PAGE_GENERIC,
-                    usUsage=HID_USAGE_GENERIC_MOUSE,
-                    dwFlags=RIDEV_REMOVE,
-                    hwndTarget=None,
+                rids_remove = (RAWINPUTDEVICE * 2)(
+                    RAWINPUTDEVICE(
+                        usUsagePage=HID_USAGE_PAGE_GENERIC,
+                        usUsage=HID_USAGE_GENERIC_MOUSE,
+                        dwFlags=RIDEV_REMOVE,
+                        hwndTarget=None,
+                    ),
+                    RAWINPUTDEVICE(
+                        usUsagePage=HID_USAGE_PAGE_GENERIC,
+                        usUsage=HID_USAGE_GENERIC_KEYBOARD,
+                        dwFlags=RIDEV_REMOVE,
+                        hwndTarget=None,
+                    ),
                 )
                 user32.RegisterRawInputDevices(
-                    ctypes.byref(rid_remove), 1, ctypes.sizeof(RAWINPUTDEVICE)
+                    rids_remove, 2, ctypes.sizeof(RAWINPUTDEVICE)
                 )
             if hwnd:
                 user32.DestroyWindow(hwnd)
@@ -943,35 +939,87 @@ class RawMouseListener:
         if size.value < header_size:
             return
 
-        buf = ctypes.create_string_buffer(size.value)
+        if size.value > len(self._raw_buf):
+            self._raw_buf = ctypes.create_string_buffer(size.value)
+        buf = self._raw_buf
         written = user32.GetRawInputData(
             ctypes.c_void_p(lparam), RID_INPUT, buf, ctypes.byref(size), header_size
         )
         if written == 0xFFFFFFFF or written < header_size:
             return
 
+        now_mono = time.perf_counter()
         header = ctypes.cast(buf, ctypes.POINTER(RAWINPUTHEADER)).contents
-        if header.dwType != RIM_TYPEMOUSE:
-            return
-        if written < ctypes.sizeof(RAWINPUT_MOUSE_PACKET):
+        if header.dwType == RIM_TYPEMOUSE:
+            if written < ctypes.sizeof(RAWINPUT_MOUSE_PACKET):
+                return
+            packet = ctypes.cast(buf, ctypes.POINTER(RAWINPUT_MOUSE_PACKET)).contents
+            mouse = packet.mouse
+            dx = 0
+            dy = 0
+            dz_raw = 0
+            if (mouse.usFlags & MOUSE_MOVE_ABSOLUTE) == 0:
+                dx = int(mouse.lLastX)
+                dy = int(mouse.lLastY)
+            bflags = int(mouse._u.buttons.usButtonFlags)
+            if bflags & RI_MOUSE_WHEEL:
+                dz_raw = ctypes.c_short(mouse._u.buttons.usButtonData).value
+
+            edges: list[tuple[str, bool]] = []
+            if bflags:
+                for flag_bit, btn_name, is_down in _RI_MOUSE_BUTTON_MAP:
+                    if bflags & flag_bit:
+                        edges.append((btn_name, is_down))
+
+            if dx or dy or dz_raw or edges:
+                with self._lock:
+                    self._dx += dx
+                    self._dy += dy
+                    self._dz_raw += dz_raw
+                    for btn_name, is_down in edges:
+                        self._input_edges.append(
+                            {"t_mono": now_mono, "key": btn_name, "state": "down" if is_down else "up"}
+                        )
+                if edges and self._on_key_edge is not None:
+                    for btn_name, is_down in edges:
+                        try:
+                            self._on_key_edge(btn_name, is_down, now_mono)
+                        except Exception:
+                            pass
             return
 
-        packet = ctypes.cast(buf, ctypes.POINTER(RAWINPUT_MOUSE_PACKET)).contents
-        mouse = packet.mouse
-        dx = 0
-        dy = 0
-        dz_raw = 0
-        if (mouse.usFlags & MOUSE_MOVE_ABSOLUTE) == 0:
-            dx = int(mouse.lLastX)
-            dy = int(mouse.lLastY)
-        if mouse._u.buttons.usButtonFlags & RI_MOUSE_WHEEL:
-            dz_raw = ctypes.c_short(mouse._u.buttons.usButtonData).value
-
-        if dx or dy or dz_raw:
-            with self._lock:
-                self._dx += dx
-                self._dy += dy
-                self._dz_raw += dz_raw
+        if header.dwType == RIM_TYPEKEYBOARD:
+            if written < ctypes.sizeof(RAWINPUT_KEYBOARD_PACKET):
+                return
+            kpacket = ctypes.cast(buf, ctypes.POINTER(RAWINPUT_KEYBOARD_PACKET)).contents
+            kb = kpacket.keyboard
+            # Filter synthetic/unmapped VKey==0xFF and Pause/Break E1 prefix (L-8)
+            if int(kb.VKey) == 0xFF or (kb.Flags & RI_KEY_E1):
+                return
+            is_down = (kb.Flags & RI_KEY_BREAK) == 0
+            is_ext = (kb.Flags & RI_KEY_E0) != 0
+            key_name = _SCANCODE_TO_KEY_NAME.get((int(kb.MakeCode), is_ext))
+            if key_name is None:
+                spec = KEY_BY_VK.get(int(kb.VKey))
+                if spec is not None and not spec.is_mouse:
+                    key_name = spec.name
+            if key_name is not None:
+                # Filter OS keyboard auto-repeat so toggle-mode PTT fires only on real transitions (H-4)
+                with self._lock:
+                    if is_down:
+                        if key_name in self._pressed_keys:
+                            return
+                        self._pressed_keys.add(key_name)
+                    else:
+                        self._pressed_keys.discard(key_name)
+                    self._input_edges.append(
+                        {"t_mono": now_mono, "key": key_name, "state": "down" if is_down else "up"}
+                    )
+                if self._on_key_edge is not None:
+                    try:
+                        self._on_key_edge(key_name, is_down, now_mono)
+                    except Exception:
+                        pass
 
 
 # ---------------------------------------------------------------------------
@@ -1298,3 +1346,118 @@ def sleep_until(target_monotonic: float) -> None:
         time.sleep(remaining - 0.002)
     while time.perf_counter() < target_monotonic:
         pass
+
+
+
+# ---------------------------------------------------------------------------
+# Raw Capture Fidelity Helpers (Cursor, Foreground Window, OS Calibration)
+# Strictly user-mode, read-only Win32 APIs (zero OpenProcess calls).
+# ---------------------------------------------------------------------------
+
+
+# Explicit x64-safe ctypes prototypes for fidelity Win32 calls (H-7)
+user32.GetCursorInfo.argtypes = [ctypes.POINTER(CURSORINFO)]
+user32.GetCursorInfo.restype = wintypes.BOOL
+
+user32.GetCursorPos.argtypes = [ctypes.POINTER(wintypes.POINT)]
+user32.GetCursorPos.restype = wintypes.BOOL
+
+user32.GetForegroundWindow.argtypes = []
+user32.GetForegroundWindow.restype = wintypes.HWND
+
+user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+user32.GetWindowTextW.restype = ctypes.c_int
+
+user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+
+
+def get_foreground_hwnd() -> int:
+    """Return the current foreground HWND as an integer (0 if none)."""
+    try:
+        hwnd = user32.GetForegroundWindow()
+        return int(hwnd) if hwnd else 0
+    except Exception:
+        return 0
+
+
+def get_cursor_state() -> dict[str, int | bool]:
+    """Return absolute desktop cursor position and visibility via GetCursorInfo / GetCursorPos."""
+    ci = CURSORINFO()
+    ci.cbSize = ctypes.sizeof(CURSORINFO)
+    try:
+        if user32.GetCursorInfo(ctypes.byref(ci)):
+            return {
+                "cursor_x": int(ci.ptScreenPos.x),
+                "cursor_y": int(ci.ptScreenPos.y),
+                "cursor_visible": bool(ci.flags & CURSOR_SHOWING),
+            }
+    except Exception:
+        pass
+    pt = wintypes.POINT()
+    try:
+        if user32.GetCursorPos(ctypes.byref(pt)):
+            return {"cursor_x": int(pt.x), "cursor_y": int(pt.y), "cursor_visible": True}
+    except Exception:
+        pass
+    return {"cursor_x": 0, "cursor_y": 0, "cursor_visible": False}
+
+
+def get_foreground_window_info(pid_to_exe: dict[int, str] | None = None) -> dict[str, str]:
+    """Return foreground window title and process exe name using read-only Win32 APIs (zero OpenProcess)."""
+    title = ""
+    exe = ""
+    try:
+        hwnd = user32.GetForegroundWindow()
+        if hwnd:
+            buf = ctypes.create_unicode_buffer(256)
+            length = user32.GetWindowTextW(hwnd, buf, 256)
+            if length > 0:
+                title = buf.value.strip()
+            pid = wintypes.DWORD(0)
+            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+            pid_val = int(pid.value)
+            if pid_val > 0:
+                if pid_to_exe is not None and pid_val in pid_to_exe:
+                    exe = pid_to_exe[pid_val]
+                else:
+                    from echosight.safety_guard import _list_running_process_map
+
+                    exe = _list_running_process_map().get(pid_val, "")
+    except Exception:
+        pass
+    return {"title": title, "exe": exe}
+
+
+def get_os_calibration_meta() -> dict[str, object]:
+    """Capture OS pointer speed, wheel lines, EPP status, and system DPI for session meta.json."""
+    mouse_speed = 10
+    wheel_lines = 3
+    try:
+        val = ctypes.c_int(0)
+        if user32.SystemParametersInfoW(SPI_GETMOUSESPEED, 0, ctypes.byref(val), 0):
+            mouse_speed = int(val.value)
+    except Exception:
+        pass
+    try:
+        val_w = ctypes.c_uint(0)
+        if user32.SystemParametersInfoW(SPI_GETWHEELSCROLLLINES, 0, ctypes.byref(val_w), 0):
+            wheel_lines = int(val_w.value)
+    except Exception:
+        pass
+    dpi_pct = 100
+    try:
+        dpi_pct = int(round((user32.GetDpiForSystem() / 96.0) * 100.0))
+    except Exception:
+        pass
+    epp = False
+    try:
+        epp = bool(is_enhance_pointer_precision_enabled())
+    except Exception:
+        pass
+    return {
+        "mouse_speed": mouse_speed,
+        "wheel_scroll_lines": wheel_lines,
+        "enhance_pointer_precision": epp,
+        "dpi_scale_pct": dpi_pct,
+    }

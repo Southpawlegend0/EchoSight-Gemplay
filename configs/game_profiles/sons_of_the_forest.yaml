@@ -1,0 +1,8 @@
+slug: sons_of_the_forest
+game_name: Sons of the Forest
+goal: Survive on the island, gather wood/food/water, build shelter, explore caves, and defend against hostiles.
+key_description: |
+  Movement: W/A/S/D move, Space jump, Shift sprint, Ctrl crouch.
+  Tools & Combat: LMB swing/fire/place, RMB block/aim/throw, R rotate/reload, G drop/stow, E interact/pick up/eat, L lighter/flashlight, M GPS tracker.
+  Menus & Crafting: I inventory mat, B survival guidebook, Esc pause.
+notes: Single-player offline only. Keep Mouse5 (X2) unbound in-game when Think-Aloud PTT is enabled.

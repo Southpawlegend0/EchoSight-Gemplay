@@ -15,7 +15,7 @@ ICON = ROOT / "assets" / "EchoSight.ico"
 MARK = ROOT / "assets" / "EchoSight_mark.png"
 
 
-def main() -> int:
+def build_pyinstaller_cmd() -> list[str]:
     cmd = [
         sys.executable,
         "-m",
@@ -29,12 +29,24 @@ def main() -> int:
         "EchoSight",
         "--paths",
         str(ROOT / "src"),
+        "--hidden-import",
+        "echosight.distillation",
+        "--hidden-import",
+        "echosight.keys",
+        "--hidden-import",
+        "echosight.wav_utils",
+        "--hidden-import",
+        "echosight.game_profiles",
         "--collect-all",
         "dxcam",
         "--collect-all",
         "pyaudiowpatch",
         "--collect-all",
         "customtkinter",
+        "--collect-all",
+        "pydantic",
+        "--collect-all",
+        "google.genai",
         "--collect-data",
         "certifi",
     ]
@@ -43,8 +55,15 @@ def main() -> int:
         cmd.extend(["--add-data", f"{ICON};assets"])
     if MARK.exists():
         cmd.extend(["--add-data", f"{MARK};assets"])
+    profiles_dir = ROOT / "configs" / "game_profiles"
+    if profiles_dir.exists():
+        cmd.extend(["--add-data", f"{profiles_dir};configs/game_profiles"])
     cmd.append(str(ROOT / "scripts" / "launch_hub.py"))
+    return cmd
 
+
+def main() -> int:
+    cmd = build_pyinstaller_cmd()
     print("Running:", " ".join(cmd))
     return subprocess.call(cmd, cwd=str(ROOT))
 

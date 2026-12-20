@@ -28,6 +28,10 @@ class TelemetrySnapshot:
     audio_rms_r: float = 0.0
     audio_active: bool = False
     audio_device: str = ""
+    # Think-Aloud Mic Commentary telemetry (§2.3 — strictly separate from Game Audio VU)
+    mic_enabled: bool = False
+    mic_ptt_active: bool = False
+    mic_rms: float = 0.0
     session_size_mb: float = 0.0
     disk_free_gb: float = 0.0
     # Milestone 5 / Closed-Loop Agent hooks

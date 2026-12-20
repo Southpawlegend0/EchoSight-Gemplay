@@ -158,8 +158,17 @@ class FormatterTab(ctk.CTkFrame):
         self.audio_target_lbl.configure(text_color=t.text_muted)
 
     def sync_from_settings(self) -> None:
-        self.src_var.set(self.ctx.settings.raw_data_root)
-        self.out_var.set(self.ctx.settings.formatted_data_root)
+        """Preserve custom Send-to-Formatter handoff paths unless user is still on previous root defaults (H-20)."""
+        cur_src = self.src_var.get().strip()
+        cur_out = self.out_var.get().strip()
+        prev_raw = getattr(self, "_last_synced_raw_root", None)
+        prev_fmt = getattr(self, "_last_synced_fmt_root", None)
+        if not cur_src or (prev_raw is not None and cur_src == prev_raw):
+            self.src_var.set(self.ctx.settings.raw_data_root)
+        if not cur_out or (prev_fmt is not None and cur_out == prev_fmt):
+            self.out_var.set(self.ctx.settings.formatted_data_root)
+        self._last_synced_raw_root = self.ctx.settings.raw_data_root
+        self._last_synced_fmt_root = self.ctx.settings.formatted_data_root
 
     def set_sources(self, raw_dir: Path, distill_dir: Path | None = None) -> None:
         """Populate raw source and optional distill directory handed off from DistillTab."""
@@ -190,10 +199,11 @@ class FormatterTab(ctk.CTkFrame):
     def _start_format(self) -> None:
         if self._running:
             return
-        if self.ctx.recorder.is_recording or self.ctx.replayer.is_running:
+        ok_lock, owner = self.ctx.try_acquire_busy("Formatter")
+        if not ok_lock:
             messagebox.showwarning(
-                "Capture/Replay Active",
-                "Stop active recording or replay before formatting datasets.",
+                "Another Task Active",
+                f"Stop active {owner} before formatting datasets.",
             )
             return
         raw_dir = Path(self.src_var.get().strip())
@@ -203,12 +213,15 @@ class FormatterTab(ctk.CTkFrame):
         skip_stale = bool(self.skip_stale_var.get())
         distill_only = bool(self.distill_only_var.get())
         if not raw_dir.exists():
+            self.ctx.release_busy("Formatter", publish_idle=False)
             messagebox.showwarning("Missing Source", f"Raw folder does not exist:\n{raw_dir}")
             return
         if distill_dir is not None and not distill_dir.exists():
+            self.ctx.release_busy("Formatter", publish_idle=False)
             messagebox.showwarning("Missing Distill Folder", f"Distill folder does not exist:\n{distill_dir}")
             return
         if distill_only and distill_dir is None:
+            self.ctx.release_busy("Formatter", publish_idle=False)
             messagebox.showwarning(
                 "Missing Distill Folder",
                 "Select a Distill Folder or turn off 'Distilled rows only'.",
@@ -217,9 +230,11 @@ class FormatterTab(ctk.CTkFrame):
         try:
             w, h = int(self.width_var.get()), int(self.height_var.get())
         except ValueError:
+            self.ctx.release_busy("Formatter", publish_idle=False)
             messagebox.showerror("Invalid Resolution", "Width and height must be integers.")
             return
         if w < 160 or h < 90:
+            self.ctx.release_busy("Formatter", publish_idle=False)
             messagebox.showerror("Invalid Resolution", "Target width must be >= 160 and height >= 90.")
             return
 
@@ -266,7 +281,7 @@ class FormatterTab(ctk.CTkFrame):
                     lambda m=err_msg: self._set_progress(0.0, m) if self.winfo_exists() else None
                 )
             finally:
-                self.ctx.telemetry.publish(TelemetrySnapshot(state="IDLE", health="OK", health_note="Ready"))
+                self.ctx.release_busy("Formatter")
                 self.ctx.post_ui(lambda: self._on_finished() if self.winfo_exists() else None)
 
         threading.Thread(target=_worker, name="EchoSightFormatter", daemon=True).start()

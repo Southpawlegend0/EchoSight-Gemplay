@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import ctypes
 import importlib.util
-import shutil
 import threading
 from pathlib import Path
 
@@ -12,7 +11,7 @@ import customtkinter as ctk
 
 from echosight.capture_audio import list_wasapi_loopback_devices
 from echosight.capture_video import ScreenCapturer
-from echosight.config import safe_disk_usage_gb
+from echosight.config import find_ffmpeg, safe_disk_usage_gb
 from echosight.hub.tabs.base import HubContext
 from echosight.hub.theme import ThemePalette
 from echosight.win32_input import (
@@ -79,7 +78,16 @@ class HealthTab(ctk.CTkFrame):
 
         def _worker() -> None:
             results: list[tuple[str, str, str, str]] = []  # (status, title, detail, hint)
+            try:
+                self._collect_health_results(results)
+            except Exception as exc:
+                results.append(("FAIL", "Health Check Error", str(exc), "Check logs for details"))
+            finally:
+                self.ctx.post_ui(lambda r=results: self._render_results(r) if self.winfo_exists() else None)
 
+        threading.Thread(target=_worker, name="EchoSightHealthCheck", daemon=True).start()
+
+    def _collect_health_results(self, results: list[tuple[str, str, str, str]]) -> None:
             # 1. Windows DPI scaling
             scaling = get_display_scaling_percent()
             results.append(
@@ -138,7 +146,7 @@ class HealthTab(ctk.CTkFrame):
                 if not acquired or self.ctx.recorder.is_recording or RawMouseListener.is_any_active():
                     results.append(
                         (
-                            "PASS",
+                            "SKIP",
                             "Win32 WM_INPUT & SendInput",
                             f"Active (recording/probe in progress; sizeof(INPUT)={ctypes.sizeof(INPUT)}B)",
                             "Skipping live probe to protect active mouse capture",
@@ -177,17 +185,21 @@ class HealthTab(ctk.CTkFrame):
 
                 # 7. DXGI Screen Capture
                 if not acquired or self.ctx.recorder.is_recording:
-                    results.append(("PASS", "DXGI Screen Capture (dxcam)", "Active (recording in progress)", "Skipping probe"))
+                    results.append(("SKIP", "DXGI Screen Capture (dxcam)", "Active (recording in progress)", "Skipping probe"))
                 else:
                     try:
-                        cap = ScreenCapturer(monitor_idx=int(self.ctx.settings.monitor_idx), target_fps=5)
+                        cap = ScreenCapturer(
+                            monitor_idx=int(self.ctx.settings.monitor_idx),
+                            target_fps=5,
+                            device_idx=int(self.ctx.settings.device_idx),
+                        )
                         cap.start()
                         frame = cap.get_latest_frame()
                         cap.stop()
                         if frame is not None:
                             h, w = frame.shape[:2]
-                            status = "PASS" if (w == 2560 and h == 1440) else "WARN"
-                            results.append((status, "DXGI Screen Capture (dxcam)", f"Captured {w}×{h}", "Reference spec: 2560×1440"))
+                            target_spec = str(self.ctx.settings.capture_resolution or "native")
+                            results.append(("PASS", "DXGI Screen Capture (dxcam)", f"Captured {w}×{h}", f"Configured capture_resolution: {target_spec}"))
                         else:
                             results.append(("WARN", "DXGI Screen Capture (dxcam)", "Started, desktop static", "Move mouse and retry"))
                     except Exception as exc:
@@ -196,25 +208,8 @@ class HealthTab(ctk.CTkFrame):
                 if acquired:
                     CAPTURE_PROBE_LOCK.release()
 
-            # 8. Distillation Toolchain (Optional — Tab 3 / echosight_pipeline.py)
-            ffmpeg_path = shutil.which("ffmpeg")
-            if not ffmpeg_path:
-                import os
-
-                local_app = os.environ.get("LOCALAPPDATA", "").strip()
-                if local_app:
-                    winget_link = Path(local_app) / "Microsoft" / "WinGet" / "Links" / "ffmpeg.exe"
-                    if winget_link.exists():
-                        ffmpeg_path = str(winget_link)
-                    else:
-                        pkg_root = Path(local_app) / "Microsoft" / "WinGet" / "Packages"
-                        if pkg_root.exists():
-                            found_cand = next(
-                                iter(sorted(pkg_root.glob("Gyan.FFmpeg*/*/bin/ffmpeg.exe"), reverse=True)),
-                                None,
-                            )
-                            if found_cand is not None:
-                                ffmpeg_path = str(found_cand)
+            # 8. Distillation Toolchain (Optional — Tab 3 / echosight_pipeline.py; zero pydantic import, H-18)
+            ffmpeg_path = find_ffmpeg()
             genai_ok = importlib.util.find_spec("google.genai") is not None
             pydantic_ok = importlib.util.find_spec("pydantic") is not None
             missing_tools = [
@@ -245,10 +240,6 @@ class HealthTab(ctk.CTkFrame):
                     )
                 )
 
-            self.ctx.post_ui(lambda r=results: self._render_results(r) if self.winfo_exists() else None)
-
-        threading.Thread(target=_worker, name="EchoSightHealthCheck", daemon=True).start()
-
     def _render_results(self, results: list[tuple[str, str, str, str]]) -> None:
         self._last_results = results
         t = self.ctx.theme
@@ -258,7 +249,7 @@ class HealthTab(ctk.CTkFrame):
         pad = ctk.CTkFrame(self.cards_frame, fg_color="transparent")
         pad.pack(fill="both", expand=True, padx=8, pady=6)
 
-        colors = {"PASS": t.success, "WARN": t.warn, "FAIL": t.danger}
+        colors = {"PASS": t.success, "WARN": t.warn, "FAIL": t.danger, "SKIP": t.accent}
         for status, title, detail, hint in results:
             row = ctk.CTkFrame(pad, fg_color=t.bg_well, corner_radius=8)
             row.pack(fill="x", pady=3)

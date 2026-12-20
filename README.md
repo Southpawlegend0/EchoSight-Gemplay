@@ -30,12 +30,12 @@ Large-scale game-agent research (such as ByteDance Seed's Lumine recipe) relies 
 
 **`EchoSight.exe`** is the standalone Windows desktop Control Hub (with a 4-step **Guided Setup Wizard**, dual **EchoSight Sonar / Classic Dark** themes, and a variable-transparency floating HUD), with **GemPlay** as the live runner mode:
 
-1. **Recorder (Passive Capture):** Captures variable-resolution frames (`native` 1440p, 1080p, 720p, or 540p via `dxcam`), selectable WASAPI loopback audio (e.g., *SteelSeries Sonar*, *Windows Default Output*) with a live VU meter, and 30 Hz K&amp;M events into structured session folders (`D:\EchoSightData\raw` if `D:` exists, else `~/EchoSightData/raw`).
-2. **Replay (1:1 Calibration):** Executes 1:1 hardware scan-code `SendInput` replay with countdown, sub-pixel mouse scaling, 5 Hz window-token verification mode, and a level-triggered **`F10` emergency kill-switch** + `atexit` key release.
-3. **Distill (`echosight_pipeline.py` — Optional Teacher Annotation):** Chunks raw captures into 3-minute 1080p MP4s, runs file-based Gemini Batch API (`gemini-3.8-flash`) to generate `<thought>` reasoning traces without overwriting ground-truth actions, and hands off to the Dataset Formatter.
-4. **Dataset Formatter (`format_dataset.py` — Final Training Package):** Streams audio slices directly from disk (atomic `dataset.jsonl.tmp` swap, sample-rate-adaptive anti-alias FIR filtering for 44.1–192 kHz, `stale_dxgi` filtering enabled by default) into clean Control-baseline datasets (`1280×720` JPEGs + causally aligned `200 ms` `16 kHz` mono PCM WAVs + `dataset.jsonl`), or optionally merges Distill `<thought>` outputs into unified training shards.
-5. **GemPlay (Live Agent — Milestone 5 Stub):** Configures local **Gemma 4 12B Unified** (`Unsloth Studio` / `llama-server`, using optional `ECHOSIGHT_LOCAL_API_KEY`) or any **OpenAI-compatible API** (with fail-closed Windows DPAPI encryption or `ECHOSIGHT_API_KEY` env var), runs `/v1/models` HTTP metadata RTT health checks (note: measures endpoint metadata RTT, not full token inference latency), displays `enable_thinking` / MTP status, and provides 1-click **Pause / Take Over (`F10`)**.
-6. **Health &amp; Settings (Tabs 6–7):** Built-in OS readiness dashboard (100% DPI scaling, Enhance Pointer Precision OFF, `WDA_EXCLUDEFROMCAPTURE` OS support, DXGI, WASAPI, `WM_INPUT`, plus optional Distillation toolchain checks), live overlay/theme controls, and the configurable **Last-Chance Online/Anti-Cheat Safety Guard**.
+1. **Recorder (Passive Capture + Think-Aloud Mic):** Captures variable-resolution frames (`native` 1440p, 1080p, 720p, or 540p via `dxcam` with selectable `device_idx` / `monitor_idx`), selectable WASAPI loopback audio (e.g., *SteelSeries Sonar*, *Windows Default Output*) with a live VU meter, 30 Hz K&amp;M events (`WM_INPUT` relative mouse + keyboard/button edge timestamps + cursor position/visibility + foreground window metadata), `<1 GB` low-disk auto-stop, and optional **Mouse5 (`X2`) Think-Aloud Mic Commentary** (`mic_thinkaloud.wav` silence-padded 16 kHz mono with 300 ms pre-roll / 250 ms post-roll, `mic_ptt_events.jsonl`, and automatic `X2` masking out of `action_token`).
+2. **Replay (1:1 Calibration):** Executes 1:1 hardware scan-code `SendInput` replay with countdown, sub-pixel mouse scaling, 5 Hz window-token verification mode, automatic foreground-window focus guard (releases &amp; aborts if focus leaves the target game), and a level-triggered **`F10` emergency kill-switch** + `atexit` key release.
+3. **Distill (`echosight_pipeline.py` — Optional Teacher Annotation):** Chunks single or multiple raw sessions into **60-second 1080p MP4s** (redacting alt-tabbed non-game windows before mux/upload), runs file-based Gemini Batch API (`gemini-3.8-flash`, default `5.0 FPS` for strict causal alignment, density-gated `MEDIA_RESOLUTION_HIGH`, `--dry-run` cost estimation, pre-flight `models.get`, Safety Guard upload gating, and `usageMetadata` tracking) to generate native Gemma 4 **`<|channel>thought\n...\n<channel|>`** reasoning traces without overwriting ground-truth actions, and hands off to the Dataset Formatter.
+4. **Dataset Formatter (`format_dataset.py` — Final Training Package):** Streams audio slices directly from disk (atomic `dataset.jsonl.tmp` swap, sample-rate-adaptive anti-alias FIR filtering for 44.1–192 kHz, trailing-200 ms stall clamping, `stale_dxgi` &amp; alt-tab filtering enabled by default) into clean Control-baseline datasets (`1280×720` JPEGs + causally aligned `200 ms` `16 kHz` mono PCM WAVs + `dataset.jsonl`), or optionally merges single/multi-session Distill outputs into unified training shards.
+5. **GemPlay (Live Agent — Milestone 5 Stub):** Configures local **Gemma 4 12B Unified** (`Unsloth Studio` / `llama-server`, using optional `ECHOSIGHT_LOCAL_API_KEY`) or any **OpenAI-compatible API** (with fail-closed Windows DPAPI encryption or `ECHOSIGHT_API_KEY` env var), runs `/v1/models` **Endpoint Ping** health checks, displays `enable_thinking` / MTP status, and provides 1-click **Pause / Take Over (`F10`)**.
+6. **Health &amp; Settings (Tabs 6–7):** Built-in OS readiness dashboard (100% DPI scaling, Enhance Pointer Precision OFF, `WDA_EXCLUDEFROMCAPTURE` OS support, DXGI, WASAPI, `WM_INPUT`, plus optional Distillation toolchain checks), live overlay/theme controls, **DPAPI key-storage opt-in**, **Think-Aloud Mic Commentary** controls, per-game YAML profiles (`configs/game_profiles/`), and the configurable **Last-Chance Online/Anti-Cheat Safety Guard**.
 
 ### Control Hub Walkthrough (All 7 Tabs)
 
@@ -147,7 +147,7 @@ EchoSight includes a built-in, **pure Windows user-mode** safety net (enabled by
 
 > **Safety &amp; Anti-Cheat Disclaimer:** Intended strictly for **single-player / offline** gameplay research and local benchmarking. **Not recommended or supported for use with anti-cheat-protected or online/multiplayer games.** Even standard Windows user-mode input (`SendInput`) can violate game Terms of Service or trigger anti-cheat detection—always close `EchoSight.exe` before launching any online or protected title. See [SECURITY.md](SECURITY.md).
 
-* **Initial PoC Corpus:** 15–30 hours of targeted, English-UI single-player gameplay (starting with **Palworld** and **Schedule I**, expanding to **Cyberpunk 2077** and **Sons of the Forest**).
+* **5-Game 20 h Pilot Corpus:** Targeted, English-UI single-player gameplay across **Cyberpunk 2077**, **Palworld**, **Sons of the Forest**, **Schedule 1**, and **Dying Light 2** (with bundled per-game keybinding/goal profiles in `configs/game_profiles/*.yaml`).
 * **Milestones:**
   * [x] **Harness &amp; Hub (`EchoSight // GemPlay`):** Modular desktop Control Hub, Guided Setup Wizard, selectable WASAPI audio + stereo fold-down, variable capture resolution, click-through `WDA_EXCLUDEFROMCAPTURE` HUD, DPAPI key encryption, CI lint &amp; unit tests.
   * [x] **Milestone 2 (Live Verified on *Palworld*):** Passive 5 Hz / 30 Hz recorder, 1:1 `SendInput` replay verification, and streaming `format_dataset.py` Control-baseline pipeline.
@@ -164,7 +164,7 @@ EchoSight works on **any modern Windows 10/11 PC** (NVIDIA, AMD, or Intel displa
 
 * **OS:** Windows 10 / 11 (64-bit) with Python 3.11+ (or standalone `EchoSight.exe`).
 * **Display &amp; Audio:** Any DXGI-compatible GPU and active Windows audio output (variable capture resolution from `540p` up to native `1440p+`).
-* **Storage:** ~3–5 GB/hr for native 1440p captures (less at 1080p/720p); configurable to any drive in Setup.
+* **Storage:** ~8 GB/hr observed at 1080p (plan ~10–14 GB/hr for native 1440p captures, or ~160–250 GB for a 20-hour pilot); configurable to any drive in Setup with automatic `<1 GB` low-disk stop protection.
 * **Inference (Optional — for Milestone 5 GemPlay):** Any local OpenAI-compatible server (`llama.cpp`, Unsloth Studio, vLLM, LM Studio, Ollama on NVIDIA or AMD GPUs) **or** any remote OpenAI-compatible API key.
 
 <details>
@@ -249,6 +249,11 @@ Sample formatted `dataset.jsonl` row:
 1. Close `EchoSight.exe` (and any running CLI harness processes).
 2. Delete `EchoSight.exe` (and any desktop shortcuts you created).
 3. *(Optional)* Delete `%APPDATA%\EchoSight` to remove saved settings and logs, and delete your recordings directory (default `D:\EchoSightData`) if you no longer need your captured data.
+
+---
+
+## References &amp; Inspiration
+- **Lumine 2:** *An Open Generalist Agent for Completing Full-Length AAA Games* ([arXiv:2612.02332](https://arxiv.org/abs/2612.02332)) — Inspired the decoupled capture-rate and OS-level input architecture used here. `EchoSight-Gemplay` is an independent project and is not affiliated with or endorsed by Lumine Research.
 
 ---
 

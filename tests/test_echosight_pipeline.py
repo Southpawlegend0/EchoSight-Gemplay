@@ -228,12 +228,19 @@ def test_compress_events_and_select_targets_exclude_stale(tmp_path: Path) -> Non
 
 
 def test_media_resolution_routing(tmp_path: Path) -> None:
-    move_session = _make_session(tmp_path / "move", num_windows=10, tag="exploration")
+    move_session = _make_session(tmp_path / "move", num_windows=100, tag="exploration")
     move_res, move_reason = ep.determine_media_resolution(ep.load_ticks(move_session), tag="exploration")
     assert move_res == "MEDIA_RESOLUTION_LOW"
     assert move_reason == "plain_movement"
 
-    click_session = _make_session(tmp_path / "click", num_windows=10, tag="exploration", click_indices={3})
+    # P2-1: 1 stray click in 100 windows (1%) stays LOW instead of collapsing cost to HIGH
+    stray_click_session = _make_session(tmp_path / "stray", num_windows=100, tag="exploration", click_indices={3})
+    stray_res, stray_reason = ep.determine_media_resolution(ep.load_ticks(stray_click_session), tag="exploration")
+    assert stray_res == "MEDIA_RESOLUTION_LOW"
+    assert stray_reason.startswith("sparse_ui")
+
+    # >=4 click/UI windows (or >=5% ratio) routes to HIGH
+    click_session = _make_session(tmp_path / "click", num_windows=100, tag="exploration", click_indices={3, 10, 20, 30})
     click_res, _ = ep.determine_media_resolution(ep.load_ticks(click_session), tag="exploration")
     assert click_res == "MEDIA_RESOLUTION_HIGH"
 
@@ -243,12 +250,12 @@ def test_media_resolution_routing(tmp_path: Path) -> None:
 
 
 def test_prepare_skips_afk_chunks_and_is_resumable(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    # 900 windows = 1 chunk (3 min at 5 Hz); 1800 = 2 chunks
+    # 300 windows = 1 chunk (60 s at 5 Hz); 600 = 2 chunks
     # Chunk 0 active, Chunk 1 >95% idle AFK
-    idle_chunk1 = set(range(900, 1790))
+    idle_chunk1 = set(range(300, 595))
     session_dir = _make_session(
         tmp_path,
-        num_windows=1800,
+        num_windows=600,
         idle_indices=idle_chunk1,
         click_indices={50, 100},
         ui_indices={200},
@@ -280,8 +287,8 @@ def test_prepare_skips_afk_chunks_and_is_resumable(tmp_path: Path, monkeypatch: 
 def test_submit_and_collect_end_to_end_with_retry_merge(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     session_dir = _make_session(
         tmp_path,
-        num_windows=1800,
-        click_indices={20, 40, 920, 940},
+        num_windows=600,
+        click_indices={20, 40, 320, 340},
         idle_indices={5, 6, 7, 8, 9, 10},
     )
     work_dir = tmp_path / "work"
@@ -291,7 +298,7 @@ def test_submit_and_collect_end_to_end_with_retry_merge(tmp_path: Path, monkeypa
         out_mp4.write_bytes(b"fake-mp4")
 
     monkeypatch.setattr(ep, "mux_chunk_mp4", fake_mux)
-    manifest = ep.prepare_session(session_dir, work_dir, ffmpeg_bin="ffmpeg")
+    manifest = ep.prepare_session(session_dir, work_dir, max_targets=2, ffmpeg_bin="ffmpeg")
     assert len(manifest["chunks"]) == 2
 
     # 1. Submit max-chunks 2
@@ -310,7 +317,7 @@ def test_submit_and_collect_end_to_end_with_retry_merge(tmp_path: Path, monkeypa
     assert req0["key"] == "chunk_000"
     part0 = req0["request"]["contents"][0]["parts"][0]
     assert part0["fileData"]["mimeType"] == "video/mp4"
-    assert part0["videoMetadata"]["fps"] == 1.0
+    assert part0["videoMetadata"]["fps"] == 5.0
     assert part0["mediaProcessing"] == "STATIC"
     gen_cfg = req0["request"]["generationConfig"]
     assert gen_cfg["thinkingConfig"]["thinkingLevel"] == "LOW"
@@ -324,8 +331,8 @@ def test_submit_and_collect_end_to_end_with_retry_merge(tmp_path: Path, monkeypa
     # Only the new batch_requests.jsonl is uploaded (not the 2 MP4s)
     assert len(files_api.uploads) == uploads_before + 1
 
-    # 2. Collect: chunk_000 succeeds (2 active targets), chunk_001 fails validation
-    c0_targets = [t for t in manifest["chunks"][0]["targets"] if not t["is_idle"]][:2]
+    # 2. Collect: chunk_000 succeeds (all 2 targets), chunk_001 fails validation
+    c0_targets = manifest["chunks"][0]["targets"]
     assert len(c0_targets) == 2
     c0_payload = {
         "chunk_id": "chunk_000",
@@ -349,6 +356,7 @@ def test_submit_and_collect_end_to_end_with_retry_merge(tmp_path: Path, monkeypa
             {
                 "key": "chunk_000",
                 "response": {
+                    "usageMetadata": {"promptTokenCount": 1200, "candidatesTokenCount": 90, "totalTokenCount": 1290},
                     "candidates": [
                         {
                             "content": {
@@ -358,7 +366,7 @@ def test_submit_and_collect_end_to_end_with_retry_merge(tmp_path: Path, monkeypa
                                 ]
                             }
                         }
-                    ]
+                    ],
                 },
             }
         ),
@@ -371,37 +379,40 @@ def test_submit_and_collect_end_to_end_with_retry_merge(tmp_path: Path, monkeypa
     ]
     files_api.download_payload = ("\n".join(output_lines) + "\n").encode("utf-8")
 
-    # Wait briefly between jobs so batch_output filenames differ
-    res1 = ep.collect_batch(work_dir, poll=True, cleanup=False, client=fake_client)
+    res1 = ep.collect_batch(work_dir, poll=True, cleanup=False, max_idle_ratio=1.0, client=fake_client)
     assert res1["rows_exported"] == 2
     assert res1["retry_chunks"] == ["chunk_001"]
+    assert res1["usage_metadata"]["promptTokenCount"] == 2400
     assert (work_dir / "retry_chunks.txt").read_text(encoding="utf-8").strip() == "chunk_001"
 
     rows = [json.loads(line) for line in (work_dir / "train_gemma4.jsonl").read_text(encoding="utf-8").splitlines()]
     assert len(rows) == 2
     r0 = rows[0]
-    assert r0["system"].startswith("<|think|>You are EchoSight, an autonomous Palworld agent")
+    # P0-1: native Gemma 4 format — system free of literal <|think|>, assistant uses <|channel>thought\n...<channel|>
+    assert r0["system"] == "You are EchoSight, an autonomous Palworld agent."
+    assert "<|think|>" not in r0["system"]
     # Media before text: 4 images + 1 audio_slice + 1 text
     assert [item["type"] for item in r0["user"]] == ["image", "image", "image", "image", "audio_slice", "text"]
     assert r0["user"][-1]["text"] == "Tag: building."
     assert r0["user"][4]["sample_rate"] == 96000
-    assert r0["assistant"].startswith("<thought>Ghost snapped cleanly;")
+    assert r0["assistant"].startswith("<|channel>thought\nGhost snapped cleanly;")
     # Verbatim ground-truth action token joined back
     ticks_by_idx = {t.window_idx: t for t in ep.load_ticks(session_dir)}
-    assert r0["assistant"].endswith("\n" + ticks_by_idx[c0_targets[0]["window_idx"]].action_token)
+    assert r0["assistant"].endswith("\n<channel|>" + ticks_by_idx[c0_targets[0]["window_idx"]].action_token)
 
     # 3. Retry chunk_001 only and verify merge preserves chunk_000 rows + cleanup deletes remote files
     ep.submit_batch(work_dir, only_retry=True, client=fake_client)
-    c1_target = manifest["chunks"][1]["targets"][0]
+    c1_targets = manifest["chunks"][1]["targets"]
     c1_payload = {
         "chunk_id": "chunk_001",
         "annotations": [
             {
-                "window_idx": c1_target["window_idx"],
+                "window_idx": t["window_idx"],
                 "ui_mode": "gameplay",
                 "event_type": "combat_attack",
                 "thought": "Target entered crosshair range; clicking to attack.",
             }
+            for t in c1_targets
         ],
     }
     files_api.download_payload = (
@@ -414,8 +425,8 @@ def test_submit_and_collect_end_to_end_with_retry_merge(tmp_path: Path, monkeypa
         + "\n"
     ).encode("utf-8")
 
-    res2 = ep.collect_batch(work_dir, poll=True, cleanup=True, client=fake_client)
-    assert res2["rows_exported"] == 3
+    res2 = ep.collect_batch(work_dir, poll=True, cleanup=True, max_idle_ratio=1.0, client=fake_client)
+    assert res2["rows_exported"] == 4
     assert res2["retry_chunks"] == []
     assert res2["deleted_remote"] > 0
     assert (work_dir / "retry_chunks.txt").read_text(encoding="utf-8") == ""
@@ -533,7 +544,7 @@ def test_format_dataset_merges_distill_hybrid_and_distill_only(tmp_path: Path) -
     assert by_idx[5]["has_thought"] is True
     assert by_idx[5]["thought"] == "Ghost snapped green on foundation; clicking to place."
     assert by_idx[5]["ui_mode"] == "build_mode"
-    assert by_idx[5]["target"].startswith("<thought>Ghost snapped green on foundation; clicking to place.</thought>\n")
+    assert by_idx[5]["target"].startswith("<|channel>thought\nGhost snapped green on foundation; clicking to place.\n<channel|>")
     assert by_idx[5]["action_token"] in by_idx[5]["target"]
     assert by_idx[4]["has_thought"] is False
     assert by_idx[4]["target"] == by_idx[4]["action_token"]
@@ -680,10 +691,10 @@ def test_formatter_cancel_preserves_previous_manifest_and_files(tmp_path: Path) 
 
 def test_retry_merge_newest_wins_and_scoped_cleanup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """P1 (M1, M2, M3): Newest batch output wins on retry, and --cleanup preserves in-flight job files."""
-    session_dir = _make_session(tmp_path, num_windows=1000, click_indices={10, 910})
+    session_dir = _make_session(tmp_path, num_windows=400, click_indices={10, 310})
     work_dir = tmp_path / "work_merge"
     monkeypatch.setattr(ep, "mux_chunk_mp4", lambda **kw: kw["out_mp4"].write_bytes(b"fake"))
-    manifest = ep.prepare_session(session_dir, work_dir, ffmpeg_bin="ffmpeg")
+    manifest = ep.prepare_session(session_dir, work_dir, max_targets=1, ffmpeg_bin="ffmpeg")
     assert len(manifest["chunks"]) == 2
     t0 = manifest["chunks"][0]["targets"][0]
 
@@ -748,7 +759,7 @@ def test_retry_merge_newest_wins_and_scoped_cleanup(tmp_path: Path, monkeypatch:
     )
     ep.collect_batch(work_dir, poll=False, cleanup=True, client=fake_client)
     exported = [json.loads(ln) for ln in (work_dir / "train_gemma4.jsonl").read_text(encoding="utf-8").splitlines() if ln.strip()]
-    assert exported[0]["assistant"].startswith("<thought>NEW</thought>")
+    assert exported[0]["assistant"].startswith("<|channel>thought\nNEW\n<channel|>")
 
 
 def test_distill_only_without_distill_dir_raises(tmp_path: Path) -> None:
@@ -758,3 +769,270 @@ def test_distill_only_without_distill_dir_raises(tmp_path: Path) -> None:
     session_dir = _make_session(tmp_path / "raw", num_windows=4)
     with pytest.raises(ValueError, match="distill_only=True requires distill_dir"):
         format_dataset(session_dir, tmp_path / "out", distill_dir=None, distill_only=True)
+
+
+# ---------------------------------------------------------------------------
+# Batch 1 (Phase 0) Regression & Security Tests
+# ---------------------------------------------------------------------------
+
+
+def test_p0_3_path_traversal_and_safety_gate_block_uploads(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """P0-3: Path traversal rejected in mux_chunk_mp4 / submit_batch / collect_batch; safety gate blocks online games."""
+    session_dir = _make_session(tmp_path, num_windows=6, click_indices={2})
+    ticks = ep.load_ticks(session_dir)
+    # 1. Traversal in frame_rel
+    bad_tick = ep.TickRecord(
+        **{**ticks[0].__dict__, "frame_rel": "../secret.jpg"},
+    )
+    with pytest.raises(ValueError, match="Refusing frame_rel outside"):
+        ep.mux_chunk_mp4(
+            ffmpeg_bin="ffmpeg",
+            session_dir=session_dir,
+            chunk=[bad_tick],
+            video_hz=5,
+            audio_path=None,
+            audio_sample_rate=96000,
+            out_mp4=tmp_path / "out.mp4",
+        )
+
+    # 2. Protected game blocked before any upload
+    bad_session = _make_session(tmp_path / "bad_game", num_windows=6, game="ARC Raiders", click_indices={2})
+    work_bad = tmp_path / "work_bad"
+    monkeypatch.setattr(ep, "mux_chunk_mp4", lambda **kw: kw["out_mp4"].write_bytes(b"fake"))
+    ep.prepare_session(bad_session, work_bad, ffmpeg_bin="ffmpeg")
+    fake_client = SimpleNamespace(files=_FakeFilesAPI(), batches=_FakeBatchesAPI())
+    with pytest.raises(RuntimeError, match="Safety Guard blocked cloud upload"):
+        ep.submit_batch(work_bad, client=fake_client)
+    assert len(fake_client.files.uploads) == 0
+
+    # 3. Traversal in mp4_rel in chunks_manifest.json
+    work_trav = tmp_path / "work_trav"
+    ep.prepare_session(session_dir, work_trav, ffmpeg_bin="ffmpeg")
+    m_path = work_trav / "chunks_manifest.json"
+    m = json.loads(m_path.read_text(encoding="utf-8"))
+    m["chunks"][0]["mp4_rel"] = "../outside.mp4"
+    m_path.write_text(json.dumps(m), encoding="utf-8")
+    with pytest.raises(ValueError, match="Refusing mp4_rel outside"):
+        ep.submit_batch(work_trav, client=fake_client)
+
+
+def test_p0_3_dry_run_and_preflight_model_check(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """P0-3: --dry-run estimates cost with zero uploads; pre-flight models.get(model) runs before MP4 uploads."""
+    session_dir = _make_session(tmp_path, num_windows=20, click_indices={2, 4, 6, 8})
+    work_dir = tmp_path / "work_dry"
+    monkeypatch.setattr(ep, "mux_chunk_mp4", lambda **kw: kw["out_mp4"].write_bytes(b"fake"))
+    ep.prepare_session(session_dir, work_dir, ffmpeg_bin="ffmpeg")
+
+    files_api = _FakeFilesAPI()
+    batches_api = _FakeBatchesAPI()
+    models_checked: list[str] = []
+
+    class _ModelsAPI:
+        def get(self, *, model: str) -> SimpleNamespace:
+            models_checked.append(model)
+            if model == "bad-model":
+                raise RuntimeError("404 NOT_FOUND")
+            return SimpleNamespace(name=model)
+
+    fake_client = SimpleNamespace(files=files_api, batches=batches_api, models=_ModelsAPI())
+
+    dry = ep.submit_batch(work_dir, dry_run=True, client=fake_client)
+    assert dry["dry_run"] is True
+    assert dry["chunks_count"] == 1
+    assert dry["est_input_tokens"] > 0
+    assert len(files_api.uploads) == 0
+
+    with pytest.raises(RuntimeError, match="Pre-flight model check failed"):
+        ep.submit_batch(work_dir, model="bad-model", client=fake_client)
+    assert len(files_api.uploads) == 0
+    assert models_checked == ["bad-model"]
+
+
+def test_p0_4_downscale_referenced_frames_handles_empty_frame_rel(tmp_path: Path) -> None:
+    """P0-4: Empty frame_rel does not crash _downscale_referenced_frames; valid frames write atomically."""
+    session_dir = _make_session(tmp_path, num_windows=4)
+    _write_real_jpegs(session_dir, 5)
+    ticks = ep.load_ticks(session_dir)
+    tick_map = {t.window_idx: t for t in ticks}
+    tick_map[0] = ep.TickRecord(**{**tick_map[0].__dict__, "frame_rel": ""})
+
+    work_dir = tmp_path / "work_ds"
+    written = ep._downscale_referenced_frames(
+        session_dir=session_dir,
+        work_dir=work_dir,
+        tick_by_window=tick_map,
+        referenced_indices=[0, 1],
+    )
+    assert written == 1
+    assert not (work_dir / "frames_720p" / "000000.jpg").exists()
+    assert (work_dir / "frames_720p" / "000001.jpg").is_file()
+
+
+def test_p0_5_prompt_is_strictly_clip_relative(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """P0-5: build_chunk_prompt uses clip-relative video_time/clip_t and omits session-relative frame_t."""
+    session_dir = _make_session(tmp_path, num_windows=10, click_indices={5})
+    work_dir = tmp_path / "work_prompt"
+    monkeypatch.setattr(ep, "mux_chunk_mp4", lambda **kw: kw["out_mp4"].write_bytes(b"fake"))
+    manifest = ep.prepare_session(session_dir, work_dir, ffmpeg_bin="ffmpeg")
+    prompt = ep.build_chunk_prompt(manifest["chunks"][0], manifest)
+    assert "clip_t=" in prompt
+    assert "frame_t=" not in prompt
+
+
+def test_p1_12_real_mux_chunk_mp4_null_frames_and_wav_header_sr(tmp_path: Path) -> None:
+    """P0/P1-12: Un-mocked mux_chunk_mp4 handles leading/middle null frames and reads real WAV header SR."""
+    ffmpeg_bin = ep.find_ffmpeg()
+    if not ffmpeg_bin:
+        pytest.skip("ffmpeg not installed in test environment")
+
+    session_dir = _make_session(tmp_path, num_windows=6, with_audio=False)
+    _write_real_jpegs(session_dir, 7)
+
+    # Write a 48 kHz WAV even though meta.json claims 96 kHz — mux_chunk_mp4 must read header SR (48 kHz)
+    wav_path = session_dir / "audio_stereo.wav"
+    with wave.open(str(wav_path), "wb") as wf:
+        wf.setnchannels(2)
+        wf.setsampwidth(2)
+        wf.setframerate(48000)
+        wf.writeframes(np.zeros((6 * 9600, 2), dtype=np.int16).tobytes())
+
+    ticks = ep.load_ticks(session_dir)
+    # Null out leading (idx 0) and middle (idx 3) frames
+    patched = [
+        ep.TickRecord(
+            **{
+                **t.__dict__,
+                "frame_rel": "" if t.window_idx in (0, 3) else t.frame_rel,
+                "audio_sample_start": t.window_idx * 9600,
+                "audio_sample_end": (t.window_idx + 1) * 9600,
+            }
+        )
+        for t in ticks
+    ]
+    out_mp4 = tmp_path / "real_chunk.mp4"
+    ep.mux_chunk_mp4(
+        ffmpeg_bin=ffmpeg_bin,
+        session_dir=session_dir,
+        chunk=patched,
+        video_hz=5,
+        audio_path=wav_path,
+        audio_sample_rate=96000,  # intentionally wrong meta SR; header is 48000
+        out_mp4=out_mp4,
+    )
+    assert out_mp4.is_file()
+    assert out_mp4.stat().st_size > 1000
+
+
+def test_p2_2_multi_session_prepare_and_partial_retry(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """P2-2 & M1: prepare_multi_session queues multiple short sessions; partial chunk responses re-queue."""
+    s1 = _make_session(tmp_path / "s1", num_windows=12, game="Palworld", tag="building", click_indices={2, 4, 6, 8})
+    s2 = _make_session(tmp_path / "s2", num_windows=12, game="Cyberpunk 2077", tag="combat", click_indices={1, 3, 5, 7})
+    work_dir = tmp_path / "work_multi"
+    monkeypatch.setattr(ep, "mux_chunk_mp4", lambda **kw: kw["out_mp4"].write_bytes(b"fake"))
+
+    manifest = ep.prepare_multi_session([s1, s2], work_dir, max_targets=2, ffmpeg_bin="ffmpeg")
+    assert manifest["multi_session"] is True
+    assert len(manifest["chunks"]) == 2
+    assert {c["game"] for c in manifest["chunks"]} == {"Palworld", "Cyberpunk 2077"}
+
+    files_api = _FakeFilesAPI()
+    batches_api = _FakeBatchesAPI()
+    fake_client = SimpleNamespace(files=files_api, batches=batches_api)
+    ep.submit_batch(work_dir, client=fake_client)
+
+    # Return only 1 of 2 targets for chunk 0 -> M1 must re-queue chunk 0
+    c0 = manifest["chunks"][0]
+    c0_partial = {
+        "chunk_id": c0["chunk_id"],
+        "annotations": [
+            {
+                "window_idx": c0["targets"][0]["window_idx"],
+                "ui_mode": "gameplay",
+                "event_type": "click",
+                "thought": "Partial response covering 1 of 2 targets.",
+            }
+        ],
+    }
+    files_api.download_payload = (
+        json.dumps(
+            {
+                "key": c0["chunk_id"],
+                "response": {"candidates": [{"content": {"parts": [{"text": json.dumps(c0_partial)}]}}]},
+            }
+        )
+        + "\n"
+    ).encode("utf-8")
+    res = ep.collect_batch(work_dir, poll=True, client=fake_client)
+    assert c0["chunk_id"] in res["retry_chunks"]
+
+
+def test_p0_formatter_mid_run_exception_preserves_previous_manifest(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """P0 (H4): Mid-run exception during format_dataset preserves previous dataset.jsonl and assets."""
+    from echosight import format_dataset as fd
+
+    session_dir = _make_session(tmp_path / "raw", num_windows=6)
+    _write_real_jpegs(session_dir, 7)
+    out_dir = tmp_path / "fmt"
+    manifest = fd.format_dataset(session_dir, out_dir, width=320, height=180)
+    orig_text = manifest.read_text(encoding="utf-8")
+
+    def _boom(*args: object, **kwargs: object) -> object:
+        raise OSError("Simulated mid-run disk failure")
+
+    monkeypatch.setattr(fd, "write_mono_wav_int16", _boom)
+    with pytest.raises(OSError, match="Simulated mid-run disk failure"):
+        fd.format_dataset(session_dir, out_dir, width=320, height=180)
+
+    assert manifest.read_text(encoding="utf-8") == orig_text
+    assert not list(out_dir.glob(".staging_*"))
+
+
+def test_p1_2_stall_audio_keeps_trailing_causal_window_and_p1_11_hybrid_history(tmp_path: Path) -> None:
+    """P1-2: >200 ms audio span keeps trailing 200 ms; P1-11: hybrid mode preserves stale history frames."""
+    from echosight.format_dataset import format_dataset, stereo_to_mono_16khz
+
+    # P1-2 unit test: first 200 ms = silence (0), trailing 200 ms = loud (+10000)
+    sr = 16000
+    first_200ms = np.zeros((3200, 2), dtype=np.int16)
+    last_200ms = np.full((3200, 2), 10000, dtype=np.int16)
+    combined = np.concatenate([first_200ms, last_200ms], axis=0)
+    out = stereo_to_mono_16khz(combined, src_sample_rate=sr, target_sample_rate=16000, target_duration_ms=200)
+    assert len(out) == 3200
+    assert int(np.mean(out)) > 9000
+
+    # P1-11 hybrid mode: window 4 is stale DXGI, window 5 is annotated -> frame 4 must exist on disk for history
+    session_dir = _make_session(tmp_path / "raw_h", num_windows=8, stale_indices={4}, click_indices={5})
+    _write_real_jpegs(session_dir, 9)
+    distill_dir = tmp_path / "distill_h"
+    distill_dir.mkdir()
+    (distill_dir / "chunks_manifest.json").write_text(json.dumps({"session_dir": str(session_dir.resolve())}), encoding="utf-8")
+    (distill_dir / "train_gemma4.jsonl").write_text(
+        json.dumps(
+            {
+                "system": "You are EchoSight, an autonomous Palworld agent.",
+                "user": [{"type": "text", "text": "Tag: building."}],
+                "assistant": "<|channel>thought\nChecking history frame 4.\n<channel|><|action_start|> 0 0 0 ; LMB ; LMB ; None ; None ; None ; None <|action_end|>",
+                "meta": {"window_idx": 5, "chunk_id": "chunk_000", "ui_mode": "gameplay", "event_type": "click"},
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    out_hybrid = tmp_path / "fmt_h"
+    manifest = format_dataset(
+        session_dir,
+        out_hybrid,
+        width=320,
+        height=180,
+        skip_stale_dxgi=True,
+        distill_dir=distill_dir,
+        distill_only=False,
+    )
+    rows = [json.loads(ln) for ln in manifest.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    by_idx = {r["window_idx"]: r for r in rows}
+    assert 4 not in by_idx  # stale row not emitted as training target
+    assert 5 in by_idx
+    # C-4: Stale history frame 000004.jpg MUST actually be written to disk and referenced!
+    assert any(rel.endswith("000004.jpg") for rel in by_idx[5]["history_images"])
+    for rel_img in by_idx[5]["history_images"]:
+        assert (out_hybrid / rel_img).is_file()

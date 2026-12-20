@@ -19,6 +19,7 @@ import shutil
 import sys
 import tempfile
 import threading
+import time
 import wave
 from collections.abc import Callable
 from pathlib import Path
@@ -28,142 +29,27 @@ import cv2
 import numpy as np
 
 from echosight.capture_audio import fold_to_stereo_int16
-from echosight.config import CaptureConfig, sanitize_slug
+from echosight.config import CaptureConfig, is_non_game_fg_window, sanitize_slug
+from echosight.wav_utils import _SegmentedWavReader, read_wav_int16, read_wav_slice_int16  # noqa: F401
 
 logger = logging.getLogger(__name__)
 
 _TRAILING_NUM_RE = re.compile(r"^(.*?)_(\d+)$")
 _DATE_EXACT_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
-_THOUGHT_TAG_RE = re.compile(r"<thought>(.*?)</thought>", re.DOTALL)
+_GEMMA4_THOUGHT_RE = re.compile(r"<\|channel>thought\n(.*?)\n<channel\|>", re.DOTALL)
+_LEGACY_THOUGHT_RE = re.compile(r"<thought>(.*?)</thought>", re.DOTALL)
 
 
-def read_wav_int16(wav_path: Path) -> tuple[np.ndarray, int]:
-    """Read a small PCM16 WAV file into shape (num_frames, num_channels) int16 array."""
-    with wave.open(str(wav_path), "rb") as wf:
-        channels = wf.getnchannels()
-        sample_rate = wf.getframerate()
-        sampwidth = wf.getsampwidth()
-        if sampwidth != 2:
-            raise ValueError(f"Expected 16-bit PCM WAV, got {sampwidth * 8}-bit: {wav_path}")
-        raw_bytes = wf.readframes(wf.getnframes())
-
-    if not raw_bytes:
-        return np.zeros((0, channels), dtype=np.int16), sample_rate
-
-    frame_bytes = 2 * channels
-    if len(raw_bytes) % frame_bytes != 0:
-        raw_bytes = raw_bytes[: len(raw_bytes) - (len(raw_bytes) % frame_bytes)]
-    samples = np.frombuffer(raw_bytes, dtype=np.int16).reshape(-1, channels)
-    return samples, sample_rate
-
-
-def read_wav_slice_int16(
-    wf: wave.Wave_read,
-    start_frame: int,
-    end_frame: int,
-) -> np.ndarray:
-    """Seek and read only [start_frame, end_frame) from an open PCM16 Wave_read handle."""
-    sampwidth = wf.getsampwidth()
-    if sampwidth != 2:
-        raise ValueError(f"Expected 16-bit PCM WAV, got {sampwidth * 8}-bit audio.")
-    total_frames = wf.getnframes()
-    channels = wf.getnchannels()
-    s = max(0, min(start_frame, total_frames))
-    e = max(s, min(end_frame, total_frames))
-    count = e - s
-    if count <= 0:
-        return np.zeros((0, channels), dtype=np.int16)
-    wf.setpos(s)
-    raw_bytes = wf.readframes(count)
-    if not raw_bytes:
-        return np.zeros((0, channels), dtype=np.int16)
-    frame_bytes = 2 * channels
-    if len(raw_bytes) % frame_bytes != 0:
-        raw_bytes = raw_bytes[: len(raw_bytes) - (len(raw_bytes) % frame_bytes)]
-        if not raw_bytes:
-            return np.zeros((0, channels), dtype=np.int16)
-    return np.frombuffer(raw_bytes, dtype=np.int16).reshape(-1, channels)
-
-
-class _SegmentedWavReader:
-    """Streams PCM16 slices seamlessly across one or more rolled-over WAV segments."""
-
-    def __init__(self, session_dir: Path, meta: dict) -> None:
-        self._handles: list[tuple[int, int, wave.Wave_read]] = []  # (start_frame, end_frame, wf)
-        self.sample_rate: int = 48000
-        self.channels: int = 2
-
-        segment_entries = meta.get("audio_segments")
-        paths_with_starts: list[tuple[int, Path]] = []
-        if isinstance(segment_entries, list) and segment_entries:
-            for entry in segment_entries:
-                if isinstance(entry, dict) and entry.get("file"):
-                    p = (session_dir / Path(str(entry["file"])).name)
-                    if p.exists():
-                        paths_with_starts.append((int(entry.get("start_frame", 0)), p))
-        if not paths_with_starts:
-            preferred = meta.get("audio_filename")
-            candidates = []
-            if isinstance(preferred, str) and preferred:
-                candidates.append(session_dir / Path(preferred).name)
-            candidates.extend([session_dir / "audio_stereo.wav", session_dir / "audio_raw.wav"])
-            for cand in candidates:
-                if cand.exists():
-                    paths_with_starts.append((0, cand))
-                    break
-
-        running_start = 0
+def _replace_with_retry(src: Path, dst: Path, *, retries: int = 5, delay_s: float = 0.05) -> None:
+    """Atomically replace dst with src, retrying transient Windows PermissionError locks (L3/P1-10)."""
+    for attempt in range(retries):
         try:
-            for declared_start, wav_path in paths_with_starts:
-                wf = wave.open(str(wav_path), "rb")
-                try:
-                    if wf.getsampwidth() != 2:
-                        sw = wf.getsampwidth()
-                        raise ValueError(f"Expected 16-bit PCM WAV, got {sw * 8}-bit: {wav_path}")
-                    sr = wf.getframerate()
-                    ch = wf.getnchannels()
-                    if not self._handles:
-                        self.sample_rate = sr
-                        self.channels = ch
-                    elif sr != self.sample_rate or ch != self.channels:
-                        raise ValueError(
-                            f"WAV segment {wav_path.name} format mismatch: "
-                            f"expected {self.sample_rate}Hz/{self.channels}ch, got {sr}Hz/{ch}ch"
-                        )
-                    nframes = wf.getnframes()
-                    seg_start = declared_start if declared_start >= running_start else running_start
-                    seg_end = seg_start + nframes
-                    self._handles.append((seg_start, seg_end, wf))
-                    running_start = seg_end
-                except Exception:
-                    wf.close()
-                    raise
-        except Exception:
-            self.close()
-            raise
-
-    def read_slice(self, start_frame: int, end_frame: int) -> np.ndarray:
-        if not self._handles or end_frame <= start_frame:
-            return np.zeros((0, self.channels), dtype=np.int16)
-        chunks: list[np.ndarray] = []
-        for seg_start, seg_end, wf in self._handles:
-            lo = max(start_frame, seg_start)
-            hi = min(end_frame, seg_end)
-            if hi > lo:
-                chunks.append(read_wav_slice_int16(wf, lo - seg_start, hi - seg_start))
-        if not chunks:
-            return np.zeros((0, self.channels), dtype=np.int16)
-        if len(chunks) == 1:
-            return chunks[0]
-        return np.concatenate(chunks, axis=0)
-
-    def close(self) -> None:
-        for _s, _e, wf in self._handles:
-            try:
-                wf.close()
-            except Exception:
-                pass
-        self._handles.clear()
+            os.replace(src, dst)
+            return
+        except PermissionError:
+            if attempt + 1 >= retries:
+                raise
+            time.sleep(delay_s * (attempt + 1))
 
 
 def _fir_tap_count(
@@ -275,7 +161,8 @@ def stereo_to_mono_16khz(
     if len(mono) < target_samples:
         mono = np.pad(mono, (0, target_samples - len(mono)), mode="constant")
     elif len(mono) > target_samples:
-        mono = mono[:target_samples]
+        # Keep the trailing causal window immediately preceding the action tick (P1-2)
+        mono = mono[-target_samples:]
 
     return np.clip(np.round(mono), -32768, 32767).astype(np.int16)
 
@@ -318,24 +205,62 @@ def _session_path_sort_key(path: Path) -> tuple[str, str, int]:
     return (str(path.parent).lower(), name.lower(), 0)
 
 
+_SKIP_SCAN_DIRS = frozenset({"frames", "audio", "frames_720p", "chunks", "__pycache__", ".git"})
+
+
 def discover_sessions(raw_dir: Path) -> list[Path]:
-    """Find all raw session directories under raw_dir containing ticks.jsonl (natural sort)."""
+    """Find all raw session directories under raw_dir containing ticks.jsonl via fast os.scandir."""
+    if not raw_dir.exists():
+        return []
     if (raw_dir / "ticks.jsonl").exists():
         return [raw_dir]
-    return sorted((p.parent for p in raw_dir.rglob("ticks.jsonl")), key=_session_path_sort_key)
+
+    found: list[Path] = []
+    stack: list[Path] = [raw_dir]
+    while stack:
+        current = stack.pop()
+        try:
+            with os.scandir(current) as it:
+                subdirs: list[Path] = []
+                has_ticks = False
+                for entry in it:
+                    if entry.name == "ticks.jsonl" and entry.is_file(follow_symlinks=False):
+                        has_ticks = True
+                    elif entry.is_dir(follow_symlinks=False):
+                        if entry.name.lower() not in _SKIP_SCAN_DIRS and not entry.name.startswith(".staging_"):
+                            subdirs.append(Path(entry.path))
+                if has_ticks:
+                    found.append(current)
+                else:
+                    stack.extend(subdirs)
+        except OSError:
+            continue
+    return sorted(found, key=_session_path_sort_key)
 
 
 def _extract_thought_text(assistant_text: str) -> str:
-    """Extract inner text from a <thought>...</thought> block if present."""
-    match = _THOUGHT_TAG_RE.search(assistant_text)
+    """Extract inner text from native Gemma 4 (<|channel>thought...<channel|>) or legacy <thought> blocks."""
+    match = _GEMMA4_THOUGHT_RE.search(assistant_text)
+    if match:
+        return match.group(1).strip()
+    match = _LEGACY_THOUGHT_RE.search(assistant_text)
     return match.group(1).strip() if match else ""
 
 
-def load_distill_annotations(train_jsonl: Path) -> dict[int, dict[str, str]]:
-    """Load Gemini teacher annotations keyed by window_idx from train_gemma4.jsonl."""
+def load_distill_annotations(
+    train_jsonl: Path,
+    *,
+    session_dir: Path | None = None,
+) -> dict[int, dict[str, str]]:
+    """Load Gemini teacher annotations keyed by window_idx from train_gemma4.jsonl.
+
+    When *session_dir* is given and a row carries ``meta.session_dir`` (multi-session batches),
+    only rows belonging to that session are loaded so overlapping window indices never collide (C-3).
+    """
     annotations: dict[int, dict[str, str]] = {}
     if not train_jsonl.exists():
         return annotations
+    target_resolved = session_dir.resolve() if session_dir is not None else None
     with train_jsonl.open("r", encoding="utf-8") as fh:
         for line_no, raw_line in enumerate(fh, start=1):
             line = raw_line.strip()
@@ -351,6 +276,13 @@ def load_distill_annotations(train_jsonl: Path) -> dict[int, dict[str, str]]:
             meta = row.get("meta")
             if not isinstance(meta, dict) or "window_idx" not in meta:
                 continue
+            row_sdir = meta.get("session_dir")
+            if target_resolved is not None and isinstance(row_sdir, str) and row_sdir.strip():
+                try:
+                    if Path(row_sdir).resolve() != target_resolved:
+                        continue
+                except OSError:
+                    continue
             try:
                 win_idx = int(meta["window_idx"])
             except (TypeError, ValueError):
@@ -362,7 +294,11 @@ def load_distill_annotations(train_jsonl: Path) -> dict[int, dict[str, str]]:
             if win_idx in annotations:
                 logger.warning("Duplicate window_idx %d in %s; keeping latest row.", win_idx, train_jsonl)
             after_thought = ""
-            if "</thought>" in assistant_text:
+            if "\n<channel|>" in assistant_text:
+                after_thought = assistant_text.split("\n<channel|>", 1)[1].strip()
+            elif "<channel|>" in assistant_text:
+                after_thought = assistant_text.split("<channel|>", 1)[1].strip()
+            elif "</thought>" in assistant_text:
                 after_thought = assistant_text.split("</thought>", 1)[1].strip()
             annotations[win_idx] = {
                 "thought": thought,
@@ -375,7 +311,7 @@ def load_distill_annotations(train_jsonl: Path) -> dict[int, dict[str, str]]:
 
 
 def index_distill_outputs(distill_dir: Path) -> tuple[dict[Path, Path], dict[str, list[Path]]]:
-    """Index train_gemma4.jsonl files under distill_dir by exact session_dir and folder name."""
+    """Index train_gemma4.jsonl files under distill_dir by exact session_dir(s) and folder name (C-3)."""
     by_exact: dict[Path, Path] = {}
     by_name: dict[str, list[Path]] = {}
     if not distill_dir.exists():
@@ -389,19 +325,34 @@ def index_distill_outputs(distill_dir: Path) -> tuple[dict[Path, Path], dict[str
 
     for train_path in candidates:
         manifest_path = train_path.parent / "chunks_manifest.json"
+        indexed_any = False
         if manifest_path.exists():
             try:
                 manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-                sess_str = manifest.get("session_dir") if isinstance(manifest, dict) else None
-                if isinstance(sess_str, str) and sess_str.strip():
-                    sess_path = Path(sess_str)
-                    by_exact[sess_path.resolve()] = train_path
-                    by_name.setdefault(sess_path.name.lower(), []).append(train_path)
-                    continue
+                if isinstance(manifest, dict):
+                    # Multi-session manifest: index EVERY source session (C-3)
+                    sessions_list = manifest.get("sessions")
+                    if isinstance(sessions_list, list) and sessions_list:
+                        for s_entry in sessions_list:
+                            if isinstance(s_entry, dict) and isinstance(s_entry.get("session_dir"), str):
+                                s_str = s_entry["session_dir"].strip()
+                                if s_str:
+                                    sp = Path(s_str)
+                                    by_exact[sp.resolve()] = train_path
+                                    by_name.setdefault(sp.name.lower(), []).append(train_path)
+                                    indexed_any = True
+                    sess_str = manifest.get("session_dir")
+                    if isinstance(sess_str, str) and sess_str.strip():
+                        sess_path = Path(sess_str)
+                        by_exact[sess_path.resolve()] = train_path
+                        if train_path not in by_name.setdefault(sess_path.name.lower(), []):
+                            by_name[sess_path.name.lower()].append(train_path)
+                        indexed_any = True
             except Exception as exc:
                 logger.warning("Failed reading %s: %s", manifest_path, exc)
-        # Fallback: match by work directory folder name
-        by_name.setdefault(train_path.parent.name.lower(), []).append(train_path)
+        if not indexed_any:
+            # Fallback: match by work directory folder name
+            by_name.setdefault(train_path.parent.name.lower(), []).append(train_path)
 
     return by_exact, by_name
 
@@ -568,8 +519,9 @@ def format_session(
     annotated_rows = 0
     prev_dxgi_ts: float | None = None
 
+    # C-4: Populate needed_history_frames whenever annotations exist (both distill_only and hybrid mode!)
     needed_history_frames: set[int] = set()
-    if distill_only and annotations_by_window:
+    if annotations_by_window:
         for w_idx in annotations_by_window:
             for offset in (3, 2, 1, 0):
                 needed_history_frames.add(max(0, w_idx - offset))
@@ -619,8 +571,17 @@ def format_session(
                     skipped_rows += 1
                     continue
 
+                # C-2: Skip alt-tabbed non-game desktop/browser/password-manager windows
+                if is_non_game_fg_window(row.get("fg_window"), display_game):
+                    skipped_rows += 1
+                    continue
+
                 ann = annotations_by_window.get(win_idx) if annotations_by_window is not None else None
-                is_history_only = bool(distill_only and ann is None and win_idx in needed_history_frames)
+                is_history_only = bool(
+                    ann is None
+                    and win_idx in needed_history_frames
+                    and (distill_only or (skip_stale_dxgi and is_stale_dxgi))
+                )
 
                 if distill_only and ann is None and not is_history_only:
                     continue
@@ -663,6 +624,12 @@ def format_session(
                     skipped_rows += 1
                     continue
 
+                # If an OS stall made the recorded span longer than audio_window_ms, keep the
+                # trailing causal 200 ms immediately preceding the action window (P1-2).
+                window_frames = int(round(audio_reader.sample_rate * (audio_window_ms / 1000.0)))
+                if window_frames > 0 and (a_end - a_start) > window_frames:
+                    a_start = a_end - window_frames
+
                 fir_pad = (
                     _fir_tap_count(audio_reader.sample_rate, target_audio_sr) // 2
                     if audio_reader.sample_rate > target_audio_sr
@@ -701,10 +668,14 @@ def format_session(
                         exp_tok = ann.get("expected_action_token", "")
                         if exp_tok and exp_tok != action_token:
                             logger.warning(
-                                "Session %s window %d: distill action_token differs from ticks.jsonl; keeping verbatim ticks.jsonl token.",
+                                "Session %s window %d: distill action_token mismatch (%r != %r); rejecting annotation (C-3).",
                                 session_dir.name,
                                 win_idx,
+                                exp_tok[:40],
+                                action_token[:40],
                             )
+                            ann = None
+                    if ann is not None:
                         hist_imgs = _build_fixed_history_images(
                             out_frames_dir=out_frames_dir,
                             manifest_root=write_root,
@@ -717,9 +688,11 @@ def format_session(
                         rec["event_type"] = ann["event_type"]
                         rec["chunk_id"] = ann["chunk_id"]
                         rec["history_images"] = hist_imgs
-                        rec["target"] = f"<thought>{ann['thought']}</thought>\n{action_token}"
+                        rec["target"] = f"<|channel>thought\n{ann['thought']}\n<channel|>{action_token}"
                         annotated_rows += 1
                     else:
+                        if distill_only:
+                            continue
                         rec["has_thought"] = False
                         rec["target"] = action_token
 
@@ -808,7 +781,11 @@ def format_dataset(
                         distill_by_name,
                         single_work_dir=single_distill_dir,
                     )
-                    annotations = load_distill_annotations(train_path) if train_path is not None else {}
+                    annotations = (
+                        load_distill_annotations(train_path, session_dir=sdir)
+                        if train_path is not None
+                        else {}
+                    )
 
                 before_pos = mf.tell()
                 format_session(
@@ -845,13 +822,18 @@ def format_dataset(
                     print(f"[FMT] {sdir.name}: {sess_windows} windows formatted")
 
             if cancel_event is None or not cancel_event.is_set():
+                if distill_only and total_windows == 0:
+                    raise ValueError(
+                        f"distill_only=True matched 0 annotated windows under {distill_dir}; "
+                        "preserving any existing dataset.jsonl."
+                    )
                 mf.flush()
                 os.fsync(mf.fileno())
                 completed = True
 
         if completed:
             _commit_staged_sessions(staging_root, out_dir)
-            os.replace(manifest_tmp, manifest_path)
+            _replace_with_retry(manifest_tmp, manifest_path)
     finally:
         if staging_root.exists():
             shutil.rmtree(staging_root, ignore_errors=True)

@@ -226,6 +226,7 @@ class EchoSightHubApp:
             refresh_disk=self._refresh_disk_info,
             reopen_setup_wizard=self._open_setup_wizard,
             check_online_safety=self._check_online_safety,
+            sync_tabs=self._sync_all_tabs,
         )
 
         self._build_layout()
@@ -426,12 +427,14 @@ class EchoSightHubApp:
     # Hub Context Callbacks
     # ------------------------------------------------------------------
 
-    def _save_settings(self) -> None:
+    def _save_settings(self) -> bool:
         try:
             self.config_store.save(self.settings)
+            return True
         except RuntimeError as exc:
             self._append_log(f"[ERROR] {exc}")
             messagebox.showerror("Secure Key Storage Error", str(exc))
+            return False
 
     def _send_to_replay(self, session_dir: Path) -> None:
         self.replay_tab.set_session(session_dir)
@@ -603,6 +606,11 @@ class EchoSightHubApp:
             self.recorder.stop()
         if self.replayer.is_running:
             self.replayer.stop()
+        # H-23: Also cancel Distill/Formatter workers on Safety Guard trip
+        if hasattr(self, "distill_tab") and getattr(self.distill_tab, "_running", False):
+            self.distill_tab.cancel()
+        if hasattr(self, "formatter_tab") and getattr(self.formatter_tab, "_running", False):
+            self.formatter_tab._cancel()
         if was_active:
             release_all_active_injectors(force_os_poll=True)
 
@@ -629,7 +637,7 @@ class EchoSightHubApp:
         self._append_log(f"[SAFETY GUARD] {action_note}: {details}")
         self.telemetry.publish(
             TelemetrySnapshot(
-                state="IDLE",
+                state="SAFETY GUARD",
                 health="WARN",
                 health_note="Online game guard",
             )
@@ -753,8 +761,7 @@ class EchoSightHubApp:
                 toggle_edge
                 and self.settings.global_hotkeys_enabled
                 and not self._wizard_open
-                and not getattr(self.formatter_tab, "_running", False)
-                and not getattr(self.distill_tab, "_running", False)
+                and not self.ctx.is_any_task_busy()[0]
                 and self._safety_alert_dialog is None
             ):
                 self._append_log("[HOTKEY] F9 detected — starting recording.")
@@ -818,10 +825,26 @@ class EchoSightHubApp:
 
         self.recorder_tab.update_telemetry(snap)
         self.replay_tab.update_telemetry(snap)
+        self.agent_tab.update_telemetry(snap)
         self.overlay.update_telemetry(snap)
         if snap.state == "IDLE":
             # Prevent F9 that just stopped replay or recording from re-triggering a new recording
             self._idle_hotkeys.reset()
+
+    def _sync_all_tabs(self) -> None:
+        """Propagate Settings changes to Recorder, Distill, Formatter, Agent, and Settings tabs (H-20/H-21)."""
+        for tab in (
+            getattr(self, "recorder_tab", None),
+            getattr(self, "distill_tab", None),
+            getattr(self, "formatter_tab", None),
+            getattr(self, "agent_tab", None),
+            getattr(self, "settings_tab", None),
+        ):
+            if tab is not None and hasattr(tab, "sync_from_settings"):
+                try:
+                    tab.sync_from_settings()
+                except Exception:
+                    pass
 
     def _refresh_disk_info(self) -> None:
         raw_path = Path(self.settings.raw_data_root)

@@ -1324,11 +1324,13 @@ def test_audit_es11_es12_es13_es16_es19_es22_es25(tmp_path: Path, monkeypatch: p
     assert stalled is True
     assert nxt > 11.0
 
-    # ES-16: ConfigStore clamps invalid overlay_custom_x, overlay_position, ui_theme, capture_resolution
+    # ES-16 / P1-10: ConfigStore clamps invalid fields while preserving unrelated sibling keys
     cfg_path = tmp_path / "bad_cfg.json"
     cfg_path.write_text(
         json.dumps(
             {
+                "last_game": "Cyberpunk 2077",
+                "jpeg_quality": 85,
                 "overlay_custom_x": "bad",
                 "overlay_position": "mars",
                 "ui_theme": "neon",
@@ -1338,6 +1340,8 @@ def test_audit_es11_es12_es13_es16_es19_es22_es25(tmp_path: Path, monkeypatch: p
         encoding="utf-8",
     )
     loaded = ConfigStore(path=cfg_path).load()
+    assert loaded.last_game == "Cyberpunk 2077"
+    assert loaded.jpeg_quality == 85
     assert loaded.overlay_custom_x is None
     assert loaded.overlay_position == "top-right"
     assert loaded.ui_theme == "echosight"

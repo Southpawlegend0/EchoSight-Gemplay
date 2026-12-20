@@ -1,0 +1,8 @@
+slug: palworld
+game_name: Palworld
+goal: Gather resources, construct and upgrade base structures, catch and command Pals, and explore islands.
+key_description: |
+  Movement: W/A/S/D move, Space jump/glide, Shift sprint, C crouch/roll.
+  Actions & Combat: LMB attack/mine/place, RMB aim/cancel, R reload, E throw Pal sphere, Q Pal partner skill, F interact/craft/work, 1/3 cycle active Pal, Scroll cycle weapon.
+  Building & Menus: B build menu, Tab inventory/party, M map, V disassemble mode, Esc pause.
+notes: Single-player offline only. Keep Mouse5 (X2) unbound in-game when Think-Aloud PTT is enabled.

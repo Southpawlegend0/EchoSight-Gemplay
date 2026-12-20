@@ -118,8 +118,9 @@ class ReplayTab(ctk.CTkFrame):
             self.session_var.set(chosen)
 
     def _start_replay(self) -> None:
-        if self.ctx.recorder.is_recording:
-            messagebox.showwarning("Busy", "Stop recording before starting replay.")
+        busy, owner = self.ctx.is_any_task_busy()
+        if busy:
+            messagebox.showwarning("Busy", f"Stop active {owner} before starting replay.")
             return
         sess_path = Path(self.session_var.get().strip())
         if not sess_path.exists():

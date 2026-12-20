@@ -189,6 +189,7 @@ class StatusOverlay:
             "STOPPING": t.warn,
             "REPLAYING": t.accent,
             "FORMATTING": t.warn,
+            "DISTILLING": t.accent,
             "AGENT_LIVE": t.accent,
         }
         dot_clr = state_colors.get(snap.state, t.text_muted)
@@ -215,6 +216,8 @@ class StatusOverlay:
             )
         elif snap.state == "REPLAYING":
             metrics = f"{snap.elapsed_s:5.1f}s  •  drift {snap.clock_drift_ms:+.1f}ms  •  30Hz"
+        elif snap.state in ("DISTILLING", "FORMATTING"):
+            metrics = snap.health_note or snap.state.title()
         else:
             disk_txt = f"{snap.disk_free_gb:.0f} GB free" if snap.disk_free_gb > 0 else "Standby"
             metrics = f"F9 Record  •  F10 Kill  •  {disk_txt}"

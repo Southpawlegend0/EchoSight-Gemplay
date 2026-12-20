@@ -9,6 +9,7 @@ import queue
 import threading
 import time
 import wave
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -230,12 +231,14 @@ class WasapiLoopbackRecorder:
         channel_mode: str = "stereo",
         frames_per_buffer: int = 1024,
         max_wav_bytes: int = _DEFAULT_MAX_WAV_BYTES,
+        on_rollover: Callable[[], None] | None = None,
     ) -> None:
         self.output_wav_path = Path(output_wav_path)
         self.device_name = device_name
         self.channel_mode = channel_mode if channel_mode in ("stereo", "raw") else "stereo"
         self.frames_per_buffer = frames_per_buffer
         self._max_wav_bytes = max(64 * 1024, int(max_wav_bytes))
+        self._on_rollover = on_rollover
 
         self._pa: Any | None = None
         self._stream: Any | None = None
@@ -246,6 +249,8 @@ class WasapiLoopbackRecorder:
         self._writer_thread: threading.Thread | None = None
         self._sample_frames_written = 0
         self._silence_padded_frames = 0
+        self._skipped_silence_frames = 0
+        self._discontinuities: list[dict[str, Any]] = []
         self._dropped_chunks = 0
         self._clock_jump_detected = False
         self._adc_vs_qpc_drift_ms = 0.0
@@ -297,6 +302,16 @@ class WasapiLoopbackRecorder:
             return self._silence_padded_frames
 
     @property
+    def skipped_silence_frames(self) -> int:
+        with self._lock:
+            return self._skipped_silence_frames
+
+    @property
+    def discontinuities(self) -> list[dict[str, Any]]:
+        with self._lock:
+            return [dict(d) for d in self._discontinuities]
+
+    @property
     def bytes_written(self) -> int:
         with self._lock:
             return self._total_bytes_written
@@ -321,12 +336,14 @@ class WasapiLoopbackRecorder:
             return self._sample_frames_written
 
     def expected_sample_index(self, now_mono: float | None = None) -> int:
-        """Return the monotonic-clock-mapped sample frame index on the continuous session timeline."""
+        """Return the monotonic-clock-mapped sample frame index adjusted for capped silence skips (P1-1)."""
         if self._device_info is None or self._start_mono <= 0.0:
             return self.current_sample_index()
         t = time.perf_counter() if now_mono is None else float(now_mono)
         elapsed_s = max(0.0, t - self._start_mono)
-        return int(round(elapsed_s * self._device_info.sample_rate))
+        with self._lock:
+            skipped = self._skipped_silence_frames
+        return max(0, int(round(elapsed_s * self._device_info.sample_rate)) - skipped)
 
     def pad_silence_to_now(self, now_mono: float | None = None) -> int:
         """Return the synchronized monotonic sample index without mutating WAV state off-thread.
@@ -372,10 +389,15 @@ class WasapiLoopbackRecorder:
         suffix = self.output_wav_path.suffix or ".wav"
         return self.output_wav_path.with_name(f"{stem}_part{part_num:02d}{suffix}")
 
-    def _write_pcm_bytes_locked(self, data: bytes, frame_count: int, sample_rate: int) -> None:
-        """Write PCM bytes on the writer thread (caller holds `self._lock`), rolling over at 3.5 GiB."""
+    def _write_pcm_bytes_locked(self, data: bytes, frame_count: int, sample_rate: int) -> bool:
+        """Write PCM bytes on the writer thread (caller holds `self._lock`), rolling over at 3.5 GiB.
+
+        Returns True if a segment rollover occurred (caller must invoke `self._on_rollover`
+        AFTER releasing `self._lock` to avoid self-deadlock — C-1).
+        """
         if self._wav is None or frame_count <= 0 or not data:
-            return
+            return False
+        rolled_over = False
         if (
             self._segment_bytes_written + len(data) > self._max_wav_bytes
             and self._segment_bytes_written > 44
@@ -388,16 +410,19 @@ class WasapiLoopbackRecorder:
                 self._sample_frames_written,
             )
             self._open_wav_segment(next_path, sample_rate, start_frame=self._sample_frames_written)
+            rolled_over = True
         self._wav.writeframes(data)
         self._segment_bytes_written += len(data)
         self._total_bytes_written += len(data)
         self._sample_frames_written += frame_count
+        return rolled_over
 
-    def _write_silence_frames_locked(self, total_frames: int, sample_rate: int) -> None:
+    def _write_silence_frames_locked(self, total_frames: int, sample_rate: int) -> bool:
         """Pad `total_frames` of silence in bounded memory chunks (caller holds `self._lock`)."""
         remaining = int(total_frames)
         if remaining <= 0 or self._wav is None:
-            return
+            return False
+        rolled_any = False
         chunk_bytes_full: bytes | None = None
         while remaining > 0:
             n = min(remaining, _SILENCE_PAD_CHUNK_FRAMES)
@@ -407,9 +432,11 @@ class WasapiLoopbackRecorder:
                 raw = chunk_bytes_full
             else:
                 raw = bytes(n * self._out_channels * 2)
-            self._write_pcm_bytes_locked(raw, n, sample_rate)
+            if self._write_pcm_bytes_locked(raw, n, sample_rate):
+                rolled_any = True
             self._silence_padded_frames += n
             remaining -= n
+        return rolled_any
 
     def start(self) -> AudioDeviceInfo:
         import pyaudiowpatch as pyaudio
@@ -429,6 +456,8 @@ class WasapiLoopbackRecorder:
             self._stop_event.clear()
             self._sample_frames_written = 0
             self._silence_padded_frames = 0
+            self._skipped_silence_frames = 0
+            self._discontinuities = []
             self._dropped_chunks = 0
             self._clock_jump_detected = False
             self._adc_vs_qpc_drift_ms = 0.0
@@ -461,10 +490,9 @@ class WasapiLoopbackRecorder:
                 frames_per_buffer=self.frames_per_buffer,
                 stream_callback=_callback,
             )
-            self._stream.start_stream()
-            # Anchor session clock AFTER stream actually starts so WASAPI init latency doesn't pad Window 0
             self._start_mono = time.perf_counter()
             self._last_audio_mono = self._start_mono
+            self._stream.start_stream()
             return info
         except Exception:
             self.stop()
@@ -493,6 +521,7 @@ class WasapiLoopbackRecorder:
         stereo = fold_to_stereo_int16(pcm, info.channels)
         rms_l, rms_r = compute_stereo_rms(stereo)
 
+        rolled_over = False
         with self._lock:
             if self._wav is None:
                 return
@@ -507,20 +536,34 @@ class WasapiLoopbackRecorder:
 
             start_anchor = self._start_mono if self._start_mono > 0.0 else cb_mono
             elapsed_s = max(0.0, cb_mono - start_anchor)
-            expected_before = max(0, int(round(elapsed_s * info.sample_rate)) - frame_count)
+            expected_before = max(
+                0,
+                int(round(elapsed_s * info.sample_rate)) - self._skipped_silence_frames - frame_count,
+            )
             delta = expected_before - self._sample_frames_written
             max_pad_frames = int(round(self.MAX_SILENCE_PAD_S * info.sample_rate))
 
             if delta > threshold:
                 if delta > max_pad_frames:
+                    skipped = delta - max_pad_frames
                     logger.warning(
-                        "Audio clock jump detected (%.1fs gap); capping silence pad at %.0fs.",
+                        "Audio clock jump detected (%.1fs gap); capping silence pad at %.0fs (skipping %d frames).",
                         delta / float(info.sample_rate),
                         self.MAX_SILENCE_PAD_S,
+                        skipped,
                     )
                     self._clock_jump_detected = True
+                    self._skipped_silence_frames += skipped
+                    self._discontinuities.append(
+                        {
+                            "wav_frame": self._sample_frames_written + max_pad_frames,
+                            "skipped_frames": int(skipped),
+                            "gap_s": round(delta / float(info.sample_rate), 3),
+                        }
+                    )
                     delta = max_pad_frames
-                self._write_silence_frames_locked(delta, info.sample_rate)
+                if self._write_silence_frames_locked(delta, info.sample_rate):
+                    rolled_over = True
             elif delta < -threshold:
                 # Incoming packet overlaps already-written timeline beyond hysteresis: trim leading frames
                 trim = min(frame_count, -delta)
@@ -536,10 +579,18 @@ class WasapiLoopbackRecorder:
                     in_data = in_data[trim * info.channels * 2 :]
 
             out_bytes = stereo.tobytes() if self.channel_mode == "stereo" else in_data
-            self._write_pcm_bytes_locked(out_bytes, frame_count, info.sample_rate)
+            if self._write_pcm_bytes_locked(out_bytes, frame_count, info.sample_rate):
+                rolled_over = True
             self._rms_l = max(self._rms_l * 0.85, rms_l)
             self._rms_r = max(self._rms_r * 0.85, rms_r)
             self._last_audio_mono = cb_mono
+
+        # Invoke rollover callback strictly OUTSIDE self._lock to prevent self-deadlock (C-1)
+        if rolled_over and self._on_rollover is not None:
+            try:
+                self._on_rollover()
+            except Exception:
+                pass
 
     def _writer_loop(self, info: AudioDeviceInfo) -> None:
         threshold = int(info.sample_rate * self.SILENCE_GAP_THRESHOLD_S)
@@ -550,6 +601,34 @@ class WasapiLoopbackRecorder:
             except queue.Empty:
                 if self._stop_event.is_set():
                     break
+                # H-5: During extended silence (>MAX_SILENCE_PAD_S), cap & record skipped frames
+                # proactively so expected_sample_index() never drifts ahead into future audio.
+                rolled_idle = False
+                with self._lock:
+                    if self._wav is not None and self._start_mono > 0.0:
+                        now_expected = max(
+                            0,
+                            int(round(max(0.0, time.perf_counter() - self._start_mono) * info.sample_rate))
+                            - self._skipped_silence_frames,
+                        )
+                        idle_gap = now_expected - self._sample_frames_written
+                        if idle_gap > max_pad_frames:
+                            skipped = idle_gap - max_pad_frames
+                            self._clock_jump_detected = True
+                            self._skipped_silence_frames += skipped
+                            self._discontinuities.append(
+                                {
+                                    "wav_frame": self._sample_frames_written + max_pad_frames,
+                                    "skipped_frames": int(skipped),
+                                    "gap_s": round(idle_gap / float(info.sample_rate), 3),
+                                }
+                            )
+                            rolled_idle = self._write_silence_frames_locked(max_pad_frames, info.sample_rate)
+                if rolled_idle and self._on_rollover is not None:
+                    try:
+                        self._on_rollover()
+                    except Exception:
+                        pass
                 continue
 
             if item is None:
@@ -562,20 +641,40 @@ class WasapiLoopbackRecorder:
                 logger.warning("Audio writer error: %s", exc)
 
         # Final trailing silence pad up to stop time so trailing silent windows stay aligned
+        rolled_tail = False
         with self._lock:
             if self._wav is not None and self._start_mono > 0.0:
-                stop_expected = int(round(max(0.0, time.perf_counter() - self._start_mono) * info.sample_rate))
+                stop_expected = max(
+                    0,
+                    int(round(max(0.0, time.perf_counter() - self._start_mono) * info.sample_rate))
+                    - self._skipped_silence_frames,
+                )
                 trailing = stop_expected - self._sample_frames_written
                 if trailing > 0:
                     if trailing > max_pad_frames:
+                        skipped = trailing - max_pad_frames
                         logger.warning(
-                            "Audio trailing gap %.1fs exceeded cap; capping silence pad at %.0fs.",
+                            "Audio trailing gap %.1fs exceeded cap; capping silence pad at %.0fs (skipping %d frames).",
                             trailing / float(info.sample_rate),
                             self.MAX_SILENCE_PAD_S,
+                            skipped,
                         )
                         self._clock_jump_detected = True
+                        self._skipped_silence_frames += skipped
+                        self._discontinuities.append(
+                            {
+                                "wav_frame": self._sample_frames_written + max_pad_frames,
+                                "skipped_frames": int(skipped),
+                                "gap_s": round(trailing / float(info.sample_rate), 3),
+                            }
+                        )
                         trailing = max_pad_frames
-                    self._write_silence_frames_locked(trailing, info.sample_rate)
+                    rolled_tail = self._write_silence_frames_locked(trailing, info.sample_rate)
+        if rolled_tail and self._on_rollover is not None:
+            try:
+                self._on_rollover()
+            except Exception:
+                pass
 
     def stop(self) -> None:
         if self._stream is not None:
@@ -750,5 +849,575 @@ class AudioLevelMonitor:
         if self._pa is not None:
             try:
                 self._pa.terminate()
+            finally:
+                self._pa = None
+
+
+
+# ---------------------------------------------------------------------------
+# Think-Aloud Microphone Commentary Recorder (§2.3)
+# Continuous silence-padded 16 kHz mono WAV anchored to session_start_mono,
+# with pre-roll ring buffer, post-roll tail, and exact 0x0000 digital silence.
+# Strictly separate from audio_stereo.wav (zero game-audio bleed).
+# ---------------------------------------------------------------------------
+
+
+def list_input_mic_devices(pa: Any | None = None) -> list[AudioDeviceInfo]:
+    """Enumerate available non-loopback Windows microphone input devices via PyAudioWPatch (H-2)."""
+    devices: list[AudioDeviceInfo] = []
+    seen_names: set[str] = set()
+    owns_pa = pa is None
+    if owns_pa:
+        try:
+            import pyaudiowpatch as pyaudio
+        except ImportError:
+            return devices
+    else:
+        import pyaudiowpatch as pyaudio
+
+    try:
+        if owns_pa:
+            pa = pyaudio.PyAudio()
+        wasapi_host_idx: int | None = None
+        wasapi_default_in_idx = -1
+        try:
+            wasapi_info = pa.get_host_api_info_by_type(pyaudio.paWASAPI)
+            wasapi_host_idx = int(wasapi_info.get("index", -1))
+            wasapi_default_in_idx = int(wasapi_info.get("defaultInputDevice", -1))
+        except Exception:
+            wasapi_host_idx = None
+
+        global_default_in_idx = -1
+        try:
+            def_in = pa.get_default_input_device_info()
+            global_default_in_idx = int(def_in.get("index", -1))
+        except Exception:
+            pass
+
+        count = pa.get_device_count()
+        for idx in range(count):
+            try:
+                info = pa.get_device_info_by_index(idx)
+            except Exception:
+                continue
+            if info.get("isLoopbackDevice", False):
+                continue
+            max_in = int(info.get("maxInputChannels", 0))
+            if max_in <= 0:
+                continue
+            host_idx = int(info.get("hostApi", -1))
+            # Prefer WASAPI input devices when available to avoid duplicate MME/DirectSound entries
+            if wasapi_host_idx is not None and host_idx != wasapi_host_idx:
+                continue
+            name = str(info.get("name", "")).strip()
+            if not name or "[loopback]" in name.lower():
+                continue
+            if name.lower() in seen_names:
+                continue
+            seen_names.add(name.lower())
+            default_match = (
+                idx == wasapi_default_in_idx
+                if (wasapi_host_idx is not None and wasapi_default_in_idx >= 0)
+                else idx == global_default_in_idx
+            )
+            devices.append(
+                AudioDeviceInfo(
+                    index=idx,
+                    name=name,
+                    channels=min(2, max_in),
+                    sample_rate=max(8000, int(round(float(info.get("defaultSampleRate", 48000))))),
+                    is_default=default_match,
+                )
+            )
+
+        # Fallback to any host API if WASAPI returned zero mic devices
+        if not devices:
+            for idx in range(count):
+                try:
+                    info = pa.get_device_info_by_index(idx)
+                except Exception:
+                    continue
+                if info.get("isLoopbackDevice", False):
+                    continue
+                max_in = int(info.get("maxInputChannels", 0))
+                if max_in <= 0:
+                    continue
+                name = str(info.get("name", "")).strip()
+                if not name or "[loopback]" in name.lower() or name.lower() in seen_names:
+                    continue
+                seen_names.add(name.lower())
+                devices.append(
+                    AudioDeviceInfo(
+                        index=idx,
+                        name=name,
+                        channels=min(2, max_in),
+                        sample_rate=max(8000, int(round(float(info.get("defaultSampleRate", 48000))))),
+                        is_default=(idx == global_default_in_idx),
+                    )
+                )
+    except Exception as exc:
+        logger.warning("Failed enumerating microphone input devices: %s", exc)
+    finally:
+        if owns_pa and pa is not None:
+            try:
+                pa.terminate()
+            except Exception:
+                pass
+
+    devices.sort(key=lambda d: (not d.is_default, d.name.lower()))
+    return devices
+
+
+class _StatefulMonoResampler:
+    """Anti-aliased, zero-drift fractional-phase mono resampler across streaming callbacks (C-5)."""
+
+    def __init__(self, in_sr: int, out_sr: int) -> None:
+        self.in_sr = max(1, int(in_sr))
+        self.out_sr = max(1, int(out_sr))
+        self._step = self.in_sr / float(self.out_sr)
+        self._phase = 0.0
+        self._tail = np.zeros(0, dtype=np.float32)
+        self._kernel: np.ndarray | None = None
+        if self.in_sr > self.out_sr:
+            # Windowed-sinc anti-aliasing FIR low-pass filter (cutoff at 0.42 * out_sr)
+            taps = max(15, int(round(21.0 * (self.in_sr / 48000.0))) | 1)
+            fc = 0.42 * (self.out_sr / float(self.in_sr))
+            n = np.arange(taps, dtype=np.float64) - (taps - 1) / 2.0
+            k = np.sinc(2.0 * fc * n) * np.blackman(taps)
+            k /= float(np.sum(k))
+            self._kernel = k.astype(np.float32)
+            self._fir_state = np.zeros(taps - 1, dtype=np.float32)
+        else:
+            self._fir_state = np.zeros(0, dtype=np.float32)
+
+    def process(self, pcm_int16: np.ndarray, in_channels: int) -> np.ndarray:
+        if pcm_int16.size == 0:
+            return np.zeros(0, dtype=np.int16)
+        if in_channels > 1:
+            usable = (pcm_int16.size // in_channels) * in_channels
+            if usable <= 0:
+                return np.zeros(0, dtype=np.int16)
+            mono_f = pcm_int16[:usable].reshape(-1, in_channels).astype(np.float32).mean(axis=1)
+        else:
+            mono_f = pcm_int16.astype(np.float32)
+
+        if self.in_sr == self.out_sr:
+            return np.clip(np.round(mono_f), -32768, 32767).astype(np.int16)
+
+        if self._kernel is not None:
+            buf = np.concatenate([self._fir_state, mono_f])
+            filtered = np.convolve(buf, self._kernel, mode="valid")
+            self._fir_state = buf[-(len(self._kernel) - 1) :].copy()
+        else:
+            filtered = mono_f
+
+        combined = np.concatenate([self._tail, filtered]) if self._tail.size > 0 else filtered
+        n_in = len(combined)
+        if n_in < 2:
+            self._tail = combined.copy()
+            return np.zeros(0, dtype=np.int16)
+
+        # Generate output sample positions strictly < n_in - 1 so idx0 + 1 is always in bounds
+        limit = (n_in - 1) - 1e-9
+        if self._phase >= limit:
+            self._tail = combined[-1:].copy()
+            self._phase -= (n_in - 1)
+            return np.zeros(0, dtype=np.int16)
+
+        num_out = int(np.floor((limit - self._phase) / self._step)) + 1
+        positions = self._phase + np.arange(num_out, dtype=np.float64) * self._step
+        idx0 = np.floor(positions).astype(np.int64)
+        idx1 = np.minimum(idx0 + 1, n_in - 1)
+        frac = (positions - idx0).astype(np.float32)
+        out_f = combined[idx0] * (1.0 - frac) + combined[idx1] * frac
+
+        next_phase = self._phase + num_out * self._step
+        consumed = int(np.floor(next_phase))
+        consumed = min(consumed, n_in - 1)
+        self._tail = combined[consumed:].copy()
+        self._phase = next_phase - consumed
+        return np.clip(np.round(out_f), -32768, 32767).astype(np.int16)
+
+
+def _downsample_to_mono_int16(pcm_int16: np.ndarray, in_channels: int, in_sr: int, out_sr: int) -> np.ndarray:
+    """Stateless convenience wrapper around _StatefulMonoResampler."""
+    return _StatefulMonoResampler(in_sr, out_sr).process(pcm_int16, in_channels)
+
+
+class MicThinkAloudRecorder:
+    """Continuous silence-padded 16 kHz mono Think-Aloud mic recorder (§2.3).
+
+    Guarantees:
+      - Anchored to the exact same `session_start_mono` clock as `audio_stereo.wav`.
+      - Writes exact `0x0000` digital zeros whenever PTT/toggle is inactive (zero room bleed).
+      - Maintains a configurable pre-roll ring buffer (~300 ms) so pressing Mouse5 slightly
+        late never clips the first syllable, and a post-roll tail (~250 ms) after release.
+      - Emits utterance metadata for `mic_ptt_events.jsonl`.
+    """
+
+    def __init__(
+        self,
+        output_wav_path: Path,
+        *,
+        device_name: str = "",
+        target_sample_rate: int = 16000,
+        preroll_ms: int = 300,
+        postroll_ms: int = 250,
+        frames_per_buffer: int = 1024,
+    ) -> None:
+        self.output_wav_path = Path(output_wav_path)
+        self.device_name = device_name.strip()
+        self.target_sample_rate = max(8000, int(target_sample_rate))
+        self.preroll_ms = max(0, int(preroll_ms))
+        self.postroll_ms = max(0, int(postroll_ms))
+        self.frames_per_buffer = max(256, int(frames_per_buffer))
+
+        self._preroll_samples = int(round(self.target_sample_rate * (self.preroll_ms / 1000.0)))
+        self._postroll_samples = int(round(self.target_sample_rate * (self.postroll_ms / 1000.0)))
+
+        self._pa: Any | None = None
+        self._stream: Any | None = None
+        self._wav: wave.Wave_write | None = None
+        self._lock = threading.Lock()
+        self._stop_event = threading.Event()
+        self._queue: queue.SimpleQueue[tuple[bytes, int, float] | None] = queue.SimpleQueue()
+        self._writer_thread: threading.Thread | None = None
+
+        self._device_info: AudioDeviceInfo | None = None
+        self._session_start_mono: float = 0.0
+        self._samples_written: int = 0
+        self._ptt_active: bool = False
+        self._postroll_remaining: int = 0
+        self._preroll_buf = np.zeros(0, dtype=np.int16)
+        self._mic_rms: float = 0.0
+        self._last_cb_mono: float = 0.0
+
+        self._utterance_counter: int = 0
+        self._open_utterance: dict[str, Any] | None = None
+        self._completed_utterances: list[dict[str, Any]] = []
+        # Pending buffered audio for pre-roll retro-fill: we hold a small delay line of size
+        # `_preroll_samples` before committing to disk so that when PTT goes active, the
+        # preceding `preroll_ms` of real speech is written to disk at its EXACT original sample
+        # indices (zero time shift, zero clipped first syllable, exact 0x0000 zeros outside!).
+        self._delay_ring: list[np.ndarray] = []
+        self._delay_ring_len: int = 0
+
+    @property
+    def is_ptt_active(self) -> bool:
+        with self._lock:
+            return self._ptt_active
+
+    @property
+    def samples_written(self) -> int:
+        with self._lock:
+            return self._samples_written
+
+    @property
+    def device_info(self) -> AudioDeviceInfo | None:
+        return self._device_info
+
+    def get_mic_level(self) -> tuple[float, bool]:
+        """Return (perceptual_level_0_to_1, ptt_active) strictly separate from Game Audio VU."""
+        with self._lock:
+            if not self._ptt_active and self._postroll_remaining <= 0:
+                self._mic_rms *= 0.5
+                return rms_to_meter_level(self._mic_rms), False
+            lvl = rms_to_meter_level(self._mic_rms)
+            self._mic_rms *= 0.7
+            return lvl, self._ptt_active
+
+    def get_utterance_events(self) -> list[dict[str, Any]]:
+        with self._lock:
+            return [dict(ev) for ev in self._completed_utterances]
+
+    def set_ptt_active(
+        self,
+        active: bool,
+        *,
+        event_mono: float | None = None,
+        window_idx: int = 0,
+        frame_t: float = 0.0,
+    ) -> None:
+        """Update PTT/toggle gate state with exact session-clock timestamps and pre/post-roll."""
+        now = time.perf_counter() if event_mono is None else float(event_mono)
+        with self._lock:
+            if active == self._ptt_active:
+                return
+            rel_t = max(0.0, now - self._session_start_mono) if self._session_start_mono > 0.0 else 0.0
+            cur_timeline_sample = self._samples_written + self._delay_ring_len
+
+            if active:
+                self._ptt_active = True
+                self._postroll_remaining = 0
+                # Retro-enable the delay ring (up to preroll_samples) so first syllables are preserved!
+                pre_start = max(0, cur_timeline_sample - self._delay_ring_len)
+                self._utterance_counter += 1
+                self._open_utterance = {
+                    "utterance_id": self._utterance_counter,
+                    "ptt_down_t": round(rel_t, 6),
+                    "ptt_up_t": None,
+                    "audio_start_sample": int(pre_start),
+                    "audio_end_sample": int(cur_timeline_sample),
+                    "anchor_window_idx": int(window_idx),
+                    "anchor_frame_t": round(float(frame_t), 6),
+                    "pre_roll_ms": self.preroll_ms,
+                    "post_roll_ms": self.postroll_ms,
+                }
+                # Flush the buffered pre-roll ring immediately as live speech
+                if self._delay_ring_len > 0 and self._wav is not None:
+                    pre_pcm = np.concatenate(self._delay_ring) if len(self._delay_ring) > 1 else self._delay_ring[0]
+                    self._wav.writeframes(pre_pcm.tobytes())
+                    self._samples_written += int(pre_pcm.size)
+                    self._delay_ring.clear()
+                    self._delay_ring_len = 0
+            else:
+                self._ptt_active = False
+                self._postroll_remaining = self._postroll_samples
+                if self._open_utterance is not None:
+                    self._open_utterance["ptt_up_t"] = round(rel_t, 6)
+                    self._open_utterance["audio_end_sample"] = int(
+                        self._samples_written + self._postroll_samples
+                    )
+                    self._completed_utterances.append(self._open_utterance)
+                    self._open_utterance = None
+
+    MAX_SILENCE_PAD_S = 60.0
+    _MAX_PENDING_CHUNKS = 256
+
+    def open_offline(self, session_start_mono: float) -> None:
+        """Initialize the WAV file without opening a live PortAudio stream (for deterministic tests)."""
+        self.output_wav_path.parent.mkdir(parents=True, exist_ok=True)
+        wf = wave.open(str(self.output_wav_path), "wb")
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(self.target_sample_rate)
+        with self._lock:
+            self._wav = wf
+            self._session_start_mono = float(session_start_mono)
+            self._samples_written = 0
+            self._ptt_active = False
+            self._postroll_remaining = 0
+            self._delay_ring.clear()
+            self._delay_ring_len = 0
+            self._completed_utterances.clear()
+            self._open_utterance = None
+            self._utterance_counter = 0
+
+    def _write_zeros_chunked_locked(self, total_samples: int) -> None:
+        """Write exact 0x0000 digital silence in bounded chunks capped at MAX_SILENCE_PAD_S (H-1)."""
+        if self._wav is None or total_samples <= 0:
+            return
+        max_samples = int(round(self.MAX_SILENCE_PAD_S * self.target_sample_rate))
+        remaining = min(int(total_samples), max_samples)
+        chunk_bytes: bytes | None = None
+        while remaining > 0:
+            n = min(remaining, _SILENCE_PAD_CHUNK_FRAMES)
+            if n == _SILENCE_PAD_CHUNK_FRAMES:
+                if chunk_bytes is None:
+                    chunk_bytes = bytes(n * 2)
+                raw = chunk_bytes
+            else:
+                raw = bytes(n * 2)
+            self._wav.writeframes(raw)
+            self._samples_written += n
+            remaining -= n
+
+    def _process_mono_block_locked(self, mono_int16: np.ndarray, block_end_mono: float, rms: float) -> None:
+        """Process one 16 kHz mono block while caller holds self._lock."""
+        if self._wav is None or mono_int16.size == 0:
+            return
+        self._last_cb_mono = block_end_mono
+        if self._ptt_active:
+            self._mic_rms = max(self._mic_rms * 0.85, rms)
+            self._wav.writeframes(mono_int16.tobytes())
+            self._samples_written += int(mono_int16.size)
+            return
+
+        if self._postroll_remaining > 0:
+            take = min(int(mono_int16.size), self._postroll_remaining)
+            self._mic_rms = max(self._mic_rms * 0.85, rms)
+            self._wav.writeframes(mono_int16[:take].tobytes())
+            self._samples_written += take
+            self._postroll_remaining -= take
+            rem = mono_int16[take:]
+            if rem.size == 0:
+                return
+            mono_int16 = rem
+
+        # Inactive: push into pre-roll delay line; anything older than preroll_samples is
+        # committed to disk as EXACT 0x0000 digital zeros!
+        self._delay_ring.append(mono_int16.copy())
+        self._delay_ring_len += int(mono_int16.size)
+        excess = self._delay_ring_len - self._preroll_samples
+        if excess > 0:
+            self._write_zeros_chunked_locked(excess)
+            to_drop = excess
+            while to_drop > 0 and self._delay_ring:
+                head = self._delay_ring[0]
+                if head.size <= to_drop:
+                    to_drop -= int(head.size)
+                    self._delay_ring.pop(0)
+                else:
+                    self._delay_ring[0] = head[to_drop:]
+                    to_drop = 0
+            self._delay_ring_len -= excess
+
+    def process_mono_block(self, mono_int16: np.ndarray, block_end_mono: float) -> None:
+        """Process one 16 kHz mono int16 block on the session timeline (handles silence gating & pre/post-roll)."""
+        if mono_int16.size == 0:
+            return
+        rms = float(np.sqrt(np.mean((mono_int16.astype(np.float32) / 32768.0) ** 2)))
+        with self._lock:
+            self._process_mono_block_locked(mono_int16, block_end_mono, rms)
+
+    def flush_and_close_offline(self, stop_mono: float | None = None) -> None:
+        """Pad any remaining delay-ring / trailing timeline with exact 0x0000 zeros and close WAV."""
+        end_t = time.perf_counter() if stop_mono is None else float(stop_mono)
+        with self._lock:
+            if self._wav is not None:
+                if self._open_utterance is not None:
+                    rel_t = max(0.0, end_t - self._session_start_mono) if self._session_start_mono > 0.0 else 0.0
+                    self._open_utterance["ptt_up_t"] = round(rel_t, 6)
+                    self._open_utterance["audio_end_sample"] = int(self._samples_written)
+                    self._completed_utterances.append(self._open_utterance)
+                    self._open_utterance = None
+                if self._delay_ring_len > 0:
+                    self._write_zeros_chunked_locked(self._delay_ring_len)
+                    self._delay_ring.clear()
+                    self._delay_ring_len = 0
+                if self._session_start_mono > 0.0:
+                    expected_total = int(round(max(0.0, end_t - self._session_start_mono) * self.target_sample_rate))
+                    trailing = expected_total - self._samples_written
+                    if trailing > 0:
+                        self._write_zeros_chunked_locked(trailing)
+                try:
+                    self._wav.close()
+                except Exception:
+                    pass
+                self._wav = None
+
+    def start(self, session_start_mono: float) -> AudioDeviceInfo:
+        """Open the selected microphone stream within one PyAudio instance (H-2)."""
+        import pyaudiowpatch as pyaudio
+
+        self._stop_event.clear()
+        try:
+            self._pa = pyaudio.PyAudio()
+            mics = list_input_mic_devices(pa=self._pa)
+            if not mics:
+                raise RuntimeError("No microphone input devices found.")
+            chosen: AudioDeviceInfo | None = None
+            if self.device_name:
+                low = self.device_name.lower()
+                for m in mics:
+                    if m.name.lower() == low:
+                        chosen = m
+                        break
+                if chosen is None:
+                    for m in mics:
+                        if low in m.name.lower():
+                            chosen = m
+                            break
+            if chosen is None:
+                chosen = mics[0]
+            self._device_info = chosen
+
+            self.open_offline(session_start_mono=session_start_mono)
+            self._writer_thread = threading.Thread(
+                target=self._writer_loop, args=(chosen,), name="EchoSightMicThinkAloudWriter", daemon=True
+            )
+            self._writer_thread.start()
+
+            def _cb(in_data: bytes, frame_count: int, _time_info: dict, _status: int):
+                if self._queue.qsize() < self._MAX_PENDING_CHUNKS:
+                    self._queue.put_nowait((in_data, int(frame_count), time.perf_counter()))
+                return (None, pyaudio.paContinue)
+
+            self._stream = self._pa.open(
+                format=pyaudio.paInt16,
+                channels=chosen.channels,
+                rate=chosen.sample_rate,
+                input=True,
+                input_device_index=chosen.index,
+                frames_per_buffer=self.frames_per_buffer,
+                stream_callback=_cb,
+            )
+            self._stream.start_stream()
+            return chosen
+        except Exception:
+            self.stop()
+            raise
+
+    def _writer_loop(self, info: AudioDeviceInfo) -> None:
+        resampler = _StatefulMonoResampler(info.sample_rate, self.target_sample_rate)
+        threshold = int(self.target_sample_rate * 0.1)
+        while True:
+            try:
+                item = self._queue.get(timeout=0.1)
+            except queue.Empty:
+                if self._stop_event.is_set():
+                    break
+                continue
+            if item is None:
+                break
+            raw_bytes, _fc, cb_mono = item
+            try:
+                frame_bytes = max(1, info.channels * 2)
+                usable = (len(raw_bytes) // frame_bytes) * frame_bytes
+                if usable <= 0:
+                    continue
+                pcm = np.frombuffer(raw_bytes[:usable], dtype=np.int16)
+                mono_16k = resampler.process(pcm, in_channels=info.channels)
+                if mono_16k.size == 0:
+                    continue
+                rms = float(np.sqrt(np.mean((mono_16k.astype(np.float32) / 32768.0) ** 2)))
+                # Single lock acquisition across gap-check + block write (H-1) & negative-gap trim (C-5)
+                with self._lock:
+                    if self._wav is not None and self._session_start_mono > 0.0:
+                        expected_before = max(
+                            0,
+                            int(round(max(0.0, cb_mono - self._session_start_mono) * self.target_sample_rate))
+                            - int(mono_16k.size),
+                        )
+                        cur_pos = self._samples_written + self._delay_ring_len
+                        gap = expected_before - cur_pos
+                        if gap > threshold:
+                            # Flush existing delay ring as zeros BEFORE padding gap so pre-roll never reorders (H-1)
+                            if self._delay_ring_len > 0:
+                                self._write_zeros_chunked_locked(self._delay_ring_len)
+                                self._delay_ring.clear()
+                                self._delay_ring_len = 0
+                            self._write_zeros_chunked_locked(gap)
+                        elif gap < -threshold:
+                            trim = min(int(mono_16k.size), -gap)
+                            if trim >= mono_16k.size:
+                                continue
+                            mono_16k = mono_16k[trim:]
+                    self._process_mono_block_locked(mono_16k, cb_mono, rms)
+            except Exception as exc:
+                logger.warning("MicThinkAloud writer error: %s", exc)
+
+    def stop(self, stop_mono: float | None = None) -> None:
+        if self._stream is not None:
+            try:
+                if self._stream.is_active():
+                    self._stream.stop_stream()
+                self._stream.close()
+            except Exception:
+                pass
+            finally:
+                self._stream = None
+        self._stop_event.set()
+        if self._writer_thread is not None:
+            self._queue.put_nowait(None)
+            self._writer_thread.join(timeout=3.0)
+            if not self._writer_thread.is_alive():
+                self._writer_thread = None
+        self.flush_and_close_offline(stop_mono=stop_mono)
+        if self._pa is not None:
+            try:
+                self._pa.terminate()
+            except Exception:
+                pass
             finally:
                 self._pa = None

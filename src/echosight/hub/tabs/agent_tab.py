@@ -98,7 +98,7 @@ class AgentTab(ctk.CTkFrame):
 
         self.latency_lbl = ctk.CTkLabel(
             self.ctrl_row,
-            text="Metadata RTT: — ms  (target < 250 ms)",
+            text="Endpoint Ping: — ms",
             font=ctk.CTkFont(family="Consolas", size=11),
             text_color=t.text_muted,
         )
@@ -265,9 +265,22 @@ class AgentTab(ctk.CTkFrame):
         clr = t.accent if not self.thinking_var.get() else t.warn
         self.reflex_badge.configure(text=f"Reflex: enable_thinking={think} • MTP {mtp}", text_color=clr)
 
+    def update_telemetry(self, snap: TelemetrySnapshot) -> None:
+        """Reset GemPlay stub switch if F10 or Safety Guard returned state to IDLE/SAFETY GUARD (P1-8)."""
+        if self.gemplay_active_var.get() and snap.state not in ("AGENT_LIVE",):
+            self.gemplay_active_var.set(False)
+            self.gemplay_switch.configure(text="GemPlay Mode (Stub — M5 not active yet)")
+            self.ctx.release_busy("GemPlay", publish_idle=False)
+
     def _toggle_gemplay_mode(self) -> None:
         if self.gemplay_active_var.get():
+            ok_lock, owner = self.ctx.try_acquire_busy("GemPlay")
+            if not ok_lock:
+                self.gemplay_active_var.set(False)
+                self.ctx.log(f"[GEMPLAY] Cannot arm while {owner} is active.")
+                return
             if not self.ctx.check_online_safety(None):
+                self.ctx.release_busy("GemPlay", publish_idle=False)
                 self.gemplay_active_var.set(False)
                 return
             self.gemplay_switch.configure(text="GemPlay Mode (Stub Armed — M5 preview)")
@@ -307,7 +320,7 @@ class AgentTab(ctk.CTkFrame):
             self.ctx.replayer.stop()
         # Avoid injecting global OS-poll keyups when completely idle
         released = release_all_active_injectors(force_os_poll=was_active)
-        self.ctx.telemetry.publish(TelemetrySnapshot(state="IDLE", health="OK", health_note="Ready"))
+        self.ctx.release_busy("GemPlay", publish_idle=True)
         self.ctx.log(f"[GEMPLAY] Paused / Human Takeover — released {released} active key/button event(s).")
 
     def sync_from_settings(self) -> None:
@@ -394,6 +407,7 @@ class AgentTab(ctk.CTkFrame):
 
         url = f"{base_url}/models"
         safe_url = redact_url(url)
+        self.btn_ping.configure(state="disabled")
         self.ping_lbl.configure(text=f"Checking {safe_url}...", text_color=t.warn)
 
         def _worker() -> None:
@@ -405,24 +419,27 @@ class AgentTab(ctk.CTkFrame):
                 resp = httpx.get(url, headers=headers, timeout=4.0)
                 rtt_ms = (time.perf_counter() - t0) * 1000.0
                 if resp.status_code < 300:
-                    txt, clr = f"Healthy (HTTP {resp.status_code})", t.success
+                    txt, status_key = f"Healthy (HTTP {resp.status_code})", "ok"
                 else:
-                    txt, clr = f"HTTP {resp.status_code} — verify URL / API key", t.warn
-                lat_clr = t.success if rtt_ms < 250.0 else t.warn
-                lat_txt = f"Metadata RTT: {rtt_ms:5.1f} ms  ({'OK' if rtt_ms < 250.0 else '> 250 ms'})"
+                    txt, status_key = f"HTTP {resp.status_code} — verify URL / API key", "warn"
+                lat_txt = f"Endpoint Ping: {rtt_ms:5.1f} ms"
             except Exception as exc:
-                txt, clr = f"Unreachable ({type(exc).__name__})", t.text_muted
-                lat_txt, lat_clr = "Metadata RTT: — ms  (offline)", t.text_muted
+                txt, status_key = f"Unreachable ({type(exc).__name__})", "muted"
+                lat_txt = "Endpoint Ping: — ms (offline)"
 
             self.ctx.log(f"[GEMPLAY] Health check {safe_url} -> {txt}")
             self.ctx.post_ui(
-                lambda a=txt, b=clr, c=lat_txt, d=lat_clr: (
-                    self._set_ping_ui(a, b, c, d) if self.winfo_exists() else None
+                lambda a=txt, b=status_key, c=lat_txt: (
+                    self._set_ping_ui(a, b, c) if self.winfo_exists() else None
                 )
             )
 
         threading.Thread(target=_worker, name="EchoSightAgentPing", daemon=True).start()
 
-    def _set_ping_ui(self, txt: str, clr: str, lat_txt: str, lat_clr: str) -> None:
+    def _set_ping_ui(self, txt: str, status_key: str, lat_txt: str) -> None:
+        t = self.ctx.theme
+        clr_map = {"ok": t.success, "warn": t.warn, "muted": t.text_muted}
+        clr = clr_map.get(status_key, t.text_muted)
+        self.btn_ping.configure(state="normal")
         self.ping_lbl.configure(text=txt, text_color=clr)
-        self.latency_lbl.configure(text=lat_txt, text_color=lat_clr)
+        self.latency_lbl.configure(text=lat_txt, text_color=clr)

@@ -17,6 +17,7 @@ from echosight.services.telemetry import TelemetryBus, TelemetrySnapshot
 from echosight.win32_input import (
     HotkeyWatcher,
     InputInjector,
+    get_foreground_hwnd,
     play_chime,
     release_all_active_injectors,
     sleep_until,
@@ -113,11 +114,14 @@ class ReplayService:
         mouse_scale: float = 1.0,
         use_window_deltas: bool = False,
         dry_run: bool = False,
+        safety_tripped: threading.Event | None = None,
     ) -> bool:
         if not (math.isfinite(countdown_s) and 0.0 <= countdown_s <= 60.0):
             raise ValueError(f"countdown_s must be finite and within [0, 60], got {countdown_s!r}")
         if not (math.isfinite(mouse_scale) and 0.0 < mouse_scale <= 20.0):
             raise ValueError(f"mouse_scale must be finite and within (0, 20], got {mouse_scale!r}")
+        if safety_tripped is not None and safety_tripped.is_set():
+            return False
         with self._lock:
             if self._running:
                 return False
@@ -126,7 +130,7 @@ class ReplayService:
 
         self._worker = threading.Thread(
             target=self._run,
-            args=(session_dir, cfg, countdown_s, mouse_scale, use_window_deltas, dry_run),
+            args=(session_dir, cfg, countdown_s, mouse_scale, use_window_deltas, dry_run, safety_tripped),
             name="EchoSightReplayEngine",
             daemon=True,
         )
@@ -148,7 +152,12 @@ class ReplayService:
         mouse_scale: float,
         use_window_deltas: bool,
         dry_run: bool,
+        safety_tripped: threading.Event | None = None,
     ) -> None:
+        if safety_tripped is not None and safety_tripped.is_set():
+            with self._lock:
+                self._running = False
+            return
         injector = InputInjector(dry_run=dry_run)
         hotkeys = HotkeyWatcher(
             toggle_vk=cfg.toggle_hotkey_vk,
@@ -182,7 +191,7 @@ class ReplayService:
                 self._on_log(f"[REPLAY] Focus game window — starting in {countdown_s:.0f}s...")
                 end_wait = time.perf_counter() + countdown_s
                 while time.perf_counter() < end_wait:
-                    if self._stop_requested.is_set():
+                    if self._stop_requested.is_set() or (safety_tripped is not None and safety_tripped.is_set()):
                         self._on_log("[REPLAY] Cancelled during countdown.")
                         return
                     toggle_edge, kill_down = hotkeys.poll()
@@ -196,6 +205,7 @@ class ReplayService:
             self._on_log("[REPLAY] Playing...")
 
             start_mono = time.perf_counter()
+            target_hwnd = get_foreground_hwnd() if not dry_run else 0
             next_tick = start_mono
             frac_x = 0.0
             frac_y = 0.0
@@ -215,8 +225,8 @@ class ReplayService:
                     self._on_log("[WARN] Replay scheduler stall detected; resyncing 30 Hz clock.")
                 sleep_until(next_tick)
 
-                if self._stop_requested.is_set():
-                    self._on_log("[REPLAY] Stopped by user.")
+                if self._stop_requested.is_set() or (safety_tripped is not None and safety_tripped.is_set()):
+                    self._on_log("[REPLAY] Stopped.")
                     break
 
                 toggle_edge, kill_down = hotkeys.poll()
@@ -235,6 +245,16 @@ class ReplayService:
                 if toggle_enabled and toggle_edge:
                     self._on_log("[REPLAY] F9 pressed — stopping replay.")
                     break
+
+                # H-9: Foreground-window focus guard — never inject SendInput into unintended windows
+                if not dry_run and target_hwnd and executed % 3 == 0:
+                    cur_hwnd = get_foreground_hwnd()
+                    if cur_hwnd and cur_hwnd != target_hwnd:
+                        self._on_log("[REPLAY] Target window lost focus — releasing all inputs and aborting replay.")
+                        injector.release_all()
+                        if cfg.audio_chimes_enabled:
+                            play_chime("kill")
+                        break
 
                 scaled_x = st.dx * mouse_scale + frac_x
                 scaled_y = st.dy * mouse_scale + frac_y
