@@ -6,6 +6,7 @@
 
   <p>
     <a href="https://github.com/Southpawlegend0/EchoSight-Gemplay/actions/workflows/ci.yml"><img src="https://github.com/Southpawlegend0/EchoSight-Gemplay/actions/workflows/ci.yml/badge.svg" alt="Windows CI" /></a>
+    <img src="https://img.shields.io/badge/Version-0.3.1-0ea5e9" alt="Version 0.3.1" />
     <img src="https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011-0078D6?logo=windows" alt="Windows 10 / 11" />
     <img src="https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white" alt="Python 3.11+" />
     <img src="https://img.shields.io/badge/Target-Gemma%204%2012B%20Unified-1fd4f4" alt="Gemma 4 12B Unified" />
@@ -32,7 +33,7 @@ Large-scale game-agent research (such as ByteDance Seed's Lumine recipe) relies 
 
 1. **Recorder (Passive Capture + Think-Aloud Mic):** Captures variable-resolution frames (`native` 1440p, 1080p, 720p, or 540p via `dxcam` with selectable `device_idx` / `monitor_idx`), selectable WASAPI loopback audio (e.g., *SteelSeries Sonar*, *Windows Default Output*) with a live VU meter, 30 Hz K&amp;M events (`WM_INPUT` relative mouse + keyboard/button edge timestamps + cursor position/visibility + foreground window metadata), `<1 GB` low-disk auto-stop, and optional **Mouse5 (`X2`) Think-Aloud Mic Commentary** (`mic_thinkaloud.wav` silence-padded 16 kHz mono with 300 ms pre-roll / 250 ms post-roll, `mic_ptt_events.jsonl`, and automatic `X2` masking out of `action_token`).
 2. **Replay (1:1 Calibration):** Executes 1:1 hardware scan-code `SendInput` replay with countdown, sub-pixel mouse scaling, 5 Hz window-token verification mode, automatic foreground-window focus guard (releases &amp; aborts if focus leaves the target game), and a level-triggered **`F10` emergency kill-switch** + `atexit` key release.
-3. **Distill (`echosight_pipeline.py` — Optional Teacher Annotation):** Chunks single or multiple raw sessions into **60-second 1080p MP4s** (redacting alt-tabbed non-game windows before mux/upload), runs file-based Gemini Batch API (`gemini-3.8-flash`, default `5.0 FPS` for strict causal alignment, density-gated `MEDIA_RESOLUTION_HIGH`, `--dry-run` cost estimation, pre-flight `models.get`, Safety Guard upload gating, and `usageMetadata` tracking) to generate native Gemma 4 **`<|channel>thought\n...\n<channel|>`** reasoning traces without overwriting ground-truth actions, and hands off to the Dataset Formatter.
+3. **Distill (`echosight_pipeline.py` — Optional Cloud &amp; Local Teacher Annotation):** Chunks single or multiple raw sessions into **60-second 1080p MP4s** (redacting alt-tabbed non-game windows before mux/upload), runs either file-based **Gemini Batch API** (`gemini-3.8-flash`, default `5.0 FPS`, density-gated `MEDIA_RESOLUTION_HIGH`, `--dry-run` cost estimation, pre-flight `models.get`, Safety Guard upload gating, and `usageMetadata` tracking) **or** the **`distill-local`** OpenAI-compatible batch runner (`llama-server` / Unsloth Studio with strict `response_format.json_schema` grammar and 4-frame history JPEGs). Enforces a **27-tag canonical `event_type` taxonomy** (across `movement`, `combat`, `world`, `state`), **10-mode `ui_mode` enum**, `audio_cue` &amp; `needs_thought` training flags, compact first-person agent POV rules, and `teacher_model` provenance to generate native Gemma 4 **`<|channel>thought\n...\n<channel|>`** traces without overwriting ground-truth actions.
 4. **Dataset Formatter (`format_dataset.py` — Final Training Package):** Streams audio slices directly from disk (atomic `dataset.jsonl.tmp` swap, sample-rate-adaptive anti-alias FIR filtering for 44.1–192 kHz, trailing-200 ms stall clamping, `stale_dxgi` &amp; alt-tab filtering enabled by default) into clean Control-baseline datasets (`1280×720` JPEGs + causally aligned `200 ms` `16 kHz` mono PCM WAVs + `dataset.jsonl`), or optionally merges single/multi-session Distill outputs into unified training shards.
 5. **GemPlay (Live Agent — Milestone 5 Stub):** Configures local **Gemma 4 12B Unified** (`Unsloth Studio` / `llama-server`, using optional `ECHOSIGHT_LOCAL_API_KEY`) or any **OpenAI-compatible API** (with fail-closed Windows DPAPI encryption or `ECHOSIGHT_API_KEY` env var), runs `/v1/models` **Endpoint Ping** health checks, displays `enable_thinking` / MTP status, and provides 1-click **Pause / Take Over (`F10`)**.
 6. **Health &amp; Settings (Tabs 6–7):** Built-in OS readiness dashboard (100% DPI scaling, Enhance Pointer Precision OFF, `WDA_EXCLUDEFROMCAPTURE` OS support, DXGI, WASAPI, `WM_INPUT`, plus optional Distillation toolchain checks), live overlay/theme controls, **DPAPI key-storage opt-in**, **Think-Aloud Mic Commentary** controls, per-game YAML profiles (`configs/game_profiles/`), and the configurable **Last-Chance Online/Anti-Cheat Safety Guard**.
@@ -214,6 +215,11 @@ python -m echosight.recorder --game Palworld --resolution native --audio-mode st
 python -m echosight.replay `
   --session D:\EchoSightData\raw\Palworld\exploration\2026-12-18\<SESSION_ID> `
   --countdown 5
+
+# Optional teacher distillation (Gemini Batch API or local OpenAI-compatible server)
+python echosight_pipeline.py prepare D:\EchoSightData\raw\Palworld\building\2026-12-18\<SESSION_ID> --out D:\EchoSightData\distill\run1
+python echosight_pipeline.py submit D:\EchoSightData\distill\run1 --max-chunks 2 --dry-run
+python echosight_pipeline.py distill-local D:\EchoSightData\distill\run1 --base-url http://127.0.0.1:8080/v1 --model gemma-4-12b-unified --batch-size 2
 
 # Stream-format raw captures into Control baseline (720p + 16 kHz mono)
 python -m echosight.format_dataset `

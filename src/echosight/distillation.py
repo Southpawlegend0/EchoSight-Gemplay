@@ -12,6 +12,7 @@ Both the standalone CLI (``echosight_pipeline.py``) and the Control Hub's
 from __future__ import annotations
 
 import argparse
+import base64
 import datetime as dt
 import importlib.util
 import json
@@ -37,6 +38,9 @@ from echosight.config import find_ffmpeg, is_non_game_fg_window
 # ---------------------------------------------------------------------------
 
 DEFAULT_MODEL = "gemini-3.8-flash"
+DEFAULT_LOCAL_BASE_URL = "http://127.0.0.1:8080/v1"
+DEFAULT_LOCAL_MODEL = "gemma-4-12b-unified"
+DEFAULT_LOCAL_BATCH_SIZE = 2
 DEFAULT_VIDEO_FPS = 5.0  # Strict causal frame alignment (5.0 Hz matches capture; 1.0 available for low-cost drafts)
 UPLOAD_MAX_AGE_HOURS = 40.0  # Gemini Files API TTL is ~48h; re-upload before expiry
 CHUNK_DURATION_SECONDS = 60  # 60 s = 300 frames at 5 Hz (keeps 5.0 fps token cost bounded)
@@ -101,6 +105,69 @@ INTERACT_KEYS = frozenset(
 )
 UI_SESSION_TAGS = frozenset({"menu_ui", "building", "crafting", "inventory", "ui"})
 
+# Canonical event_type taxonomy (from Teacher_systemprompt.md) for downstream Gemma 4 training
+EVENT_TYPE_GROUPS: dict[str, tuple[str, ...]] = {
+    "movement": (
+        "movement_std",
+        "movement_parkour",
+        "movement_ladder",
+        "movement_wallrun",
+        "movement_glide",
+        "movement_grapple",
+        "movement_vault",
+        "movement_drive",
+    ),
+    "combat": (
+        "combat_detect",
+        "combat_engage",
+        "combat_reload",
+        "combat_cover",
+        "combat_evade",
+        "combat_heal",
+        "stealth_hide",
+    ),
+    "world": (
+        "world_interact",
+        "world_loot",
+        "world_craft",
+        "world_build",
+        "world_manage",
+        "puzzle_solve",
+        "audio_react",
+    ),
+    "state": (
+        "state_hazard",
+        "state_recover",
+        "state_death",
+        "state_menu",
+        "none",
+    ),
+}
+EVENT_TYPE_TAGS: tuple[str, ...] = tuple(
+    tag for group_tags in EVENT_TYPE_GROUPS.values() for tag in group_tags
+)
+EVENT_TYPE_SET: frozenset[str] = frozenset(EVENT_TYPE_TAGS)
+EVENT_TYPE_TO_CATEGORY: dict[str, str] = {
+    tag: category
+    for category, group_tags in EVENT_TYPE_GROUPS.items()
+    for tag in group_tags
+}
+
+# Canonical screen/UI modes (enum-enforced across Gemini Batch and local OpenAI-compatible teachers)
+UI_MODE_TAGS: tuple[str, ...] = (
+    "gameplay",
+    "build_mode",
+    "inventory",
+    "crafting",
+    "menu",
+    "dialogue",
+    "map",
+    "radial_wheel",
+    "loading",
+    "cutscene",
+)
+UI_MODE_SET: frozenset[str] = frozenset(UI_MODE_TAGS)
+
 ProgressCallback = Callable[[str], None]
 
 # ---------------------------------------------------------------------------
@@ -109,17 +176,40 @@ ProgressCallback = Callable[[str], None]
 
 
 class TargetAnnotation(BaseModel):
-    """Single teacher annotation returned by Gemini for one target window."""
+    """Single teacher annotation returned by Gemini or a local teacher for one target window."""
 
     window_idx: int = Field(description="Exact integer window_idx from the requested target list.")
     ui_mode: str = Field(
-        description="Short label for current screen mode, e.g. 'gameplay', 'build_mode', 'inventory', 'menu', 'dialogue', 'map'."
+        description=(
+            "Canonical screen mode tag: gameplay, build_mode, inventory, crafting, menu, "
+            "dialogue, map, radial_wheel, loading, or cutscene."
+        )
     )
     event_type: str = Field(
-        description="Short label for the immediate event/intent, e.g. 'place_structure', 'menu_click', 'combat_attack', 'move', 'turn', 'interact', 'wait'."
+        description=(
+            "Canonical event_type tag from the 27-tag taxonomy "
+            "(movement_*, combat_*, stealth_hide, world_*, puzzle_solve, audio_react, state_*, or none)."
+        )
+    )
+    audio_cue: bool = Field(
+        default=False,
+        description=(
+            "True if a gameplay-relevant sound (footsteps, growl, gunfire, reload, hit confirm, UI chime) "
+            "at or before frame_t informed the thought."
+        ),
+    )
+    needs_thought: bool = Field(
+        default=True,
+        description=(
+            "True for decision, combat, UI, building, audio, hazard, or transition windows needing reasoning; "
+            "False for routine reflex/steady-state movement or idle."
+        ),
     )
     thought: str = Field(
-        description="Concise 1-3 sentence first-person agent reasoning grounded strictly in visuals/audio at or before frame_t."
+        description=(
+            "1-2 short first-person agent sentences (<=35 words, Observation -> Intent) grounded strictly "
+            "in visuals/audio at or before frame_t, with no meta/captioner phrasing."
+        )
     )
 
     @field_validator("ui_mode", "event_type", "thought")
@@ -128,6 +218,28 @@ class TargetAnnotation(BaseModel):
         if not v or not v.strip():
             raise ValueError("Field must not be empty or whitespace-only.")
         return v
+
+    @field_validator("ui_mode")
+    @classmethod
+    def _validate_ui_mode(cls, v: str) -> str:
+        normalized = v.strip().lower()
+        if normalized not in UI_MODE_SET:
+            raise ValueError(
+                f"Invalid ui_mode {v!r}; must be one of the {len(UI_MODE_TAGS)} canonical modes: "
+                f"{', '.join(UI_MODE_TAGS)}"
+            )
+        return normalized
+
+    @field_validator("event_type")
+    @classmethod
+    def _validate_event_type(cls, v: str) -> str:
+        normalized = v.strip().lower()
+        if normalized not in EVENT_TYPE_SET:
+            raise ValueError(
+                f"Invalid event_type {v!r}; must be one of the {len(EVENT_TYPE_TAGS)} canonical tags: "
+                f"{', '.join(EVENT_TYPE_TAGS)}"
+            )
+        return normalized
 
 
 class ChunkAnnotationResponse(BaseModel):
@@ -149,11 +261,13 @@ RESPONSE_JSON_SCHEMA: dict[str, Any] = {
                 "type": "object",
                 "properties": {
                     "window_idx": {"type": "integer"},
-                    "ui_mode": {"type": "string", "minLength": 1},
-                    "event_type": {"type": "string", "minLength": 1},
+                    "ui_mode": {"type": "string", "enum": list(UI_MODE_TAGS)},
+                    "event_type": {"type": "string", "enum": list(EVENT_TYPE_TAGS)},
+                    "audio_cue": {"type": "boolean"},
+                    "needs_thought": {"type": "boolean"},
                     "thought": {"type": "string", "minLength": 1},
                 },
-                "required": ["window_idx", "ui_mode", "event_type", "thought"],
+                "required": ["window_idx", "ui_mode", "event_type", "audio_cue", "needs_thought", "thought"],
                 "additionalProperties": False,
             },
         },
@@ -1522,23 +1636,49 @@ def prepare_multi_session(
 # ---------------------------------------------------------------------------
 
 
+def _format_event_type_taxonomy() -> str:
+    """Format the canonical event_type tag taxonomy for the teacher system prompt."""
+    return "\n".join(
+        f"  - {category}: {', '.join(tags)}" for category, tags in EVENT_TYPE_GROUPS.items()
+    )
+
+
 def build_teacher_system_instruction(game: str, tag: str) -> str:
-    """Build the system instruction addressing causal frame alignment and UI false positives."""
+    """Build the system instruction addressing causal alignment, audio grounding, agent POV, and taxonomies."""
+    taxonomy_block = _format_event_type_taxonomy()
+    ui_modes_str = ", ".join(UI_MODE_TAGS)
     return (
         f"You are labeling recorded {game} gameplay (tag: {tag}) to distill concise reasoning traces "
         "for a real-time 5 Hz vision-audio game agent.\n"
         "Critical rules:\n"
-        "1. Anchor every thought strictly on what is visible in the video and audible in the audio "
-        "AT OR BEFORE each target's clip timestamp (video_time). Each frame is captured immediately "
-        "before the 200 ms action window begins — do NOT cite outcomes that only appear after video_time.\n"
-        "2. Do NOT transcribe raw mouse deltas or key token syntax. Explain the player's perception "
-        "and immediate intent in 1-3 concise first-person sentences.\n"
+        "1. Causal grounding & audio: Anchor every thought strictly on what is visible in the video "
+        "and audible in the audio AT OR BEFORE each target's clip timestamp (video_time). Each frame "
+        "is captured immediately before the 200 ms action window begins — NEVER cite outcomes that only "
+        "appear after video_time. Whenever a gameplay-relevant sound occurs (footsteps, growl, gunfire, "
+        "reload click, hit confirm, UI chime), explicitly cite it in `thought` and set `audio_cue: true`.\n"
+        "2. Agent POV, brevity & action consistency: Write `thought` in pure first-person present tense "
+        "using 1-2 short sentences (<=35 words) in an Observation -> Immediate Intent pattern. NEVER use "
+        "meta or video-captioner phrasing ('In this frame', 'The player', 'At 00:14', 'Based on the video', "
+        "'window_idx'). Do NOT transcribe raw mouse deltas or key token syntax, but ensure the stated "
+        "intent is consistent with the compressed input summary at that video_time.\n"
         "3. Watch for STALE_DXGI notes in the input summary; treat stale timestamps as frozen frames "
         "and never speculate about motion during them.\n"
         "4. Beware transient HUD/UI warning banners (e.g., placement ghost warnings, reload/cooldown "
         "flashes) that appear immediately after a completed action. Verify actual world state, "
         "resource, inventory, ammo, health, or XP changes rather than trusting a flashing banner alone.\n"
-        "5. Return valid JSON matching the provided schema with exactly one annotation per requested "
+        "5. Classify `event_type` using ONLY one of these 27 canonical tags:\n"
+        f"{taxonomy_block}\n"
+        "   Tagging rules: pick the single most specific active event (priority: state_death / state_menu > "
+        "combat_* / stealth_hide / state_hazard / state_recover > audio_react / world_* / puzzle_solve > "
+        "specialized movement_* > movement_std > none). Use `world_build` for placing/snapping structures "
+        "in build mode, `world_craft` for bench/recipe crafting, `world_manage` for inventory/equipment/base "
+        "management, `audio_react` when reacting primarily to an off-screen or directional sound cue, "
+        "`state_menu` for pause/menus/map/loading screens, and `none` for idle/waiting/ambient look.\n"
+        f"   Classify `ui_mode` using ONLY one of: {ui_modes_str}.\n"
+        "   Set `needs_thought: false` for routine steady-state reflex windows (`movement_std` or `none` "
+        "with no decision/transition), and `needs_thought: true` for combat, transitions, UI, building, "
+        "audio cues, hazards, or recovery.\n"
+        "6. Return valid JSON matching the provided schema with exactly one annotation per requested "
         "window_idx, echoing chunk_id verbatim."
     )
 
@@ -2183,12 +2323,13 @@ def collect_batch(
             }
         )
 
-    pending_jobs = [j for j in jobs if not j.get("collected")]
-    if not pending_jobs:
-        # Re-check the latest job if all were already marked collected
-        pending_jobs = [jobs[-1]]
+    remote_jobs = [j for j in jobs if j.get("backend") != "local"]
+    pending_jobs = [j for j in remote_jobs if not j.get("collected")]
+    if not pending_jobs and remote_jobs:
+        # Re-check the latest remote job if all were already marked collected
+        pending_jobs = [remote_jobs[-1]]
 
-    api = client or _make_genai_client(api_key=api_key)
+    api = (client or _make_genai_client(api_key=api_key)) if (pending_jobs or cleanup) else None
 
     newly_collected: list[dict[str, Any]] = []
     still_pending: list[dict[str, Any]] = []
@@ -2275,7 +2416,7 @@ def collect_batch(
     seen_ok_all: set[str] = set()
     retry_keys_latest: set[str] = set()
     # Keyed by (session_dir_str, window_idx) so multi-session batches never collide on window_idx
-    annotations_by_key: dict[tuple[str, int], tuple[str, TargetAnnotation]] = {}
+    annotations_by_key: dict[tuple[str, int], tuple[str, TargetAnnotation, str]] = {}
     covered_by_chunk: dict[str, set[int]] = {}
     total_usage: dict[str, int] = {
         "promptTokenCount": 0,
@@ -2286,6 +2427,7 @@ def collect_batch(
 
     for job_entry, out_path in ordered_output_paths:
         is_latest = out_path == latest_out_path
+        job_teacher_model = str(job_entry.get("model") or state.get("model") or DEFAULT_MODEL)
         src_text = out_path.read_text(encoding="utf-8")
         job_usage: dict[str, int] = {
             "promptTokenCount": 0,
@@ -2357,7 +2499,7 @@ def collect_batch(
                 if ann.window_idx not in allowed_windows:
                     continue
                 # Newest output file always overwrites older outputs (M1)
-                annotations_by_key[(chunk_session_dir, ann.window_idx)] = (chunk_key, ann)
+                annotations_by_key[(chunk_session_dir, ann.window_idx)] = (chunk_key, ann, job_teacher_model)
                 chunk_cov.add(ann.window_idx)
                 valid_count += 1
 
@@ -2424,7 +2566,7 @@ def collect_batch(
 
     try:
         for sdir_str, w_idx in sorted(annotations_by_key):
-            chunk_key, ann = annotations_by_key[(sdir_str, w_idx)]
+            chunk_key, ann, teacher_model = annotations_by_key[(sdir_str, w_idx)]
             tick_by_window, s_meta, wav_reader = _get_session_context(sdir_str)
             tick = tick_by_window.get(w_idx)
             if tick is None:
@@ -2465,6 +2607,8 @@ def collect_batch(
                     "sample_rate": audio_sample_rate,
                 }
             thought_clean = ann.thought.strip()
+            event_type = ann.event_type.strip()
+            event_category = EVENT_TYPE_TO_CATEGORY.get(event_type, "")
 
             sft_rows.append(
                 {
@@ -2476,7 +2620,11 @@ def collect_batch(
                         "chunk_id": chunk_key,
                         "session_dir": sdir_str,
                         "ui_mode": ann.ui_mode.strip(),
-                        "event_type": ann.event_type.strip(),
+                        "event_type": event_type,
+                        "event_category": event_category,
+                        "audio_cue": bool(ann.audio_cue),
+                        "needs_thought": bool(ann.needs_thought),
+                        "teacher_model": teacher_model,
                         "game": game,
                         "tag": tag,
                         "is_idle": tick.is_idle,
@@ -2523,10 +2671,10 @@ def collect_batch(
 
     # Allow --cleanup to delete remote files for succeeded collected jobs while protecting retry_list (H-15)
     deleted_remote = 0
-    if cleanup:
+    if cleanup and api is not None:
         jobs_to_clean = [
             j
-            for j in (newly_collected if newly_collected else [j for j in jobs if j.get("collected")])
+            for j in (newly_collected if newly_collected else [j for j in remote_jobs if j.get("collected")])
             if str(j.get("state") or "") in BATCH_SUCCESS_STATES
         ]
         if jobs_to_clean:
@@ -2543,11 +2691,21 @@ def collect_batch(
 
     idle_kept = sum(1 for r in final_rows if r["meta"]["is_idle"])
     idle_pct = (100.0 * idle_kept / len(final_rows)) if final_rows else 0.0
+    raw_event_counts: dict[str, int] = {}
+    for r in final_rows:
+        et = str(r["meta"].get("event_type") or "")
+        if et:
+            raw_event_counts[et] = raw_event_counts.get(et, 0) + 1
+    event_type_counts = dict(sorted(raw_event_counts.items(), key=lambda kv: (-kv[1], kv[0])))
+
     _emit(
         f"Collected {len(final_rows)} training row(s) (idle={idle_kept} [{idle_pct:.1f}%], "
         f"skipped_stale={skipped_stale}, retry_chunks={len(retry_list)}) -> {train_path}",
         on_progress,
     )
+    if event_type_counts:
+        top_tags = ", ".join(f"{k}={v}" for k, v in list(event_type_counts.items())[:8])
+        _emit(f"Event tags ({len(event_type_counts)} unique): {top_tags}", on_progress)
     if downscale_720p:
         _emit(f"Downscaled {downscaled_count} new referenced frame(s) -> {work_dir / 'frames_720p'}", on_progress)
     if cleanup:
@@ -2558,12 +2716,410 @@ def collect_batch(
         "failed_jobs": len(failed_jobs),
         "rows_exported": len(final_rows),
         "idle_rows": idle_kept,
+        "event_type_counts": event_type_counts,
         "retry_chunks": retry_list,
         "downscaled_frames": downscaled_count,
         "deleted_remote": deleted_remote,
         "usage_metadata": total_usage if any(total_usage.values()) else {},
         "train_path": str(train_path),
     }
+
+
+# ---------------------------------------------------------------------------
+# Local OpenAI-Compatible Teacher Distillation (llama-server / Unsloth Studio)
+# ---------------------------------------------------------------------------
+
+
+def _strip_json_fences(text: str) -> str:
+    """Strip optional markdown ```json ... ``` wrappers emitted by some local servers."""
+    s = text.strip()
+    if s.startswith("```"):
+        lines = s.splitlines()
+        if lines and lines[0].startswith("```"):
+            lines = lines[1:]
+        if lines and lines[-1].strip() == "```":
+            lines = lines[:-1]
+        s = "\n".join(lines).strip()
+    return s
+
+
+def _encode_frame_data_url(jpeg_path: Path, *, max_width: int = TARGET_STUDENT_WIDTH) -> str | None:
+    """Read a frame JPEG (downscaling if wider than max_width) and return a base64 data URL."""
+    if not jpeg_path.is_file():
+        return None
+    raw_bytes = jpeg_path.read_bytes()
+    dims = _probe_jpeg_dimensions(jpeg_path)
+    if dims is not None and dims[0] > max_width:
+        try:
+            import cv2
+            import numpy as np
+
+            arr = np.frombuffer(raw_bytes, dtype=np.uint8)
+            img = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+            if img is not None:
+                h, w = img.shape[:2]
+                if w > max_width:
+                    scale = max_width / float(w)
+                    resized = cv2.resize(img, (max_width, max(1, int(round(h * scale)))), interpolation=cv2.INTER_AREA)
+                    ok, enc = cv2.imencode(".jpg", resized, [int(cv2.IMWRITE_JPEG_QUALITY), 85])
+                    if ok:
+                        raw_bytes = enc.tobytes()
+        except Exception:
+            pass
+    b64 = base64.b64encode(raw_bytes).decode("ascii")
+    return f"data:image/jpeg;base64,{b64}"
+
+
+def _filter_event_summary_for_targets(
+    event_summary: str,
+    target_windows: Sequence[int],
+    *,
+    window_pad: int = 25,
+) -> str:
+    """Keep event-summary lines within +/- window_pad of the mini-batch's target windows."""
+    if not event_summary.strip() or not target_windows:
+        return event_summary
+    lo = min(target_windows) - window_pad
+    hi = max(target_windows) + window_pad
+    kept: list[str] = []
+    win_re = re.compile(r"\bw(\d+)(?:-w(\d+))?:")
+    for line in event_summary.splitlines():
+        m = win_re.search(line)
+        if not m:
+            kept.append(line)
+            continue
+        w0 = int(m.group(1))
+        w1 = int(m.group(2)) if m.group(2) else w0
+        if w1 >= lo and w0 <= hi:
+            kept.append(line)
+    return "\n".join(kept) if kept else event_summary
+
+
+def _build_local_chat_payload(
+    *,
+    chunk_info: dict[str, Any],
+    manifest: dict[str, Any],
+    targets: Sequence[dict[str, Any]],
+    model: str,
+    session_dir: Path,
+    tick_by_window: dict[int, TickRecord],
+    include_images: bool = True,
+    max_image_width: int = TARGET_STUDENT_WIDTH,
+) -> dict[str, Any]:
+    """Build an OpenAI-compatible /v1/chat/completions payload with strict JSON-schema output."""
+    game = str(chunk_info.get("game") or manifest["game"])
+    tag = str(chunk_info.get("tag") or manifest["tag"])
+    video_hz = int(chunk_info.get("video_hz") or manifest.get("video_hz", 5))
+    system_text = build_teacher_system_instruction(game, tag)
+
+    target_indices = [int(t["window_idx"]) for t in targets]
+    filtered_summary = _filter_event_summary_for_targets(
+        str(chunk_info.get("event_summary") or ""),
+        target_indices,
+    )
+    target_lines = [
+        f"- window_idx={t['window_idx']} | video_time={t['local_ts']} (clip_t={t['local_t']:.1f}s)"
+        f"{' | IDLE' if t.get('is_idle') else ''}"
+        f"{' | CLICK' if t.get('has_click') else ''}"
+        f"{' | UI' if t.get('has_ui_key') else ''}"
+        for t in targets
+    ]
+    user_text = (
+        f"Game: {game} | Tag: {tag} | Chunk: {chunk_info['chunk_id']}\n"
+        f"Capture rate: {video_hz} Hz (frames shown are the chronological 4-frame history w-3..w "
+        "immediately preceding each target window).\n"
+        f"Stale DXGI frames in chunk: {chunk_info['stale_count']}.\n\n"
+        "Compressed 30 Hz input events near these targets:\n"
+        f"{filtered_summary}\n\n"
+        "Annotate every target window_idx below using ONLY visuals/audio at or before its video_time:\n"
+        + "\n".join(target_lines)
+    )
+
+    user_parts: list[dict[str, Any]] = []
+    if include_images:
+        frame_indices: list[int] = []
+        seen_idx: set[int] = set()
+        for w_idx in target_indices:
+            for offset in (3, 2, 1, 0):
+                cand = max(0, w_idx - offset)
+                if cand not in seen_idx:
+                    seen_idx.add(cand)
+                    frame_indices.append(cand)
+        for f_idx in sorted(frame_indices):
+            tick = tick_by_window.get(f_idx)
+            if tick is None or not tick.frame_rel:
+                continue
+            try:
+                frame_path = _ensure_contained(session_dir / tick.frame_rel, session_dir, label="frame_rel")
+            except ValueError:
+                continue
+            data_url = _encode_frame_data_url(frame_path, max_width=max_image_width)
+            if data_url:
+                user_parts.append({"type": "text", "text": f"[Frame w{f_idx}]"})
+                user_parts.append({"type": "image_url", "image_url": {"url": data_url}})
+
+    user_parts.append({"type": "text", "text": user_text})
+
+    return {
+        "model": model,
+        "temperature": 0.2,
+        "messages": [
+            {"role": "system", "content": system_text},
+            {"role": "user", "content": user_parts},
+        ],
+        "response_format": {
+            "type": "json_schema",
+            "json_schema": {
+                "name": "chunk_annotations",
+                "strict": True,
+                "schema": RESPONSE_JSON_SCHEMA,
+            },
+        },
+    }
+
+
+def _default_local_post(
+    url: str,
+    payload: dict[str, Any],
+    *,
+    api_key: str | None = None,
+    timeout_s: float = 180.0,
+) -> dict[str, Any]:
+    """POST a chat completion request to a local OpenAI-compatible server via httpx."""
+    try:
+        import httpx
+    except ImportError as exc:
+        raise RuntimeError("httpx is required for local distillation (pip install httpx).") from exc
+
+    headers = {"Content-Type": "application/json"}
+    key = (api_key or os.environ.get("ECHOSIGHT_LOCAL_API_KEY") or "").strip()
+    if key:
+        headers["Authorization"] = f"Bearer {key}"
+
+    resp = httpx.post(url, json=payload, headers=headers, timeout=timeout_s)
+    resp.raise_for_status()
+    data = resp.json()
+    if not isinstance(data, dict):
+        raise ValueError(f"Expected JSON object from {url}, got {type(data).__name__}")
+    return data
+
+
+def _extract_openai_chat_text(response_obj: dict[str, Any]) -> tuple[str, dict[str, int]]:
+    """Extract assistant content text and normalized usage counts from an OpenAI chat response."""
+    usage_raw = response_obj.get("usage")
+    usage: dict[str, int] = {}
+    if isinstance(usage_raw, dict):
+        if isinstance(usage_raw.get("prompt_tokens"), int):
+            usage["promptTokenCount"] = usage_raw["prompt_tokens"]
+        if isinstance(usage_raw.get("completion_tokens"), int):
+            usage["candidatesTokenCount"] = usage_raw["completion_tokens"]
+        if isinstance(usage_raw.get("total_tokens"), int):
+            usage["totalTokenCount"] = usage_raw["total_tokens"]
+
+    choices = response_obj.get("choices")
+    if not isinstance(choices, list) or not choices:
+        return "", usage
+    msg = choices[0].get("message") if isinstance(choices[0], dict) else None
+    if not isinstance(msg, dict):
+        return "", usage
+    content = msg.get("content")
+    if isinstance(content, str):
+        return _strip_json_fences(content), usage
+    if isinstance(content, list):
+        texts = [str(p.get("text") or "") for p in content if isinstance(p, dict) and p.get("type") == "text"]
+        return _strip_json_fences("\n".join(texts)), usage
+    return "", usage
+
+
+def distill_local(
+    work_dir: Path,
+    *,
+    base_url: str = DEFAULT_LOCAL_BASE_URL,
+    model: str = DEFAULT_LOCAL_MODEL,
+    api_key: str | None = None,
+    batch_size: int = DEFAULT_LOCAL_BATCH_SIZE,
+    max_chunks: int | None = None,
+    only_retry: bool = False,
+    max_idle_ratio: float = DEFAULT_MAX_IDLE_RATIO,
+    downscale_720p: bool = False,
+    include_images: bool = True,
+    timeout_s: float = 180.0,
+    on_progress: ProgressCallback | None = None,
+    cancel_event: threading.Event | None = None,
+    http_post: Callable[..., dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Distill prepared chunks using a local OpenAI-compatible endpoint (llama-server / Unsloth).
+
+    Batches ``batch_size`` targets per request with strict JSON-schema constrained output,
+    writes results into the same ``batch_output_*.jsonl`` + ``batch_state.json`` format used
+    by Gemini Batch, and delegates final merge/export to ``collect_batch``.
+    """
+    if batch_size < 1:
+        raise ValueError(f"batch_size must be >= 1, got {batch_size}")
+
+    work_dir = work_dir.resolve()
+    manifest_path = work_dir / "chunks_manifest.json"
+    manifest = _load_json(manifest_path)
+    if not manifest or not manifest.get("chunks"):
+        raise FileNotFoundError(f"Missing or empty {manifest_path}; run 'prepare' first.")
+
+    # Single-player offline safety guardrail applies to local distillation too
+    games_in_manifest = sorted(
+        {str(c.get("game") or manifest.get("game") or "") for c in manifest["chunks"] if c.get("game") or manifest.get("game")}
+    )
+    _enforce_upload_safety_gate(games_in_manifest)
+
+    chunks: list[dict[str, Any]] = list(manifest["chunks"])
+    if only_retry:
+        retry_path = work_dir / "retry_chunks.txt"
+        if not retry_path.exists():
+            raise FileNotFoundError(f"No {retry_path} found for --retry.")
+        retry_keys = {ln.strip() for ln in retry_path.read_text(encoding="utf-8").splitlines() if ln.strip()}
+        chunks = [c for c in chunks if c["chunk_id"] in retry_keys]
+    if max_chunks is not None:
+        chunks = chunks[: max(0, max_chunks)]
+    if not chunks:
+        raise RuntimeError("No chunks selected for local distillation.")
+
+    endpoint = base_url.rstrip("/")
+    if not endpoint.endswith("/chat/completions"):
+        endpoint = f"{endpoint}/chat/completions"
+
+    post_fn = http_post or _default_local_post
+    teacher_label = model if "/" in model else f"local/{model}"
+    run_id = dt.datetime.now(dt.UTC).strftime("%Y%m%dT%H%M%SZ")
+    job_name = f"local/{_sanitize_filename(model)}_{run_id}"
+    out_filename = f"batch_output_{_sanitize_filename(job_name)}.jsonl"
+    out_path = work_dir / out_filename
+
+    _emit(
+        f"Starting local distillation: {len(chunks)} chunk(s), batch_size={batch_size}, "
+        f"model={teacher_label} -> {endpoint}",
+        on_progress,
+    )
+
+    session_ticks_cache: dict[str, dict[int, TickRecord]] = {}
+    output_lines: list[str] = []
+    succeeded_chunks = 0
+    failed_chunks = 0
+
+    for idx, chunk in enumerate(chunks, start=1):
+        _check_cancelled(cancel_event)
+        chunk_id = str(chunk["chunk_id"])
+        sdir_str = str(chunk.get("session_dir") or manifest["session_dir"])
+        sdir = Path(sdir_str)
+        if sdir_str not in session_ticks_cache:
+            session_ticks_cache[sdir_str] = {t.window_idx: t for t in load_ticks(sdir)}
+        tick_by_window = session_ticks_cache[sdir_str]
+
+        targets = list(chunk.get("targets", []))
+        chunk_annotations: list[dict[str, Any]] = []
+        chunk_usage: dict[str, int] = {
+            "promptTokenCount": 0,
+            "candidatesTokenCount": 0,
+            "totalTokenCount": 0,
+        }
+        chunk_err: str | None = None
+
+        for b_start in range(0, len(targets), batch_size):
+            _check_cancelled(cancel_event)
+            sub_targets = targets[b_start : b_start + batch_size]
+            payload = _build_local_chat_payload(
+                chunk_info=chunk,
+                manifest=manifest,
+                targets=sub_targets,
+                model=model,
+                session_dir=sdir,
+                tick_by_window=tick_by_window,
+                include_images=include_images,
+            )
+            try:
+                raw_resp = post_fn(endpoint, payload, api_key=api_key, timeout_s=timeout_s)
+                text_out, sub_usage = _extract_openai_chat_text(raw_resp)
+                for uk, uv in sub_usage.items():
+                    chunk_usage[uk] = chunk_usage.get(uk, 0) + uv
+                if not text_out:
+                    raise ValueError("Empty assistant response from local server.")
+                parsed = ChunkAnnotationResponse.model_validate_json(text_out)
+                if parsed.chunk_id != chunk_id:
+                    raise ValueError(f"chunk_id mismatch: expected {chunk_id!r}, got {parsed.chunk_id!r}")
+                allowed = {int(t["window_idx"]) for t in sub_targets}
+                for ann in parsed.annotations:
+                    if ann.window_idx in allowed:
+                        chunk_annotations.append(ann.model_dump())
+            except Exception as exc:
+                chunk_err = f"mini-batch {b_start}..{b_start + len(sub_targets) - 1}: {exc}"
+                _emit(f"Warning: local distill {chunk_id} failed ({chunk_err})", on_progress, is_error=True)
+
+        if chunk_annotations:
+            merged_payload = {"chunk_id": chunk_id, "annotations": chunk_annotations}
+            output_lines.append(
+                json.dumps(
+                    {
+                        "key": chunk_id,
+                        "response": {
+                            "usageMetadata": chunk_usage,
+                            "candidates": [
+                                {"content": {"parts": [{"text": json.dumps(merged_payload, ensure_ascii=False)}]}}
+                            ],
+                        },
+                    },
+                    ensure_ascii=False,
+                )
+            )
+            succeeded_chunks += 1
+        else:
+            output_lines.append(
+                json.dumps({"key": chunk_id, "error": chunk_err or "no valid annotations"}, ensure_ascii=False)
+            )
+            failed_chunks += 1
+
+        _emit(
+            f"Local distill [{idx}/{len(chunks)}] {chunk_id}: {len(chunk_annotations)}/{len(targets)} target(s).",
+            on_progress,
+        )
+
+    _write_text_atomic(out_path, "\n".join(output_lines) + ("\n" if output_lines else ""))
+
+    state_path = work_dir / "batch_state.json"
+    state: dict[str, Any] = _load_json(state_path, default={}) or {}
+    jobs: list[dict[str, Any]] = list(state.get("jobs", []))
+    chunk_ids = [str(c["chunk_id"]) for c in chunks]
+    jobs.append(
+        {
+            "job_name": job_name,
+            "backend": "local",
+            "base_url": endpoint,
+            "model": teacher_label,
+            "chunk_ids": chunk_ids,
+            "state": "JOB_STATE_SUCCEEDED" if succeeded_chunks > 0 else "JOB_STATE_FAILED",
+            "output_file": out_filename,
+            "collected": True,
+            "created_utc": _utc_now_iso(),
+        }
+    )
+    submitted_set = set(state.get("submitted_chunks", []))
+    submitted_set.update(chunk_ids)
+    state["jobs"] = jobs
+    state["job_name"] = job_name
+    state["submitted_chunks"] = sorted(submitted_set)
+    state["updated_utc"] = _utc_now_iso()
+    _write_json_atomic(state_path, state)
+
+    result = collect_batch(
+        work_dir,
+        poll=False,
+        cleanup=False,
+        downscale_720p=downscale_720p,
+        max_idle_ratio=max_idle_ratio,
+        on_progress=on_progress,
+        cancel_event=cancel_event,
+    )
+    result["backend"] = "local"
+    result["teacher_model"] = teacher_label
+    result["local_chunks_ok"] = succeeded_chunks
+    result["local_chunks_failed"] = failed_chunks
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -2630,6 +3186,54 @@ def build_parser() -> argparse.ArgumentParser:
         help=f"Max fraction of pure zero-input rows in final mix (default: {DEFAULT_MAX_IDLE_RATIO}, target 5-10%%).",
     )
 
+    p_loc = sub.add_parser(
+        "distill-local",
+        help="Distill prepared chunks via a local OpenAI-compatible server (llama-server / Unsloth Studio).",
+    )
+    p_loc.add_argument("work_dir", type=Path, help="Work directory created by 'prepare'.")
+    p_loc.add_argument(
+        "--base-url",
+        type=str,
+        default=DEFAULT_LOCAL_BASE_URL,
+        help=f"Local OpenAI-compatible base URL (default: {DEFAULT_LOCAL_BASE_URL}).",
+    )
+    p_loc.add_argument(
+        "--model",
+        type=str,
+        default=DEFAULT_LOCAL_MODEL,
+        help=f"Local model name/ID (default: {DEFAULT_LOCAL_MODEL}).",
+    )
+    p_loc.add_argument(
+        "--batch-size",
+        type=int,
+        default=DEFAULT_LOCAL_BATCH_SIZE,
+        help=f"Target windows per local request (default: {DEFAULT_LOCAL_BATCH_SIZE}, recommended 1-4).",
+    )
+    p_loc.add_argument("--max-chunks", type=int, default=None, help="Limit number of chunks to distill.")
+    p_loc.add_argument("--retry", action="store_true", help="Distill only chunk keys listed in retry_chunks.txt.")
+    p_loc.add_argument(
+        "--no-images",
+        action="store_true",
+        help="Send text-only event summaries (for text-only local refinement/audit passes).",
+    )
+    p_loc.add_argument(
+        "--downscale-720p",
+        action="store_true",
+        help="Downscale referenced target+history frames to 1280x720 into <work_dir>/frames_720p/.",
+    )
+    p_loc.add_argument(
+        "--max-idle-ratio",
+        type=float,
+        default=DEFAULT_MAX_IDLE_RATIO,
+        help=f"Max fraction of pure zero-input rows in final mix (default: {DEFAULT_MAX_IDLE_RATIO}).",
+    )
+    p_loc.add_argument(
+        "--timeout",
+        type=float,
+        default=180.0,
+        help="Per-request HTTP timeout in seconds (default: 180).",
+    )
+
     return parser
 
 
@@ -2674,6 +3278,20 @@ def main(argv: Sequence[str] | None = None) -> int:
                 cleanup=args.cleanup,
                 downscale_720p=args.downscale_720p,
                 max_idle_ratio=args.max_idle_ratio,
+            )
+            return 0
+        if args.command == "distill-local":
+            distill_local(
+                args.work_dir,
+                base_url=args.base_url,
+                model=args.model,
+                batch_size=args.batch_size,
+                max_chunks=args.max_chunks,
+                only_retry=args.retry,
+                max_idle_ratio=args.max_idle_ratio,
+                downscale_720p=args.downscale_720p,
+                include_images=not args.no_images,
+                timeout_s=args.timeout,
             )
             return 0
     except Exception as exc:

@@ -300,10 +300,23 @@ def load_distill_annotations(
                 after_thought = assistant_text.split("<channel|>", 1)[1].strip()
             elif "</thought>" in assistant_text:
                 after_thought = assistant_text.split("</thought>", 1)[1].strip()
+            event_type = str(meta.get("event_type", "")).strip()
+            event_category = str(meta.get("event_category", "")).strip()
+            if not event_category and event_type:
+                try:
+                    from echosight.distillation import EVENT_TYPE_TO_CATEGORY
+
+                    event_category = EVENT_TYPE_TO_CATEGORY.get(event_type, "")
+                except ImportError:
+                    event_category = ""
             annotations[win_idx] = {
                 "thought": thought,
                 "ui_mode": str(meta.get("ui_mode", "")).strip(),
-                "event_type": str(meta.get("event_type", "")).strip(),
+                "event_type": event_type,
+                "event_category": event_category,
+                "audio_cue": meta.get("audio_cue") if isinstance(meta.get("audio_cue"), bool) else None,
+                "needs_thought": meta.get("needs_thought") if isinstance(meta.get("needs_thought"), bool) else None,
+                "teacher_model": str(meta.get("teacher_model", "")).strip(),
                 "chunk_id": str(meta.get("chunk_id", "")).strip(),
                 "expected_action_token": after_thought,
             }
@@ -686,6 +699,14 @@ def format_session(
                         rec["thought"] = ann["thought"]
                         rec["ui_mode"] = ann["ui_mode"]
                         rec["event_type"] = ann["event_type"]
+                        if ann.get("event_category"):
+                            rec["event_category"] = ann["event_category"]
+                        if ann.get("audio_cue") is not None:
+                            rec["audio_cue"] = ann["audio_cue"]
+                        if ann.get("needs_thought") is not None:
+                            rec["needs_thought"] = ann["needs_thought"]
+                        if ann.get("teacher_model"):
+                            rec["teacher_model"] = ann["teacher_model"]
                         rec["chunk_id"] = ann["chunk_id"]
                         rec["history_images"] = hist_imgs
                         rec["target"] = f"<|channel>thought\n{ann['thought']}\n<channel|>{action_token}"

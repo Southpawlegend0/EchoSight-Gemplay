@@ -1,0 +1,4 @@
+- movement: movement_std, movement_parkour, movement_ladder, movement_wallrun, movement_glide, movement_grapple, movement_vault, movement_drive
+- combat: combat_detect, combat_engage, combat_reload, combat_cover, combat_evade, combat_heal, stealth_hide
+- world: world_interact, world_loot, world_craft, world_build, world_manage, puzzle_solve, audio_react
+- state: state_hazard, state_recover, state_death, state_menu, none

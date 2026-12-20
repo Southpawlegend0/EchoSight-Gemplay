@@ -340,13 +340,17 @@ def test_submit_and_collect_end_to_end_with_retry_merge(tmp_path: Path, monkeypa
             {
                 "window_idx": c0_targets[0]["window_idx"],
                 "ui_mode": "build_mode",
-                "event_type": "place_structure",
+                "event_type": "world_build",
+                "audio_cue": False,
+                "needs_thought": True,
                 "thought": "Ghost snapped cleanly; wood count decreased before the next ghost banner flashed.",
             },
             {
                 "window_idx": c0_targets[1]["window_idx"],
                 "ui_mode": "gameplay",
-                "event_type": "move",
+                "event_type": "movement_std",
+                "audio_cue": False,
+                "needs_thought": False,
                 "thought": "Path ahead is clear, moving forward toward the workbench.",
             },
         ],
@@ -400,6 +404,13 @@ def test_submit_and_collect_end_to_end_with_retry_merge(tmp_path: Path, monkeypa
     ticks_by_idx = {t.window_idx: t for t in ep.load_ticks(session_dir)}
     assert r0["assistant"].endswith("\n<channel|>" + ticks_by_idx[c0_targets[0]["window_idx"]].action_token)
 
+    assert r0["meta"]["event_type"] == "world_build"
+    assert r0["meta"]["event_category"] == "world"
+    assert r0["meta"]["audio_cue"] is False
+    assert r0["meta"]["needs_thought"] is True
+    assert r0["meta"]["teacher_model"] == ep.DEFAULT_MODEL
+    assert res1["event_type_counts"] == {"movement_std": 1, "world_build": 1}
+
     # 3. Retry chunk_001 only and verify merge preserves chunk_000 rows + cleanup deletes remote files
     ep.submit_batch(work_dir, only_retry=True, client=fake_client)
     c1_targets = manifest["chunks"][1]["targets"]
@@ -409,7 +420,7 @@ def test_submit_and_collect_end_to_end_with_retry_merge(tmp_path: Path, monkeypa
             {
                 "window_idx": t["window_idx"],
                 "ui_mode": "gameplay",
-                "event_type": "combat_attack",
+                "event_type": "combat_engage",
                 "thought": "Target entered crosshair range; clicking to attack.",
             }
             for t in c1_targets
@@ -522,7 +533,10 @@ def test_format_dataset_merges_distill_hybrid_and_distill_only(tmp_path: Path) -
             "window_idx": 5,
             "chunk_id": "chunk_000",
             "ui_mode": "build_mode",
-            "event_type": "place_structure",
+            "event_type": "world_build",
+            "audio_cue": True,
+            "needs_thought": True,
+            "teacher_model": "local/gemma-4-12b-unified",
         },
     }
     (distill_dir / "train_gemma4.jsonl").write_text(json.dumps(train_row) + "\n", encoding="utf-8")
@@ -544,6 +558,11 @@ def test_format_dataset_merges_distill_hybrid_and_distill_only(tmp_path: Path) -
     assert by_idx[5]["has_thought"] is True
     assert by_idx[5]["thought"] == "Ghost snapped green on foundation; clicking to place."
     assert by_idx[5]["ui_mode"] == "build_mode"
+    assert by_idx[5]["event_type"] == "world_build"
+    assert by_idx[5]["event_category"] == "world"
+    assert by_idx[5]["audio_cue"] is True
+    assert by_idx[5]["needs_thought"] is True
+    assert by_idx[5]["teacher_model"] == "local/gemma-4-12b-unified"
     assert by_idx[5]["target"].startswith("<|channel>thought\nGhost snapped green on foundation; clicking to place.\n<channel|>")
     assert by_idx[5]["action_token"] in by_idx[5]["target"]
     assert by_idx[4]["has_thought"] is False
@@ -623,7 +642,7 @@ def test_collect_handles_partially_succeeded_and_failed(tmp_path: Path, monkeypa
             {
                 "window_idx": t0["window_idx"],
                 "ui_mode": "gameplay",
-                "event_type": "click",
+                "event_type": "world_interact",
                 "thought": "Valid target in partial batch.",
             }
         ],
@@ -709,7 +728,7 @@ def test_retry_merge_newest_wins_and_scoped_cleanup(tmp_path: Path, monkeypatch:
     # Job 1 returns old thought; Job 2 is still RUNNING
     old_payload = {
         "chunk_id": "chunk_000",
-        "annotations": [{"window_idx": t0["window_idx"], "ui_mode": "gameplay", "event_type": "click", "thought": "OLD"}],
+        "annotations": [{"window_idx": t0["window_idx"], "ui_mode": "gameplay", "event_type": "world_interact", "thought": "OLD"}],
     }
     files_api.download_payload = (
         json.dumps(
@@ -740,7 +759,7 @@ def test_retry_merge_newest_wins_and_scoped_cleanup(tmp_path: Path, monkeypatch:
     # Now Job 2 finishes with NEW thought for the same window_idx -> NEW must overwrite OLD (M1)
     new_payload = {
         "chunk_id": "chunk_000",
-        "annotations": [{"window_idx": t0["window_idx"], "ui_mode": "gameplay", "event_type": "click", "thought": "NEW"}],
+        "annotations": [{"window_idx": t0["window_idx"], "ui_mode": "gameplay", "event_type": "world_interact", "thought": "NEW"}],
     }
     files_api.download_payload = (
         json.dumps(
@@ -948,7 +967,7 @@ def test_p2_2_multi_session_prepare_and_partial_retry(tmp_path: Path, monkeypatc
             {
                 "window_idx": c0["targets"][0]["window_idx"],
                 "ui_mode": "gameplay",
-                "event_type": "click",
+                "event_type": "world_interact",
                 "thought": "Partial response covering 1 of 2 targets.",
             }
         ],
@@ -1012,7 +1031,7 @@ def test_p1_2_stall_audio_keeps_trailing_causal_window_and_p1_11_hybrid_history(
                 "system": "You are EchoSight, an autonomous Palworld agent.",
                 "user": [{"type": "text", "text": "Tag: building."}],
                 "assistant": "<|channel>thought\nChecking history frame 4.\n<channel|><|action_start|> 0 0 0 ; LMB ; LMB ; None ; None ; None ; None <|action_end|>",
-                "meta": {"window_idx": 5, "chunk_id": "chunk_000", "ui_mode": "gameplay", "event_type": "click"},
+                "meta": {"window_idx": 5, "chunk_id": "chunk_000", "ui_mode": "gameplay", "event_type": "world_interact"},
             }
         )
         + "\n",
@@ -1036,3 +1055,147 @@ def test_p1_2_stall_audio_keeps_trailing_causal_window_and_p1_11_hybrid_history(
     assert any(rel.endswith("000004.jpg") for rel in by_idx[5]["history_images"])
     for rel_img in by_idx[5]["history_images"]:
         assert (out_hybrid / rel_img).is_file()
+
+
+def test_teacher_event_type_taxonomy_schema_prompt_and_validation() -> None:
+    """Canonical 27-tag event_type & 10-tag ui_mode taxonomies are enforced across prompt, schema, and Pydantic."""
+    from pydantic import ValidationError
+
+    from echosight.distillation import (
+        EVENT_TYPE_GROUPS,
+        EVENT_TYPE_TAGS,
+        EVENT_TYPE_TO_CATEGORY,
+        RESPONSE_JSON_SCHEMA,
+        UI_MODE_TAGS,
+        TargetAnnotation,
+        build_teacher_system_instruction,
+    )
+
+    assert len(EVENT_TYPE_TAGS) == 27
+    assert len(set(EVENT_TYPE_TAGS)) == 27
+    assert "world_build" in EVENT_TYPE_TAGS
+    assert set(EVENT_TYPE_GROUPS.keys()) == {"movement", "combat", "world", "state"}
+    assert len(UI_MODE_TAGS) == 10
+
+    # Schema enums & required booleans match canonical definitions verbatim
+    item_schema = RESPONSE_JSON_SCHEMA["properties"]["annotations"]["items"]
+    assert item_schema["properties"]["event_type"]["enum"] == list(EVENT_TYPE_TAGS)
+    assert item_schema["properties"]["ui_mode"]["enum"] == list(UI_MODE_TAGS)
+    assert item_schema["properties"]["audio_cue"]["type"] == "boolean"
+    assert item_schema["properties"]["needs_thought"]["type"] == "boolean"
+    assert {"audio_cue", "needs_thought"}.issubset(set(item_schema["required"]))
+
+    # Teacher system instruction embeds every canonical tag, ui_mode, and tightened rules
+    sys_prompt = build_teacher_system_instruction("Dying Light 2", "parkour")
+    assert "In this frame" in sys_prompt  # explicitly banned captioner phrasing
+    assert "audio_cue" in sys_prompt
+    assert "needs_thought" in sys_prompt
+    for mode in UI_MODE_TAGS:
+        assert mode in sys_prompt
+    for category, tags in EVENT_TYPE_GROUPS.items():
+        assert category in sys_prompt
+        for tag in tags:
+            assert tag in sys_prompt
+            assert EVENT_TYPE_TO_CATEGORY[tag] == category
+
+    # Pydantic accepts and normalizes valid tags & ui_mode
+    ann = TargetAnnotation(
+        window_idx=10,
+        ui_mode="  Gameplay ",
+        event_type="  Movement_Parkour ",
+        audio_cue=True,
+        needs_thought=True,
+        thought="Footsteps behind me; vaulting the ledge to break line of sight.",
+    )
+    assert ann.ui_mode == "gameplay"
+    assert ann.event_type == "movement_parkour"
+    assert ann.audio_cue is True
+    assert ann.needs_thought is True
+
+    # Pydantic rejects out-of-vocabulary event_type and ui_mode
+    with pytest.raises(ValidationError, match="Invalid event_type"):
+        TargetAnnotation(
+            window_idx=10,
+            ui_mode="gameplay",
+            event_type="place_structure",
+            thought="Invalid legacy tag should be rejected.",
+        )
+    with pytest.raises(ValidationError, match="Invalid ui_mode"):
+        TargetAnnotation(
+            window_idx=10,
+            ui_mode="pause_screen_custom",
+            event_type="state_menu",
+            thought="Invalid ui_mode should be rejected.",
+        )
+
+
+def test_distill_local_openai_compatible_batching(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """distill_local batches targets to an OpenAI-compatible server with JSON-schema output and exports train_gemma4.jsonl."""
+    session_dir = _make_session(tmp_path / "raw", num_windows=30, click_indices={5, 18})
+    _write_real_jpegs(session_dir, 31)
+    work_dir = tmp_path / "work_local"
+    monkeypatch.setattr(ep, "mux_chunk_mp4", lambda **kw: kw["out_mp4"].write_bytes(b"fake"))
+    manifest = ep.prepare_session(session_dir, work_dir, max_targets=2, ffmpeg_bin="ffmpeg")
+    assert len(manifest["chunks"]) == 1
+    c0 = manifest["chunks"][0]
+    assert len(c0["targets"]) == 2
+
+    captured_payloads: list[dict[str, object]] = []
+
+    def _fake_post(url: str, payload: dict[str, object], *, api_key: str | None = None, timeout_s: float = 180.0) -> dict[str, object]:
+        del api_key, timeout_s
+        assert url == "http://127.0.0.1:8080/v1/chat/completions"
+        captured_payloads.append(payload)
+        # Verify strict JSON-schema response_format and attached base64 image parts
+        rf = payload["response_format"]
+        assert isinstance(rf, dict) and rf["type"] == "json_schema"
+        user_content = payload["messages"][1]["content"]  # type: ignore[index]
+        assert any(isinstance(p, dict) and p.get("type") == "image_url" for p in user_content)
+
+        # Extract the target window_idx from the user text
+        text_part = next(p["text"] for p in reversed(user_content) if isinstance(p, dict) and p.get("type") == "text")
+        m = ep.re.search(r"window_idx=(\d+)", text_part)
+        assert m is not None
+        win_idx = int(m.group(1))
+        body = {
+            "chunk_id": c0["chunk_id"],
+            "annotations": [
+                {
+                    "window_idx": win_idx,
+                    "ui_mode": "build_mode",
+                    "event_type": "world_build",
+                    "audio_cue": False,
+                    "needs_thought": True,
+                    "thought": "Foundation snapped green; placing it now.",
+                }
+            ],
+        }
+        return {
+            "choices": [{"message": {"content": json.dumps(body)}}],
+            "usage": {"prompt_tokens": 500, "completion_tokens": 45, "total_tokens": 545},
+        }
+
+    res = ep.distill_local(
+        work_dir,
+        base_url="http://127.0.0.1:8080/v1",
+        model="gemma-4-12b-unified",
+        batch_size=1,
+        max_idle_ratio=1.0,
+        http_post=_fake_post,
+    )
+    assert len(captured_payloads) == 2
+    assert res["status"] == "succeeded"
+    assert res["backend"] == "local"
+    assert res["teacher_model"] == "local/gemma-4-12b-unified"
+    assert res["rows_exported"] == 2
+    assert res["retry_chunks"] == []
+    assert res["event_type_counts"] == {"world_build": 2}
+
+    rows = [json.loads(ln) for ln in (work_dir / "train_gemma4.jsonl").read_text(encoding="utf-8").splitlines() if ln.strip()]
+    assert len(rows) == 2
+    assert rows[0]["meta"]["teacher_model"] == "local/gemma-4-12b-unified"
+    assert rows[0]["meta"]["event_type"] == "world_build"
+    assert rows[0]["meta"]["event_category"] == "world"
+    assert rows[0]["meta"]["ui_mode"] == "build_mode"
+    assert rows[0]["meta"]["needs_thought"] is True
+    assert rows[0]["assistant"].startswith("<|channel>thought\nFoundation snapped green; placing it now.\n<channel|>")
