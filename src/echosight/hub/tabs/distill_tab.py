@@ -35,6 +35,10 @@ class DistillTab(ctk.CTkFrame):
         self.session_dir_var = tk.StringVar(value="")
         self.work_dir_var = tk.StringVar(value=str(Path(s.formatted_data_root) / "distill"))
         self.model_var = tk.StringVar(value=s.distill_model or "gemini-3.8-flash")
+        self.backend_var = tk.StringVar(value="Gemini Batch")
+        self.local_url_var = tk.StringVar(value=s.local_endpoint_url or "http://127.0.0.1:8080/v1")
+        self.local_model_var = tk.StringVar(value=s.local_model_name or "gemma-4-12b-unified")
+        self.local_batch_size_var = tk.StringVar(value="2")
         self.video_fps_var = tk.StringVar(value="5.0")
         self.max_targets_var = tk.StringVar(value="36")
         self.idle_skip_var = tk.StringVar(value="0.95")
@@ -163,7 +167,7 @@ class DistillTab(ctk.CTkFrame):
         hdr.pack(fill="x", pady=(0, 4))
         ctk.CTkLabel(
             hdr,
-            text="Gemini Batch Distillation (EchoSight → Gemma 4 12B SFT)",
+            text="Teacher Distillation (Gemini Batch / Local OpenAI → Gemma 4 12B SFT)",
             font=ctk.CTkFont(size=15, weight="bold"),
         ).pack(side="left")
         self.btn_refresh_env = ctk.CTkButton(
@@ -179,19 +183,33 @@ class DistillTab(ctk.CTkFrame):
 
         self.subtitle_lbl = ctk.CTkLabel(
             spad,
-            text="Optional teacher annotation stage: mux 60s 1080p chunks, run Gemini Batch API, then hand off to Tab 4 (Dataset Formatter).",
+            text="Optional teacher annotation: mux 60s 1080p chunks, run Gemini Batch API or Local OpenAI-compatible teacher (27-tag taxonomy), then hand off to Tab 4.",
             text_color=t.text_muted,
             font=ctk.CTkFont(size=11),
         )
         self.subtitle_lbl.pack(anchor="w", pady=(0, 8))
 
-        # Status pills row
+        # Status pills + Teacher Backend selector row
         pill_row = ctk.CTkFrame(spad, fg_color="transparent")
         pill_row.pack(fill="x", pady=(0, 10))
         self.pill_ffmpeg = self._make_pill(pill_row, "ffmpeg")
         self.pill_genai = self._make_pill(pill_row, "google-genai")
         self.pill_pydantic = self._make_pill(pill_row, "pydantic")
         self.pill_key = self._make_pill(pill_row, "API Key")
+
+        self.backend_seg = ctk.CTkSegmentedButton(
+            pill_row,
+            values=["Gemini Batch", "Local (OpenAI)"],
+            variable=self.backend_var,
+            command=self._on_backend_changed,
+            selected_color=t.tab_selected,
+            selected_hover_color=t.accent_hover,
+            text_color=t.text_primary,
+        )
+        self.backend_seg.pack(side="right")
+        ctk.CTkLabel(pill_row, text="Teacher Backend:", text_color=t.text_muted, font=ctk.CTkFont(size=11)).pack(
+            side="right", padx=(0, 6)
+        )
 
         # Quick session dropdown from Raw Root
         r0 = ctk.CTkFrame(spad, fg_color="transparent")
@@ -280,6 +298,24 @@ class DistillTab(ctk.CTkFrame):
         )
         ctk.CTkLabel(g1, text="Max Idle Mix:").pack(side="left", padx=(0, 4))
         ctk.CTkEntry(g1, textvariable=self.max_idle_ratio_var, width=48).pack(side="left")
+
+        g_loc = ctk.CTkFrame(cpad, fg_color="transparent")
+        g_loc.pack(fill="x", pady=(0, 6))
+        ctk.CTkLabel(g_loc, text="Local URL:", width=76, anchor="w").pack(side="left")
+        ctk.CTkEntry(
+            g_loc,
+            textvariable=self.local_url_var,
+            placeholder_text="http://127.0.0.1:8080/v1",
+        ).pack(side="left", fill="x", expand=True, padx=(0, 10))
+        ctk.CTkLabel(g_loc, text="Local Model:").pack(side="left", padx=(0, 4))
+        ctk.CTkEntry(
+            g_loc,
+            textvariable=self.local_model_var,
+            width=180,
+            placeholder_text="gemma-4-12b-unified",
+        ).pack(side="left", padx=(0, 10))
+        ctk.CTkLabel(g_loc, text="Local Batch:").pack(side="left", padx=(0, 4))
+        ctk.CTkEntry(g_loc, textvariable=self.local_batch_size_var, width=42).pack(side="left")
 
         g2 = ctk.CTkFrame(cpad, fg_color="transparent")
         g2.pack(fill="x", pady=(2, 8))
@@ -393,6 +429,7 @@ class DistillTab(ctk.CTkFrame):
         )
         self.btn_cancel.configure(fg_color=t.danger_bg)
         self.fps_seg.configure(selected_color=t.accent, selected_hover_color=t.accent_hover, text_color=t.text_primary)
+        self.backend_seg.configure(selected_color=t.tab_selected, selected_hover_color=t.accent_hover, text_color=t.text_primary)
         for btn in (
             self.btn_refresh_env,
             self.btn_scan,
@@ -408,9 +445,19 @@ class DistillTab(ctk.CTkFrame):
 
     def sync_from_settings(self) -> None:
         self.model_var.set(self.ctx.settings.distill_model or "gemini-3.8-flash")
+        if self.ctx.settings.local_endpoint_url:
+            self.local_url_var.set(self.ctx.settings.local_endpoint_url)
+        if self.ctx.settings.local_model_name:
+            self.local_model_var.set(self.ctx.settings.local_model_name)
         if self.ctx.settings.gemini_api_key and not self.api_key_var.get():
             self.api_key_var.set(self.ctx.settings.gemini_api_key)
         self._refresh_env_pills()
+
+    def _on_backend_changed(self, value: str) -> None:
+        if value == "Local (OpenAI)":
+            self.btn_submit.configure(text="2. Run Local Distill")
+        else:
+            self.btn_submit.configure(text="2. Submit Batch")
 
     # ------------------------------------------------------------------
     # Discovery & Status Refresh
@@ -781,6 +828,40 @@ class DistillTab(ctk.CTkFrame):
             max_chunks = self._parse_int_field(self.max_chunks_var, "Max Chunks", allow_blank=True)
         except ValueError as exc:
             messagebox.showerror("Invalid Setting", str(exc))
+            return
+
+        if self.backend_var.get() == "Local (OpenAI)":
+            try:
+                batch_size = self._parse_int_field(self.local_batch_size_var, "Local Batch") or 2
+                max_idle_ratio = self._parse_float_field(self.max_idle_ratio_var, "Max Idle Mix", 0.0, 1.0)
+            except ValueError as exc:
+                messagebox.showerror("Invalid Setting", str(exc))
+                return
+            base_url = self.local_url_var.get().strip() or "http://127.0.0.1:8080/v1"
+            local_model = self.local_model_var.get().strip() or "gemma-4-12b-unified"
+            only_retry = bool(self.retry_only_var.get())
+            downscale = bool(self.downscale_var.get())
+            # Local API key comes ONLY from DPAPI-backed settings or ECHOSIGHT_LOCAL_API_KEY env var
+            local_api_key = (self.ctx.settings.local_api_key or "").strip() or None
+
+            def _do_local(on_prog: Any) -> None:
+                from echosight.distillation import distill_local
+
+                distill_local(
+                    Path(wdir_str),
+                    base_url=base_url,
+                    model=local_model,
+                    api_key=local_api_key,
+                    batch_size=batch_size,
+                    max_chunks=max_chunks,
+                    only_retry=only_retry,
+                    max_idle_ratio=max_idle_ratio,
+                    downscale_720p=downscale,
+                    on_progress=on_prog,
+                    cancel_event=self._cancel_event,
+                )
+
+            self._run_stage("Local Distill", _do_local)
             return
 
         model = self.model_var.get().strip() or "gemini-3.8-flash"

@@ -1179,10 +1179,15 @@ def test_distill_local_openai_compatible_batching(tmp_path: Path, monkeypatch: p
         work_dir,
         base_url="http://127.0.0.1:8080/v1",
         model="gemma-4-12b-unified",
+        api_key="super-secret-local-key-never-write",
         batch_size=1,
         max_idle_ratio=1.0,
         http_post=_fake_post,
     )
+    # Security check: API key must never be written in plaintext to any output file in work_dir
+    for artifact in work_dir.rglob("*"):
+        if artifact.is_file() and artifact.suffix in {".json", ".jsonl", ".txt"}:
+            assert "super-secret-local-key-never-write" not in artifact.read_text(encoding="utf-8")
     assert len(captured_payloads) == 2
     assert res["status"] == "succeeded"
     assert res["backend"] == "local"

@@ -44,7 +44,7 @@ Large-scale game-agent research (such as ByteDance Seed's Lumine recipe) relies 
 | :---: | :---: |
 | ![1. Recorder](assets/screenshots/tab1_recorder.png) | ![2. Replay](assets/screenshots/tab2_replay.png) |
 
-| 3. Gemini Batch Distillation | 4. Dataset Formatter (Control &amp; Distill Merge) |
+| 3. Teacher Distillation (Gemini Batch / Local OpenAI) | 4. Dataset Formatter (Control &amp; Distill Merge) |
 | :---: | :---: |
 | ![3. Distill](assets/screenshots/tab3_distill.png) | ![4. Dataset Formatter](assets/screenshots/tab4_formatter.png) |
 

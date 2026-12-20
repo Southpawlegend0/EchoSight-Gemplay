@@ -28,6 +28,7 @@ from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit, urlunsplit
 
 from pydantic import BaseModel, Field, ValidationError, field_validator
 
@@ -3085,11 +3086,17 @@ def distill_local(
     state: dict[str, Any] = _load_json(state_path, default={}) or {}
     jobs: list[dict[str, Any]] = list(state.get("jobs", []))
     chunk_ids = [str(c["chunk_id"]) for c in chunks]
+    parsed_ep = urlsplit(endpoint)
+    safe_netloc = parsed_ep.hostname or ""
+    if parsed_ep.port:
+        safe_netloc = f"{safe_netloc}:{parsed_ep.port}"
+    sanitized_endpoint = urlunsplit((parsed_ep.scheme, safe_netloc, parsed_ep.path, "", "")) if safe_netloc else endpoint
+
     jobs.append(
         {
             "job_name": job_name,
             "backend": "local",
-            "base_url": endpoint,
+            "base_url": sanitized_endpoint,
             "model": teacher_label,
             "chunk_ids": chunk_ids,
             "state": "JOB_STATE_SUCCEEDED" if succeeded_chunks > 0 else "JOB_STATE_FAILED",
