@@ -159,6 +159,90 @@ EchoSight includes a built-in, **pure Windows user-mode** safety net (enabled by
 
 ---
 
+## Optional Two-Pass Local Teacher &amp; Read-Only Hopper Architecture (v0.5.0)
+
+`EchoSight.exe` stays a lightweight Windows app with zero Docker or PyTorch dependencies bundled. For users who want to self-host an **automated, zero-thrashing local distillation pipeline** alongside EchoSight, the repository includes the optional `local_teacher/` architecture (Docker-sandboxed with kernel-enforced `:ro` raw dataset mounts):
+
+```mermaid
+flowchart TB
+    ORCH["Gemma 4 12B Orchestrator\nHermes Agent · Display GPU · c=64k\nDispatches Pass 1/2, enforces gates & Cron windows"]
+
+    HUB["EchoSight.exe\nTab 3: Send to Local Hopper\nSafety Guard + Alt-Tab Redaction"]
+    HOPPER["Read-Only Hopper (:ro)\nqueue/raw/station_XX/\n.mp4 + .wav + .input.jsonl + .meta.json"]
+
+    subgraph AUDIO["Pass 1 — CPU Audio Team (3 Stacked · Zero GPU Contention)"]
+        direction TB
+        CED["1. CED (mispeech/ced-base ONNX)\n16 kHz AudioSet SFX + Speech Gate"]
+        CLAP["2. CLAP2 (laion/clap2-medium-audioxl-s1B)\nZero-Shot Custom Game Cues"]
+        ASR["3. Qwen3-ASR 1.7B + ForcedAligner-0.6B\nConditional Word-Timestamped Dialogue"]
+        CED --> CLAP --> ASR
+    end
+
+    GLIMMER["Pass 1 — Vision (Compute GPU)\nMeta Muse Glimmer 1.5 (30B)\nUD-Q4_K_XL + BF16 mmproj · 1 Hz Sliding Windows"]
+
+    GATE{{"Deterministic Gate\nreceipts/pass1_done.json\n(1 GPU Swap / Batch)"}}
+
+    QWEN["Pass 2 — Fusion & Rubric Review (Compute GPU)\nQwen4-35B-A3B (UD-Q4_K_M · mtp+ngram)\nFuses Visual + Audio + Causal 30 Hz Inputs"]
+
+    OUT_LOCAL["Local Training Shards (80–90%)\nprefix_action.jsonl\ntrain_gemma4_local.jsonl"]
+    OUT_GEM["Gemini Graduation Queue (Top 10–20%)\ngemini_graduation.jsonl\nAmbiguous / Hero / Conflict Clips"]
+
+    HUB -->|"30s CFR Chunks"| HOPPER
+    ORCH -.->|"Locks N-Clip Batch"| AUDIO
+    ORCH -.->|"Dispatches Pass 1"| GLIMMER
+    ORCH -.->|"Dispatches Pass 2"| QWEN
+
+    HOPPER --> AUDIO
+    HOPPER --> GLIMMER
+    AUDIO -->|".audio.jsonl"| GATE
+    GLIMMER -->|".visual.jsonl"| GATE
+    GATE --> QWEN
+    QWEN --> OUT_LOCAL
+    QWEN --> OUT_GEM
+```
+
+### Anonymized Folder &amp; Docker Mount Layout
+
+```text
+<DATA_ROOT>/                              # EchoSight raw captures (any drive)
+└── raw/<Game>/<Tag>/<YYYY-MM-DD>/<SESSION_ID>/
+    ├── meta.json
+    ├── frames/000000.jpg ...             # 5 Hz native/1080p JPEGs
+    ├── audio_stereo.wav                  # Continuous WASAPI stereo loopback
+    └── ticks.jsonl                       # 30 Hz inputs + verbatim action_token
+
+        │  [EchoSight.exe -> "Send to Local Hopper"]
+        ▼
+
+<HOPPER_ROOT>/                            # User-chosen folder (mounted into Docker as /workspace)
+├── soul.md                               # (:ro) Hermes orchestrator rules
+├── Dockerfile & docker-compose.yml       # Non-root CPU audio + API worker container
+├── config/                               # (:ro)
+│   ├── stations_manifest.json            # Batch size, 24h stop window, enabled stations
+│   └── clap2_cues.json                   # Per-game zero-shot audio cues
+├── scripts/                              # (:ro)
+│   ├── audio_worker.py                   # Pass 1 CPU Audio Team (CED + CLAP2 + Qwen3-ASR)
+│   ├── run_pass1_vision.py               # Pass 1 Vision (Meta Muse Glimmer 1.5 30B)
+│   └── run_pass2_fusion.py               # Pass 2 Fusion + Graduation Rubric (Qwen4-35B-A3B)
+├── queue/
+│   ├── raw/station_01/                   # (:ro) Hopper — .mp4, .wav, .input.jsonl, .meta.json
+│   ├── pass1_audio/                      # (:rw) Clock-aligned .audio.jsonl
+│   ├── pass1_visual/                     # (:rw) Clock-aligned .visual.jsonl
+│   └── pass2_final/                      # (:rw) prefix_action.jsonl, train_gemma4_local.jsonl,
+│                                         #       hero_clips.txt, gemini_graduation.jsonl
+└── receipts/                             # (:rw) active_batch.json, completed_clips.jsonl,
+                                          #       pass1_done.json, pass2_done.json, errors.jsonl
+```
+
+### Schema Flow (Pass 1 &rarr; Pass 2 Output)
+
+- **Pass 1 Audio (`.audio.jsonl`):** `{"clip_id":"...","t_start":3.2,"t_end":3.5,"src":["ced","clap2"],"sfx":"gunshot","p":0.91,"dialogue":null}`
+- **Pass 1 Vision (`.visual.jsonl`):** `{"clip_id":"...","game":"palworld","duration_s":30.0,"t":3.2,"visual":"crosshair on target; muzzle flash","hud":"HP 851/851; Pal Sphere 51"}`
+- **Pass 2 Minified Sequence (`prefix_action.jsonl`):** `{"clip":"...","hero":false,"seq":[{"t":3.2,"a":"combat_fire_hit","src":"v+a+i"}]}`
+- **Pass 2 Gemma 4 SFT (`train_gemma4_local.jsonl`):** 4-frame `frames_720p/{w-3..w}.jpg` + causal `audio_slice` + `<|channel>thought\n...\n<channel|><|action_start|>...<|action_end|>`
+
+---
+
 ## System Requirements
 
 EchoSight works on **any modern Windows 10/11 PC** (NVIDIA, AMD, or Intel display GPUs) — no specialized hardware is required for recording, 1:1 replay, or dataset formatting:
