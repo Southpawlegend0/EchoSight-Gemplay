@@ -145,9 +145,10 @@ class RecorderTab(ctk.CTkFrame):
         )
         self.audio_menu.pack(side="left", padx=(0, 4))
 
-        ctk.CTkButton(
+        self.btn_refresh_audio = ctk.CTkButton(
             r1, text="↻", width=28, fg_color=t.bg_btn_secondary, hover_color=t.bg_btn_secondary_hover, command=self.refresh_audio_devices
-        ).pack(side="left", padx=(0, 6))
+        )
+        self.btn_refresh_audio.pack(side="left", padx=(0, 6))
 
         self.mode_seg = ctk.CTkSegmentedButton(
             r1,
@@ -181,12 +182,12 @@ class RecorderTab(ctk.CTkFrame):
         self.btn_stop = ctk.CTkButton(
             r2,
             text="■  Stop  (F9)",
-            fg_color="#1a1218",
+            fg_color=t.danger_idle_bg,
             hover_color="#dc2626",
             text_color="#ffffff",
-            text_color_disabled="#6e4b54",
+            text_color_disabled=t.danger_idle_text,
             border_width=1,
-            border_color="#381d25",
+            border_color=t.danger_idle_border,
             font=ctk.CTkFont(size=13, weight="bold"),
             height=38,
             width=125,
@@ -577,14 +578,15 @@ class RecorderTab(ctk.CTkFrame):
 
         btn_row_bot = ctk.CTkFrame(self.right_card, fg_color="transparent")
         btn_row_bot.pack(fill="x", padx=12, pady=(0, 10))
-        ctk.CTkButton(
+        self.btn_delete_sess = ctk.CTkButton(
             btn_row_bot,
             text="Delete Session",
             fg_color=t.danger_bg,
             hover_color="#7f1d1d",
-            text_color="#fca5a5",
+            text_color=t.danger_soft_text,
             command=self._delete_selected,
-        ).pack(fill="x", expand=True)
+        )
+        self.btn_delete_sess.pack(fill="x", expand=True)
 
     def _configure_tree_tags(self, t: ThemePalette) -> None:
         self.tree.tag_configure(
@@ -618,18 +620,40 @@ class RecorderTab(ctk.CTkFrame):
         self.stats_box.configure(fg_color=t.bg_well, border_color=t.border_subtle)
         self.stats_label.configure(text_color=t.text_muted)
         self.btn_start.configure(fg_color=t.accent, hover_color=t.accent_hover, text_color=t.accent_text)
+        if self.ctx.recorder.is_recording:
+            self.btn_stop.configure(fg_color=t.danger, border_color=t.danger, text_color_disabled=t.danger_idle_text)
+        else:
+            self.btn_stop.configure(
+                fg_color=t.danger_idle_bg, border_color=t.danger_idle_border, text_color_disabled=t.danger_idle_text
+            )
         self.btn_replay_sess.configure(fg_color=t.accent, hover_color=t.accent_hover, text_color=t.accent_text)
         self.btn_distill_sess.configure(fg_color=t.bg_btn_secondary, hover_color=t.bg_btn_secondary_hover)
+        self.btn_format_sess.configure(fg_color=t.bg_btn_secondary, hover_color=t.bg_btn_secondary_hover)
         self.btn_open_sess.configure(fg_color=t.bg_btn_secondary, hover_color=t.bg_btn_secondary_hover)
+        self.btn_delete_sess.configure(fg_color=t.danger_bg, text_color=t.danger_soft_text)
+        self.btn_add_game.configure(fg_color=t.bg_btn_secondary, hover_color=t.bg_btn_secondary_hover)
+        self.btn_add_tag.configure(fg_color=t.bg_btn_secondary, hover_color=t.bg_btn_secondary_hover)
+        self.btn_refresh_audio.configure(fg_color=t.bg_btn_secondary, hover_color=t.bg_btn_secondary_hover)
+        self.game_combo.configure(button_color=t.accent, button_hover_color=t.accent_hover)
+        self.tag_combo.configure(button_color=t.accent, button_hover_color=t.accent_hover)
         self.res_menu.configure(fg_color=t.bg_btn_secondary, button_color=t.accent, button_hover_color=t.accent_hover)
         self.audio_menu.configure(fg_color=t.bg_btn_secondary, button_color=t.accent, button_hover_color=t.accent_hover)
         self.mode_seg.configure(
-            selected_color="#0e7490" if t.key == "echosight" else t.accent,
+            selected_color=t.tab_selected,
             selected_hover_color=t.accent_hover,
         )
+        if self._monitoring_audio:
+            self.btn_vu.configure(fg_color=t.accent, hover_color=t.accent_hover, text_color=t.accent_text)
+        else:
+            self.btn_vu.configure(fg_color=t.bg_btn_secondary, hover_color=t.bg_btn_secondary_hover, text_color=t.text_primary)
         self.vu_canvas.configure(bg=t.bg_btn_secondary)
         self.vu_canvas.itemconfig(self._bar_l, fill=t.success)
         self.vu_canvas.itemconfig(self._bar_r, fill=t.accent)
+        self.mic_vu_canvas.configure(bg=t.bg_btn_secondary)
+        self.mic_vu_canvas.itemconfig(self._bar_mic, fill=t.warn)
+        self.mic_hint_lbl.configure(text_color=t.text_muted)
+        if not self.ctx.recorder.is_recording:
+            self._sync_mic_badge_idle()
         style = ttk.Style()
         try:
             style.theme_use("clam")
@@ -818,7 +842,7 @@ class RecorderTab(ctk.CTkFrame):
             self.btn_stop.configure(state="disabled")
         elif snap.state == "IDLE":
             self.btn_start.configure(state="normal")
-            self.btn_stop.configure(state="disabled", fg_color="#1a1218", border_color="#381d25")
+            self.btn_stop.configure(state="disabled", fg_color=t.danger_idle_bg, border_color=t.danger_idle_border)
             self.mic_switch.configure(state="normal")
             if not self._monitoring_audio:
                 self._draw_vu(0.0, 0.0)

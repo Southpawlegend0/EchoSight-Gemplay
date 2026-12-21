@@ -275,33 +275,9 @@ class EchoSightHubApp:
             except Exception:
                 pass
 
-        left = ctk.CTkFrame(self.hdr_frame, fg_color="transparent")
-        left.pack(side="left", fill="x", expand=True)
-
-        title_row = ctk.CTkFrame(left, fg_color="transparent")
-        title_row.pack(anchor="w")
-        ctk.CTkLabel(
-            title_row, text="EchoSight", font=ctk.CTkFont(size=22, weight="bold"), text_color=t.text_primary
-        ).pack(side="left")
-        self.gemplay_badge = ctk.CTkLabel(
-            title_row,
-            text="// GemPlay",
-            font=ctk.CTkFont(family="Consolas", size=12, weight="bold"),
-            fg_color=t.accent_soft_bg,
-            text_color=t.accent,
-            corner_radius=6,
-            padx=8,
-            pady=2,
-        )
-        self.gemplay_badge.pack(side="left", padx=(10, 0), pady=(3, 0))
-
-        self.disk_label = ctk.CTkLabel(
-            left, text="Checking storage...", text_color=t.text_muted, font=ctk.CTkFont(family="Consolas", size=11)
-        )
-        self.disk_label.pack(anchor="w", pady=(2, 0))
-
+        # Pack right-side controls FIRST so long audio device names in disk_label can never push buttons off-screen
         right = ctk.CTkFrame(self.hdr_frame, fg_color="transparent")
-        right.pack(side="right")
+        right.pack(side="right", padx=(12, 0))
 
         self.status_pill = ctk.CTkLabel(
             right,
@@ -337,6 +313,35 @@ class EchoSightHubApp:
             command=lambda: open_in_explorer(Path(self.settings.formatted_data_root)),
         )
         self.btn_open_fmt.pack(side="left")
+
+        left = ctk.CTkFrame(self.hdr_frame, fg_color="transparent")
+        left.pack(side="left", fill="x", expand=True)
+
+        title_row = ctk.CTkFrame(left, fg_color="transparent")
+        title_row.pack(anchor="w")
+        ctk.CTkLabel(
+            title_row, text="EchoSight", font=ctk.CTkFont(size=22, weight="bold"), text_color=t.text_primary
+        ).pack(side="left")
+        self.gemplay_badge = ctk.CTkLabel(
+            title_row,
+            text="// GemPlay",
+            font=ctk.CTkFont(family="Consolas", size=12, weight="bold"),
+            fg_color=t.accent_soft_bg,
+            text_color=t.accent,
+            corner_radius=6,
+            padx=8,
+            pady=2,
+        )
+        self.gemplay_badge.pack(side="left", padx=(10, 0), pady=(3, 0))
+
+        self.disk_label = ctk.CTkLabel(
+            left,
+            text="Checking storage...",
+            text_color=t.text_muted,
+            font=ctk.CTkFont(family="Consolas", size=11),
+            anchor="w",
+        )
+        self.disk_label.pack(fill="x", anchor="w", pady=(2, 0))
 
         # Safety Banner
         self.safety_banner = ctk.CTkFrame(
@@ -397,18 +402,29 @@ class EchoSightHubApp:
         self.settings_tab = SettingsTab(t_set, self.ctx)
         self.settings_tab.pack(fill="both", expand=True, padx=6, pady=6)
 
-        # Bottom Activity Log
+        # Bottom Activity Log (compact default + collapsible to maximize tab viewport)
+        self._log_collapsed = False
         self.log_card = ctk.CTkFrame(
             self.root, fg_color=t.bg_tabview, corner_radius=10, border_width=1, border_color=t.border_card
         )
-        self.log_card.pack(fill="x", padx=18, pady=(0, 14))
+        self.log_card.pack(fill="x", padx=18, pady=(0, 12))
 
         lhdr = ctk.CTkFrame(self.log_card, fg_color="transparent")
-        lhdr.pack(fill="x", padx=12, pady=(6, 2))
-        ctk.CTkLabel(lhdr, text="Activity Log", text_color=t.text_muted, font=ctk.CTkFont(size=11, weight="bold")).pack(
-            side="left"
+        lhdr.pack(fill="x", padx=12, pady=(5, 2))
+        self.btn_toggle_log = ctk.CTkButton(
+            lhdr,
+            text="▾ Activity Log",
+            width=105,
+            height=22,
+            anchor="w",
+            font=ctk.CTkFont(size=11, weight="bold"),
+            fg_color="transparent",
+            hover_color=t.bg_btn_secondary,
+            text_color=t.text_muted,
+            command=self._toggle_log_panel,
         )
-        ctk.CTkButton(
+        self.btn_toggle_log.pack(side="left")
+        self.btn_clear_log = ctk.CTkButton(
             lhdr,
             text="Clear",
             width=55,
@@ -417,12 +433,13 @@ class EchoSightHubApp:
             fg_color=t.bg_btn_secondary,
             hover_color=t.bg_btn_secondary_hover,
             command=self._clear_log,
-        ).pack(side="right")
+        )
+        self.btn_clear_log.pack(side="right")
 
         self.log_box = ctk.CTkTextbox(
-            self.log_card, height=92, fg_color=t.bg_well, font=ctk.CTkFont(family="Consolas", size=11)
+            self.log_card, height=64, fg_color=t.bg_well, font=ctk.CTkFont(family="Consolas", size=11)
         )
-        self.log_box.pack(fill="x", padx=10, pady=(0, 8))
+        self.log_box.pack(fill="x", padx=10, pady=(0, 6))
         self.log_box.configure(state="disabled")
 
     # ------------------------------------------------------------------
@@ -465,12 +482,13 @@ class EchoSightHubApp:
         self.disk_label.configure(text_color=t.text_muted)
         self.safety_banner.configure(fg_color=t.danger_bg, border_color=t.danger)
         self.safety_banner_lbl.configure(text_color=t.text_primary)
-        if self.telemetry.latest().state == "AGENT_LIVE":
-            self.gemplay_badge.configure(fg_color=t.accent_soft_bg, text_color=t.accent)
-        else:
-            self.gemplay_badge.configure(fg_color=t.bg_card, text_color=t.text_muted)
+        self.gemplay_badge.configure(fg_color=t.accent_soft_bg, text_color=t.accent)
         self.btn_open_raw.configure(fg_color=t.bg_btn_secondary, hover_color=t.bg_btn_secondary_hover, border_color=t.border_card)
         self.btn_open_fmt.configure(fg_color=t.bg_btn_secondary, hover_color=t.bg_btn_secondary_hover, border_color=t.border_card)
+        if hasattr(self, "btn_clear_log"):
+            self.btn_clear_log.configure(fg_color=t.bg_btn_secondary, hover_color=t.bg_btn_secondary_hover)
+        if hasattr(self, "btn_toggle_log"):
+            self.btn_toggle_log.configure(hover_color=t.bg_btn_secondary, text_color=t.text_muted)
         if hasattr(self, "status_pill"):
             cur_state = self.telemetry.latest().state
             if cur_state == "RECORDING":
@@ -498,6 +516,15 @@ class EchoSightHubApp:
         self.settings_tab.apply_theme(t)
         self.distill_tab.apply_theme(t)
         self._apply_overlay_settings()
+
+    def _toggle_log_panel(self) -> None:
+        self._log_collapsed = not self._log_collapsed
+        if self._log_collapsed:
+            self.log_box.pack_forget()
+            self.btn_toggle_log.configure(text="▸ Activity Log")
+        else:
+            self.log_box.pack(fill="x", padx=10, pady=(0, 6))
+            self.btn_toggle_log.configure(text="▾ Activity Log")
 
     def _on_overlay_dragged(self, x: int, y: int) -> None:
         self.settings.overlay_position = "custom"
@@ -854,8 +881,11 @@ class EchoSightHubApp:
         usage = safe_disk_usage_gb(raw_path)
         if usage is not None:
             free_gb, total_gb = usage
+            audio_name = str(self.settings.audio_device_name or "").strip()
+            if len(audio_name) > 36:
+                audio_name = audio_name[:35].rstrip() + "…"
             self.disk_label.configure(
-                text=f"Storage ({anchor}): {free_gb:.1f} GB free / {total_gb:.1f} GB total  •  Audio: {self.settings.audio_device_name}"
+                text=f"Storage ({anchor}): {free_gb:.1f} GB free / {total_gb:.1f} GB total  •  Audio: {audio_name}"
             )
             latest = self.telemetry.latest()
             if latest.state == "IDLE" and latest.health == "OK":

@@ -59,7 +59,15 @@ class FormatterTab(ctk.CTkFrame):
         r1.pack(fill="x", pady=(0, 8))
         ctk.CTkLabel(r1, text="Raw Source Folder:", width=155, anchor="w").pack(side="left")
         ctk.CTkEntry(r1, textvariable=self.src_var).pack(side="left", fill="x", expand=True, padx=(0, 8))
-        ctk.CTkButton(r1, text="Browse", width=85, command=lambda: self._pick(self.src_var)).pack(side="right")
+        self.btn_browse_src = ctk.CTkButton(
+            r1,
+            text="Browse",
+            width=85,
+            fg_color=t.bg_btn_secondary,
+            hover_color=t.bg_btn_secondary_hover,
+            command=lambda: self._pick(self.src_var),
+        )
+        self.btn_browse_src.pack(side="right")
 
         r_dst = ctk.CTkFrame(pad, fg_color="transparent")
         r_dst.pack(fill="x", pady=(0, 8))
@@ -67,7 +75,7 @@ class FormatterTab(ctk.CTkFrame):
         ctk.CTkEntry(
             r_dst,
             textvariable=self.distill_var,
-            placeholder_text="Leave blank for Control-baseline only (no <thought> merge)",
+            placeholder_text="Single-session distill/ or Hopper pass2_final/ (blank = Control-baseline only)",
         ).pack(side="left", fill="x", expand=True, padx=(0, 8))
         self.btn_clear_distill = ctk.CTkButton(
             r_dst,
@@ -78,15 +86,29 @@ class FormatterTab(ctk.CTkFrame):
             command=lambda: self.distill_var.set(""),
         )
         self.btn_clear_distill.pack(side="right")
-        ctk.CTkButton(
-            r_dst, text="Browse", width=85, command=lambda: self._pick(self.distill_var)
-        ).pack(side="right", padx=(0, 6))
+        self.btn_browse_distill = ctk.CTkButton(
+            r_dst,
+            text="Browse",
+            width=85,
+            fg_color=t.bg_btn_secondary,
+            hover_color=t.bg_btn_secondary_hover,
+            command=lambda: self._pick(self.distill_var),
+        )
+        self.btn_browse_distill.pack(side="right", padx=(0, 6))
 
         r2 = ctk.CTkFrame(pad, fg_color="transparent")
         r2.pack(fill="x", pady=(0, 12))
         ctk.CTkLabel(r2, text="Output Folder:", width=155, anchor="w").pack(side="left")
         ctk.CTkEntry(r2, textvariable=self.out_var).pack(side="left", fill="x", expand=True, padx=(0, 8))
-        ctk.CTkButton(r2, text="Browse", width=85, command=lambda: self._pick(self.out_var)).pack(side="right")
+        self.btn_browse_out = ctk.CTkButton(
+            r2,
+            text="Browse",
+            width=85,
+            fg_color=t.bg_btn_secondary,
+            hover_color=t.bg_btn_secondary_hover,
+            command=lambda: self._pick(self.out_var),
+        )
+        self.btn_browse_out.pack(side="right")
 
         r3 = ctk.CTkFrame(pad, fg_color="transparent")
         r3.pack(fill="x", pady=(0, 10))
@@ -153,6 +175,8 @@ class FormatterTab(ctk.CTkFrame):
         self.btn_cancel.configure(fg_color=t.danger_bg)
         self.btn_open_out.configure(fg_color=t.bg_btn_secondary, hover_color=t.bg_btn_secondary_hover)
         self.btn_clear_distill.configure(fg_color=t.bg_btn_secondary, hover_color=t.bg_btn_secondary_hover)
+        for btn in (self.btn_browse_src, self.btn_browse_distill, self.btn_browse_out):
+            btn.configure(fg_color=t.bg_btn_secondary, hover_color=t.bg_btn_secondary_hover)
         self.progress_bar.configure(progress_color=t.accent)
         self.progress_lbl.configure(text_color=t.text_muted)
         self.audio_target_lbl.configure(text_color=t.text_muted)

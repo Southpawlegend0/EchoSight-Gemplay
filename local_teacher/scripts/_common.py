@@ -16,6 +16,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -152,10 +153,14 @@ def get_api_key(workspace: Path | None = None) -> str:
     return _read_dotenv(workspace).get("UNSLOTH_API_KEY", "").strip()
 
 
-def redact_secrets(text: str) -> str:
-    """Redact API keys and bearer tokens before logging errors."""
+def redact_secrets(text: str, *, extra_secrets: tuple[str, ...] = ()) -> str:
+    """Redact API keys, bearer tokens, and URL query tokens before logging errors."""
     redacted = re.sub(r"(?i)(bearer\s+)[^\s\"']+", r"\1[REDACTED]", text)
     redacted = re.sub(r"\bsk-[a-zA-Z0-9_-]{6,}\b", "[REDACTED_KEY]", redacted)
+    redacted = re.sub(r"(?i)([?&](?:api_key|key|token|auth)=)[^&\s\"']+", r"\1[REDACTED]", redacted)
+    for secret in extra_secrets:
+        if secret and len(secret) >= 4:
+            redacted = redacted.replace(secret, "[REDACTED_KEY]")
     return redacted
 
 
@@ -400,8 +405,46 @@ def read_jsonl(path: Path) -> tuple[list[dict[str, Any]], int]:
     return records, malformed
 
 
+@contextmanager
+def _token_file_lock(lock_path: Path, *, timeout_s: float = 15.0, stale_s: float = 60.0) -> Iterator[None]:
+    """Atomic O_CREAT | O_EXCL lockfile with owner-token verification on unlink."""
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    token = f"{os.getpid()}:{uuid.uuid4().hex}\n"
+    deadline = time.monotonic() + timeout_s
+    while True:
+        try:
+            fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            try:
+                os.write(fd, token.encode("ascii"))
+            finally:
+                os.close(fd)
+            break
+        except FileExistsError:
+            try:
+                st = lock_path.stat()
+                if (time.time() - st.st_mtime) > stale_s:
+                    stale_content = lock_path.read_text(encoding="ascii", errors="ignore")
+                    # Re-verify before breaking stale lock so we don't delete a freshly acquired lock
+                    if lock_path.exists() and lock_path.read_text(encoding="ascii", errors="ignore") == stale_content:
+                        lock_path.unlink(missing_ok=True)
+                        continue
+            except OSError:
+                pass
+            if time.monotonic() >= deadline:
+                raise TimeoutError(f"Timed out waiting for lock: {lock_path}") from None
+            time.sleep(0.05)
+    try:
+        yield
+    finally:
+        try:
+            if lock_path.exists() and lock_path.read_text(encoding="ascii", errors="ignore") == token:
+                lock_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
 def append_error(workspace: Path, clip_id: str, stage: str, error: str) -> Path:
-    """Append a compact, secret-redacted error entry to receipts/errors.jsonl (per soul.md)."""
+    """Append a compact, secret-redacted error entry to receipts/errors.jsonl under lock."""
     receipts_dir = workspace / "receipts"
     receipts_dir.mkdir(parents=True, exist_ok=True)
     err_path = receipts_dir / "errors.jsonl"
@@ -412,8 +455,9 @@ def append_error(workspace: Path, clip_id: str, stage: str, error: str) -> Path:
         "ts": utc_now_iso(),
     }
     line = json.dumps(entry, ensure_ascii=False, separators=(",", ":")) + "\n"
-    with err_path.open("a", encoding="utf-8") as fh:
-        fh.write(line)
+    with _token_file_lock(receipts_dir / ".errors.lock"):
+        with err_path.open("a", encoding="utf-8") as fh:
+            fh.write(line)
     return err_path
 
 
@@ -445,38 +489,19 @@ def run_with_single_retry(
 def batch_lock(workspace: Path, *, timeout_s: float = 15.0, stale_s: float = 60.0) -> Iterator[None]:
     """Atomic O_CREAT | O_EXCL lockfile around active_batch.json state mutations (P1-9)."""
     receipts_dir = workspace / "receipts"
-    receipts_dir.mkdir(parents=True, exist_ok=True)
-    lock_path = receipts_dir / ".batch.lock"
-    deadline = time.monotonic() + timeout_s
-    fd: int | None = None
-    while True:
-        try:
-            fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-            os.write(fd, f"{os.getpid()}:{time.time():.3f}\n".encode("ascii"))
-            os.close(fd)
-            fd = None
-            break
-        except FileExistsError:
-            try:
-                if (time.time() - lock_path.stat().st_mtime) > stale_s:
-                    lock_path.unlink(missing_ok=True)
-                    continue
-            except OSError:
-                pass
-            if time.monotonic() >= deadline:
-                raise TimeoutError(f"Timed out waiting for batch lock: {lock_path}") from None
-            time.sleep(0.05)
-    try:
+    with _token_file_lock(receipts_dir / ".batch.lock", timeout_s=timeout_s, stale_s=stale_s):
         yield
-    finally:
-        if fd is not None:
-            os.close(fd)
-        lock_path.unlink(missing_ok=True)
+
+
+def _heartbeat_path(workspace: Path, stage: str | None = None) -> Path:
+    if stage:
+        return workspace / "receipts" / f"worker.{slugify_label(stage)}.heartbeat"
+    return workspace / "receipts" / "worker.heartbeat"
 
 
 def touch_worker_heartbeat(workspace: Path, stage: str, *, batch_id: str | None = None) -> Path:
-    """Write/refresh receipts/worker.heartbeat so Hub UI detects live workers (P2-5)."""
-    hb_path = workspace / "receipts" / "worker.heartbeat"
+    """Write/refresh stage-scoped receipts/worker.<stage>.heartbeat so parallel workers don't race."""
+    hb_path = _heartbeat_path(workspace, stage)
     atomic_write_json(
         hb_path,
         {
@@ -491,8 +516,15 @@ def touch_worker_heartbeat(workspace: Path, stage: str, *, batch_id: str | None 
     return hb_path
 
 
-def clear_worker_heartbeat(workspace: Path) -> None:
-    (workspace / "receipts" / "worker.heartbeat").unlink(missing_ok=True)
+def clear_worker_heartbeat(workspace: Path, stage: str | None = None) -> None:
+    if stage is not None:
+        _heartbeat_path(workspace, stage).unlink(missing_ok=True)
+    else:
+        receipts_dir = workspace / "receipts"
+        if receipts_dir.exists():
+            for p in receipts_dir.glob("worker.*.heartbeat"):
+                p.unlink(missing_ok=True)
+        (receipts_dir / "worker.heartbeat").unlink(missing_ok=True)
 
 
 class StopClock:
@@ -530,21 +562,22 @@ def load_completed_clip_ids(workspace: Path) -> set[str]:
 
 
 def append_completed_clip_ids(workspace: Path, batch_id: str, clip_ids: list[str]) -> Path:
-    """Append finalized clip_ids to receipts/completed_clips.jsonl (deduplicated)."""
+    """Append finalized clip_ids to receipts/completed_clips.jsonl under lock (deduplicated)."""
     receipts_dir = workspace / "receipts"
     receipts_dir.mkdir(parents=True, exist_ok=True)
     path = receipts_dir / "completed_clips.jsonl"
-    existing = load_completed_clip_ids(workspace)
-    ts = utc_now_iso()
-    with path.open("a", encoding="utf-8") as fh:
-        for cid in clip_ids:
-            if cid in existing:
-                continue
-            existing.add(cid)
-            fh.write(
-                json.dumps({"clip_id": cid, "batch_id": batch_id, "completed_at": ts}, separators=(",", ":"))
-                + "\n"
-            )
+    with _token_file_lock(receipts_dir / ".completed.lock"):
+        existing = load_completed_clip_ids(workspace)
+        ts = utc_now_iso()
+        with path.open("a", encoding="utf-8") as fh:
+            for cid in clip_ids:
+                if cid in existing:
+                    continue
+                existing.add(cid)
+                fh.write(
+                    json.dumps({"clip_id": cid, "batch_id": batch_id, "completed_at": ts}, separators=(",", ":"))
+                    + "\n"
+                )
     return path
 
 
@@ -580,11 +613,13 @@ def claim_or_resume_active_batch(
     batch_size: int = 10,
     station_filter: str | None = None,
     require_ext: str | None = "pair",
+    dry_run: bool = False,
 ) -> tuple[dict[str, Any] | None, list[ClipItem]]:
     """Lock the next N complete (.mp4 + .wav) unprocessed clips, or resume the active batch.
 
     Never moves or modifies files in queue/raw/. Uses an atomic lockfile so parallel
     Audio + Vision workers cannot race on batch creation (P0-4, P1-9).
+    When `dry_run=True`, performs a read-only preview without mutating receipts.
     """
     ensure_workspace_dirs(workspace)
     with batch_lock(workspace):
@@ -602,9 +637,15 @@ def claim_or_resume_active_batch(
             ]
         else:
             pool = complete_clips
-            for orph in orphans:
-                missing = ".mp4" if orph.mp4_path is None else ".wav"
-                append_error(workspace, orph.clip_id, "hopper_claim", f"Skipped incomplete orphan clip (missing {missing})")
+            if not dry_run:
+                for orph in orphans:
+                    missing = ".mp4" if orph.mp4_path is None else ".wav"
+                    append_error(
+                        workspace,
+                        orph.clip_id,
+                        "hopper_claim",
+                        f"Skipped incomplete orphan clip (missing {missing})",
+                    )
 
         by_id = {c.clip_id: c for c in pool}
         active = load_active_batch(workspace)
@@ -619,7 +660,7 @@ def claim_or_resume_active_batch(
             return None, []
 
         chosen = pending[:batch_size] if batch_size > 0 else pending
-        batch_id = datetime.now(UTC).strftime("batch_%Y%m%d_%H%M%S")
+        batch_id = f"{datetime.now(UTC).strftime('batch_%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:4]}"
         batch_obj: dict[str, Any] = {
             "batch_id": batch_id,
             "state": "pass1_running",
@@ -630,7 +671,8 @@ def claim_or_resume_active_batch(
             "created_at": utc_now_iso(),
             "updated_at": utc_now_iso(),
         }
-        atomic_write_json(workspace / "receipts" / "active_batch.json", batch_obj)
+        if not dry_run:
+            atomic_write_json(workspace / "receipts" / "active_batch.json", batch_obj)
         return batch_obj, chosen
 
 
@@ -733,6 +775,13 @@ def _validate_http_url(url: str, *, has_auth_key: bool = False) -> str:
     return url
 
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Block HTTP redirects so Authorization headers cannot leak to another host."""
+
+    def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> Any:
+        raise NonRetryableAPIError(f"Refusing HTTP {code} redirect to {redact_secrets(str(newurl))}", status_code=code)
+
+
 class UnslothOpenAIClient:
     """Minimal zero-dependency OpenAI-compatible client for Unsloth Studio."""
 
@@ -748,6 +797,7 @@ class UnslothOpenAIClient:
             has_auth_key=bool(self.api_key),
         )
         self.timeout_s = timeout_s
+        self._opener = urllib.request.build_opener(_NoRedirectHandler())
 
     def _headers(self) -> dict[str, str]:
         headers = {"Content-Type": "application/json", "Accept": "application/json"}
@@ -755,20 +805,27 @@ class UnslothOpenAIClient:
             headers["Authorization"] = f"Bearer {self.api_key}"
         return headers
 
+    def _redact(self, text: str) -> str:
+        return redact_secrets(text, extra_secrets=(self.api_key,) if self.api_key else ())
+
     def list_models(self) -> list[str]:
         url = _validate_http_url(f"{self.base_url}/models", has_auth_key=bool(self.api_key))
         req = urllib.request.Request(url, headers=self._headers(), method="GET")  # noqa: S310
-        with urllib.request.urlopen(req, timeout=self.timeout_s) as resp:  # noqa: S310
-            payload = json.loads(resp.read().decode("utf-8"))
+        try:
+            with self._opener.open(req, timeout=self.timeout_s) as resp:  # noqa: S310
+                payload = json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            detail = self._redact(exc.read().decode("utf-8", errors="replace"))[:400]
+            msg = f"Unsloth API /models HTTP {exc.code}: {detail}"
+            if exc.code in {400, 401, 403, 404}:
+                raise NonRetryableAPIError(msg, status_code=exc.code) from exc
+            raise RuntimeError(msg) from exc
         data = payload.get("data", [])
         return [str(m.get("id", "")) for m in data if isinstance(m, dict) and m.get("id")]
 
     def resolve_model_id(self, alias: str) -> str | None:
-        """Resolve a short alias (e.g. 'qwen4-35b-a3b') to the exact /v1/models ID (P0-5)."""
-        try:
-            models = self.list_models()
-        except Exception:
-            return None
+        """Resolve a short alias to the exact /v1/models ID; raise on auth/network errors (P1-4)."""
+        models = self.list_models()
         target_exact = alias.strip().lower()
         for m in models:
             if m.lower() == target_exact:
@@ -807,10 +864,10 @@ class UnslothOpenAIClient:
         encoded = json.dumps(body, ensure_ascii=False).encode("utf-8")
         req = urllib.request.Request(url, data=encoded, headers=self._headers(), method="POST")  # noqa: S310
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout_s) as resp:  # noqa: S310
+            with self._opener.open(req, timeout=self.timeout_s) as resp:  # noqa: S310
                 payload = json.loads(resp.read().decode("utf-8"))
         except urllib.error.HTTPError as exc:
-            detail = redact_secrets(exc.read().decode("utf-8", errors="replace"))[:400]
+            detail = self._redact(exc.read().decode("utf-8", errors="replace"))[:400]
             msg = f"Unsloth API HTTP {exc.code}: {detail}"
             if exc.code in {400, 401, 403, 404}:
                 raise NonRetryableAPIError(msg, status_code=exc.code) from exc

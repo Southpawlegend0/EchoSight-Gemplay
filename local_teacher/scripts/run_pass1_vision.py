@@ -7,8 +7,9 @@ clock-aligned `.visual.jsonl` drafts for Pass 2 fusion.
 Enforces `soul.md` & audit guardrails:
   - Resolves exact `/v1/models` ID before sending images (P0-5).
   - FORBIDDEN to call `qwen4-35b-a3b` during Pass 1 (checked on both alias & resolved ID).
-  - Decodes MP4 frames sequentially (P2-9) and processes in sliding windows (`window_frames=10`)
-    so 1 Hz cadence is preserved without overflowing `c=16384` (P1-5).
+  - Decodes MP4 frames sequentially (P2-9) and processes in overlapping sliding windows
+    (`window_frames=4`, default stride `window_frames - 1`) so 1 Hz cadence is preserved with
+    temporal continuity across window boundaries without overflowing context.
   - Strict JSON schema lists every property in `required`, disables thinking tokens, and falls
     back once on HTTP 400 schema rejection (P1-4).
 """
@@ -203,7 +204,7 @@ def parse_vision_response(
         rec: dict[str, Any] = {
             "clip_id": clip_id,
             "game": game,
-            "duration_s": round(float(parsed.get("duration_s", duration_s) or duration_s), 2),
+            "duration_s": round(float(duration_s), 2),
             "t": t_val,
             "visual": visual,
         }
@@ -238,14 +239,27 @@ def _call_vision_with_fallback(
     except NonRetryableAPIError as exc:
         if exc.status_code != 400:
             raise
-        # Graceful HTTP 400 fallback when llama-server rejects strict json_schema with multi-image (P1-4)
-        return client.chat_completions(
-            model=model,
-            messages=messages,
-            temperature=0.1,
-            max_tokens=max_tokens,
-            response_format={"type": "json_object"},
-        )
+        # First HTTP 400 fallback: relax strict json_schema to json_object while PRESERVING enable_thinking=False (P1-3)
+        try:
+            return client.chat_completions(
+                model=model,
+                messages=messages,
+                temperature=0.1,
+                max_tokens=max_tokens,
+                response_format={"type": "json_object"},
+                extra_body=extra_body,
+            )
+        except NonRetryableAPIError as exc2:
+            if exc2.status_code != 400:
+                raise
+            # Second HTTP 400 fallback: server rejected chat_template_kwargs
+            return client.chat_completions(
+                model=model,
+                messages=messages,
+                temperature=0.1,
+                max_tokens=max_tokens,
+                response_format={"type": "json_object"},
+            )
 
 
 def process_vision_clip(
@@ -256,6 +270,7 @@ def process_vision_clip(
     model: str = PASS1_DEFAULT_MODEL,
     sample_fps: float = 1.0,
     window_frames: int = 4,
+    window_stride: int | None = None,
     max_width: int = 1280,
     skip_existing: bool = True,
     frame_extractor: FrameExtractor = extract_mp4_frames,
@@ -270,10 +285,24 @@ def process_vision_clip(
         return out_path
 
     frames, duration_s = frame_extractor(clip.mp4_path, sample_fps, max_width)
-    step = max(1, int(window_frames))
-    all_records: list[dict[str, Any]] = []
-    for i in range(0, len(frames), step):
-        win_frames = frames[i : i + step]
+    win_size = max(1, int(window_frames))
+    if window_stride is None:
+        stride = max(1, win_size - 1) if win_size > 1 else 1
+    else:
+        stride = max(1, min(win_size, int(window_stride)))
+
+    starts: list[int] = []
+    pos = 0
+    while pos < len(frames):
+        starts.append(pos)
+        if pos + win_size >= len(frames):
+            break
+        pos += stride
+
+    # Deduplicate overlapping timestamps by preferring the window where each timestamp is most centered
+    best_by_t: dict[float, tuple[float, dict[str, Any]]] = {}
+    for start_idx in starts:
+        win_frames = frames[start_idx : start_idx + win_size]
         messages = build_vision_messages(clip, win_frames, duration_s)
         max_tok = max(1024, min(4096, len(win_frames) * 220))
         raw = _call_vision_with_fallback(
@@ -282,11 +311,15 @@ def process_vision_clip(
             messages=messages,
             max_tokens=max_tok,
         )
-        all_records.extend(
-            parse_vision_response(raw, clip_id=clip.clip_id, game=clip.game, duration_s=duration_s)
-        )
+        win_center_t = (win_frames[0].t + win_frames[-1].t) / 2.0
+        for rec in parse_vision_response(raw, clip_id=clip.clip_id, game=clip.game, duration_s=duration_s):
+            t_key = round(float(rec["t"]), 2)
+            dist = abs(t_key - win_center_t)
+            prev = best_by_t.get(t_key)
+            if prev is None or dist < prev[0]:
+                best_by_t[t_key] = (dist, rec)
 
-    all_records.sort(key=lambda r: r["t"])
+    all_records = [item[1] for _, item in sorted(best_by_t.items(), key=lambda kv: kv[0])]
     atomic_write_jsonl(out_path, all_records)
     return out_path
 
@@ -306,6 +339,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--base-url", default=None, help="Unsloth Studio API base URL override")
     parser.add_argument("--fps", type=float, default=1.0, help="Frame sampling cadence (Hz)")
     parser.add_argument("--window-frames", type=int, default=4, help="Frames per VLM call (compact HTTP body, preserves 1 Hz)")
+    parser.add_argument(
+        "--window-stride",
+        type=int,
+        default=None,
+        help="Sliding-window stride in frames (default: window_frames - 1 for 1-frame overlap)",
+    )
     parser.add_argument("--max-width", type=int, default=1280, help="Max frame width for model input (720p = 1280)")
     parser.add_argument("--force", action="store_true", help="Re-process clips even if .visual.jsonl exists")
     parser.add_argument("--skip-model-check", action="store_true", help="Bypass /v1/models loaded check")
@@ -346,6 +385,7 @@ def main(argv: list[str] | None = None) -> int:
         batch_size=batch_size,
         station_filter=args.station,
         require_ext="pair",
+        dry_run=args.dry_run,
     )
     if args.dry_run:
         print(
@@ -402,6 +442,7 @@ def main(argv: list[str] | None = None) -> int:
                     model=resolved_model,
                     sample_fps=args.fps,
                     window_frames=args.window_frames,
+                    window_stride=args.window_stride,
                     max_width=args.max_width,
                     skip_existing=not args.force,
                 ),
@@ -414,7 +455,7 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 failed += 1
     finally:
-        clear_worker_heartbeat(workspace)
+        clear_worker_heartbeat(workspace, "pass1_visual")
 
     summary: dict[str, Any] = {
         "stage": "pass1_visual",

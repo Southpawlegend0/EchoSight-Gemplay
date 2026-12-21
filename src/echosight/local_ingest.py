@@ -23,8 +23,10 @@ import subprocess
 import tempfile
 import threading
 import time
+import uuid
 import wave
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -177,6 +179,7 @@ def _mux_frames_ffmpeg(
     fps: float,
     max_width: int,
     ffmpeg_bin: str,
+    cancel_event: threading.Event | None = None,
 ) -> None:
     """Mux CFR H.264 (yuv420p, +faststart) + AAC audio MP4 via ffmpeg."""
     dst_mp4.parent.mkdir(parents=True, exist_ok=True)
@@ -228,14 +231,28 @@ def _mux_frames_ffmpeg(
             ]
         )
         if wav_path is not None and wav_path.exists():
-            cmd.extend(["-c:a", "aac", "-ac", "1", "-b:a", "64k", "-shortest"])
+            cmd.extend(["-c:a", "aac", "-ac", "1", "-b:a", "64k"])
         else:
             cmd.append("-an")
         cmd.extend(["-f", "mp4", tmp_mp4])
 
-        proc = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=180)  # noqa: S603
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)  # noqa: S603
+        deadline = time.monotonic() + 180.0
+        while proc.poll() is None:
+            if cancel_event is not None and cancel_event.is_set():
+                proc.terminate()
+                try:
+                    proc.wait(timeout=3.0)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                raise InterruptedError("ffmpeg mux cancelled")
+            if time.monotonic() >= deadline:
+                proc.kill()
+                raise TimeoutError("ffmpeg timed out after 180s")
+            time.sleep(0.1)
+        _, stderr_text = proc.communicate()
         if proc.returncode != 0:
-            raise RuntimeError(f"ffmpeg failed ({proc.returncode}): {proc.stderr.strip()[:300]}")
+            raise RuntimeError(f"ffmpeg failed ({proc.returncode}): {(stderr_text or '').strip()[:300]}")
         os.replace(tmp_mp4, dst_mp4)
     except Exception:
         try:
@@ -274,15 +291,16 @@ def _mux_frames_opencv(
     dst_mp4.parent.mkdir(parents=True, exist_ok=True)
     fd_tmp, tmp_mp4 = tempfile.mkstemp(prefix=dst_mp4.stem + "_", suffix=".mp4.tmp", dir=str(dst_mp4.parent))
     os.close(fd_tmp)
-    # OpenCV VideoWriter inspects the extension on Windows, so use a hidden staging path outside raw
+    # OpenCV VideoWriter inspects the extension on Windows, so use a hidden staging path
     stage_mp4 = dst_mp4.parent / f".stage_{Path(tmp_mp4).stem}.mp4"
     os.unlink(tmp_mp4)
     fourcc = cv2.VideoWriter_fourcc(*"mp4v")  # type: ignore[attr-defined]
-    writer = cv2.VideoWriter(str(stage_mp4), fourcc, max(1.0, float(fps)), (out_w, out_h))
-    if not writer.isOpened():
-        raise RuntimeError(f"OpenCV VideoWriter failed to open: {stage_mp4}")
-    last_frame = first
+    writer: cv2.VideoWriter | None = None
     try:
+        writer = cv2.VideoWriter(str(stage_mp4), fourcc, max(1.0, float(fps)), (out_w, out_h))
+        if not writer.isOpened():
+            raise RuntimeError(f"OpenCV VideoWriter failed to open: {stage_mp4}")
+        last_frame = first
         for fpath in frame_paths:
             img = cv2.imread(str(fpath))
             if img is None:
@@ -292,9 +310,17 @@ def _mux_frames_opencv(
             if img.shape[1] != out_w or img.shape[0] != out_h:
                 img = cv2.resize(img, (out_w, out_h), interpolation=cv2.INTER_AREA)
             writer.write(img)
-    finally:
         writer.release()
-    os.replace(stage_mp4, dst_mp4)
+        writer = None
+        os.replace(stage_mp4, dst_mp4)
+    except Exception:
+        if writer is not None:
+            writer.release()
+        try:
+            stage_mp4.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 
 def _mux_frames_to_mp4(
@@ -304,6 +330,8 @@ def _mux_frames_to_mp4(
     wav_path: Path | None = None,
     fps: float = 5.0,
     max_width: int = 1280,
+    log_cb: Callable[[str], None] | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> str:
     """Prefer ffmpeg H.264+AAC (+faststart) muxing; fall back to OpenCV mp4v if ffmpeg unavailable."""
     ffmpeg_bin = find_ffmpeg()
@@ -316,10 +344,14 @@ def _mux_frames_to_mp4(
                 fps=fps,
                 max_width=max_width,
                 ffmpeg_bin=ffmpeg_bin,
+                cancel_event=cancel_event,
             )
             return "ffmpeg_h264_aac"
-        except Exception:
-            pass
+        except InterruptedError:
+            raise
+        except Exception as exc:
+            if log_cb:
+                log_cb(f"[WARN] ffmpeg mux failed ({exc}); falling back to video-only OpenCV mp4v.")
     _mux_frames_opencv(frame_paths, dst_mp4, fps=fps, max_width=max_width)
     return "opencv_mp4v"
 
@@ -383,14 +415,20 @@ def _check_session_safety(
     session_dir: Path,
     game_name: str,
     game_slug: str,
+    *,
+    config_store: ConfigStore | None = None,
 ) -> tuple[bool, str | None]:
-    """Check game_name, game_slug, and session_dir.name against ConfigStore safety rules."""
+    """Check game_name, game_slug, and session_dir.name against ConfigStore safety rules.
+
+    Note: Offline copy ingestion intentionally checks metadata/folder names rather than
+    live running processes (`scan_for_protected_activity()`).
+    """
     custom_blocklist: tuple[str, ...] = ()
     ignored_entries: tuple[str, ...] = ()
     try:
-        settings = ConfigStore().load()
-        custom_blocklist = tuple(getattr(settings, "safety_custom_blocklist", ()) or ())
-        ignored_entries = tuple(getattr(settings, "safety_ignored_entries", ()) or ())
+        settings = (config_store or ConfigStore()).load()
+        custom_blocklist = tuple(getattr(settings, "online_safety_custom_blocklist", ()) or ())
+        ignored_entries = tuple(getattr(settings, "online_safety_ignored_entries", ()) or ())
     except Exception:
         pass
 
@@ -437,8 +475,14 @@ def ingest_session_to_hopper(
 
     video_hz = float(meta.get("video_hz") or 5.0)
     audio_filename = str(meta.get("audio_filename") or "audio_stereo.wav")
-    # Path-containment check on audio_filename (P2-6)
-    _ensure_contained(session_dir / audio_filename, session_dir, label="audio_filename")
+    # Path-containment check on audio_segments (if declared) or audio_filename (P2-6 / P2-10)
+    audio_segments = meta.get("audio_segments")
+    if isinstance(audio_segments, list) and audio_segments:
+        for seg in audio_segments:
+            if isinstance(seg, dict) and seg.get("file"):
+                _ensure_contained(session_dir / str(seg["file"]), session_dir, label="audio_segments")
+    else:
+        _ensure_contained(session_dir / audio_filename, session_dir, label="audio_filename")
 
     wav_reader: _SegmentedWavReader | None = None
     try:
@@ -454,10 +498,11 @@ def ingest_session_to_hopper(
 
     try:
         ticks: list[dict[str, Any]] = []
-        for raw_line in ticks_path.read_text(encoding="utf-8").splitlines():
-            line = raw_line.strip()
-            if line:
-                ticks.append(json.loads(line))
+        with ticks_path.open("r", encoding="utf-8") as tfh:
+            for raw_line in tfh:
+                line = raw_line.strip()
+                if line:
+                    ticks.append(json.loads(line))
         if not ticks:
             return summary
 
@@ -540,37 +585,56 @@ def ingest_session_to_hopper(
                 continue
 
             # Write WAV, input JSONL, and provenance sidecar BEFORE writing .mp4 last (P2-3)
-            _write_pcm16_wav(wav_slice, wav_reader.sample_rate, wav_reader.channels, dst_wav)
+            # Clean up partial orphan files if MP4 muxing or sidecar write fails (P1-9)
+            try:
+                _write_pcm16_wav(wav_slice, wav_reader.sample_rate, wav_reader.channels, dst_wav)
 
-            t_origin = float(chunk_ticks[0].get("t_start", chunk_ticks[0].get("t", 0.0)))
-            prev_dxgi = _write_chunk_input_jsonl(
-                chunk_ticks,
-                redacted_flags,
-                dst_inp,
-                t_origin=t_origin,
-                prev_dxgi=prev_dxgi,
-            )
+                t_origin = float(chunk_ticks[0].get("t_start", chunk_ticks[0].get("t", 0.0)))
+                next_dxgi = _write_chunk_input_jsonl(
+                    chunk_ticks,
+                    redacted_flags,
+                    dst_inp,
+                    t_origin=t_origin,
+                    prev_dxgi=prev_dxgi,
+                )
 
-            muxer_used = _mux_frames_to_mp4(cfr_frames, dst_mp4, wav_path=dst_wav, fps=video_hz)
+                muxer_used = _mux_frames_to_mp4(
+                    cfr_frames,
+                    dst_mp4,
+                    wav_path=dst_wav,
+                    fps=video_hz,
+                    log_cb=log_cb,
+                    cancel_event=cancel_event,
+                )
 
-            win_indices = [int(tk["window_idx"]) for tk in chunk_ticks if tk.get("window_idx") is not None]
-            sidecar = {
-                "clip_id": clip_id,
-                "session_dir": str(session_dir.resolve()),
-                "game": game_name,
-                "game_slug": game_slug,
-                "tag": tag,
-                "video_hz": video_hz,
-                "audio_filename": audio_filename,
-                "audio_sample_rate": wav_reader.sample_rate,
-                "audio_sample_start": s_lo,
-                "audio_sample_end": s_hi,
-                "window_idx_start": min(win_indices) if win_indices else None,
-                "window_idx_end": max(win_indices) if win_indices else None,
-                "redacted_ticks": sum(1 for r in redacted_flags if r),
-                "muxer": muxer_used,
-            }
-            _atomic_write_text(dst_meta, json.dumps(sidecar, ensure_ascii=False, indent=2) + "\n")
+                win_indices = [int(tk["window_idx"]) for tk in chunk_ticks if tk.get("window_idx") is not None]
+                sidecar = {
+                    "clip_id": clip_id,
+                    "session_dir": str(session_dir.resolve()),
+                    "game": game_name,
+                    "game_slug": game_slug,
+                    "tag": tag,
+                    "video_hz": video_hz,
+                    "audio_filename": audio_filename,
+                    "audio_segments": wav_reader.segment_descriptors,
+                    "audio_sample_rate": wav_reader.sample_rate,
+                    "audio_sample_start": s_lo,
+                    "audio_sample_end": s_hi,
+                    "window_idx_start": min(win_indices) if win_indices else None,
+                    "window_idx_end": max(win_indices) if win_indices else None,
+                    "redacted_ticks": sum(1 for r in redacted_flags if r),
+                    "muxer": muxer_used,
+                }
+                _atomic_write_text(dst_meta, json.dumps(sidecar, ensure_ascii=False, indent=2) + "\n")
+                prev_dxgi = next_dxgi
+            except InterruptedError:
+                for p in (dst_mp4, dst_wav, dst_inp, dst_meta):
+                    p.unlink(missing_ok=True)
+                break
+            except Exception:
+                for p in (dst_mp4, dst_wav, dst_inp, dst_meta):
+                    p.unlink(missing_ok=True)
+                raise
 
             summary.clips_written += 1
             summary.clip_ids.append(clip_id)
@@ -626,20 +690,74 @@ def ingest_path_to_hopper(
     return total
 
 
+@contextmanager
+def _hopper_batch_lock(local_teacher_root: Path, *, timeout_s: float = 15.0, stale_s: float = 60.0) -> Iterator[None]:
+    """Token-verified O_CREAT | O_EXCL lock matching local_teacher/_common.py."""
+    receipts_dir = local_teacher_root / "receipts"
+    receipts_dir.mkdir(parents=True, exist_ok=True)
+    lock_path = receipts_dir / ".batch.lock"
+    token = f"{os.getpid()}:{uuid.uuid4().hex}\n"
+    deadline = time.monotonic() + timeout_s
+    while True:
+        try:
+            fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            try:
+                os.write(fd, token.encode("ascii"))
+            finally:
+                os.close(fd)
+            break
+        except FileExistsError:
+            try:
+                if (time.time() - lock_path.stat().st_mtime) > stale_s:
+                    lock_path.unlink(missing_ok=True)
+                    continue
+            except OSError:
+                pass
+            if time.monotonic() >= deadline:
+                raise TimeoutError(f"Timed out waiting for batch lock: {lock_path}") from None
+            time.sleep(0.05)
+    try:
+        yield
+    finally:
+        try:
+            if lock_path.exists() and lock_path.read_text(encoding="ascii", errors="ignore") == token:
+                lock_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
 def is_worker_heartbeat_fresh(
     local_teacher_root: Path,
     max_age_s: float = HEARTBEAT_FRESH_SECONDS,
 ) -> tuple[bool, dict[str, Any] | None]:
-    """Return (is_fresh, heartbeat_dict) for receipts/worker.heartbeat (P2-5)."""
-    hb_path = local_teacher_root / "receipts" / "worker.heartbeat"
-    if not hb_path.exists():
+    """Return (is_fresh, heartbeat_dict) scanning stage-scoped worker.*.heartbeat + legacy worker.heartbeat."""
+    receipts_dir = local_teacher_root / "receipts"
+    if not receipts_dir.exists():
         return False, None
-    try:
-        data = json.loads(hb_path.read_text(encoding="utf-8"))
-        ts = float(data.get("epoch", 0.0))
-        return (time.time() - ts) <= max_age_s, data
-    except Exception:
+
+    candidates: list[Path] = sorted(receipts_dir.glob("worker.*.heartbeat"))
+    legacy = receipts_dir / "worker.heartbeat"
+    if legacy.exists():
+        candidates.append(legacy)
+
+    now = time.time()
+    best_data: dict[str, Any] | None = None
+    best_ts = -1.0
+    for hb_path in candidates:
+        try:
+            data = json.loads(hb_path.read_text(encoding="utf-8"))
+            if not isinstance(data, dict):
+                continue
+            ts = float(data.get("epoch", 0.0))
+            if ts > best_ts:
+                best_ts = ts
+                best_data = data
+        except Exception:
+            continue
+
+    if best_data is None:
         return False, None
+    return (now - best_ts) <= max_age_s, best_data
 
 
 def read_hopper_status(local_teacher_root: Path) -> dict[str, Any]:
@@ -721,24 +839,33 @@ def read_hopper_status(local_teacher_root: Path) -> dict[str, Any]:
 
 
 def reset_active_batch(local_teacher_root: Path, *, force: bool = False) -> bool:
-    """Unlock/clear receipts/active_batch.json and pass1_done.json without touching raw clips."""
-    if not force:
-        fresh, hb = is_worker_heartbeat_fresh(local_teacher_root)
-        if fresh:
-            stage = (hb or {}).get("stage", "worker")
-            raise RuntimeError(
-                f"Active worker heartbeat detected (stage={stage}). "
-                "Wait for the worker to finish or pass force=True to unlock."
-            )
-    removed = False
-    for name in ("active_batch.json", "pass1_done.json"):
-        p = local_teacher_root / "receipts" / name
-        try:
-            p.unlink()
-            removed = True
-        except FileNotFoundError:
-            pass
-    return removed
+    """Unlock/clear receipts/active_batch.json and pass1_done.json under .batch.lock."""
+    with _hopper_batch_lock(local_teacher_root):
+        if not force:
+            fresh, hb = is_worker_heartbeat_fresh(local_teacher_root)
+            if fresh:
+                stage = (hb or {}).get("stage", "worker")
+                raise RuntimeError(
+                    f"Active worker heartbeat detected (stage={stage}). "
+                    "Wait for the worker to finish or pass force=True to unlock."
+                )
+        removed = False
+        receipts_dir = local_teacher_root / "receipts"
+        for name in ("active_batch.json", "pass1_done.json"):
+            p = receipts_dir / name
+            try:
+                p.unlink()
+                removed = True
+            except FileNotFoundError:
+                pass
+        if force and receipts_dir.exists():
+            for hb_file in list(receipts_dir.glob("worker.*.heartbeat")) + [receipts_dir / "worker.heartbeat"]:
+                try:
+                    hb_file.unlink()
+                    removed = True
+                except FileNotFoundError:
+                    pass
+        return removed
 
 
 def save_hopper_batch_prefs(
@@ -753,8 +880,8 @@ def save_hopper_batch_prefs(
     default_manifest: dict[str, Any] = {
         "version": 1,
         "workspace_root": "/workspace",
-        "pass1_model": "muse-glimmer-1.5",
-        "pass2_model": "qwen4-35b-a3b",
+        "pass1_model": "unsloth/Muse-Glimmer-1.5-30B-GGUF",
+        "pass2_model": "unsloth/Qwen4-35B-A3B-GGUF",
         "stations": [],
     }
     if manifest_path.exists():

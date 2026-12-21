@@ -15,6 +15,11 @@ from echosight.hub.theme import ThemePalette
 from echosight.safety_guard import WatchlistEntry, get_effective_watchlist
 
 _PTT_KEY_CHOICES: tuple[str, ...] = ("X2", "X1", "CapsLock", "Grave", "RAlt", "RCtrl", "F8", "V", "T")
+_THEME_KEY_TO_LABEL = {
+    "echosight": "EchoSight Sonar",
+    "dark": "Classic Dark",
+}
+_THEME_LABEL_TO_KEY = {v: k for k, v in _THEME_KEY_TO_LABEL.items()}
 
 
 class SettingsTab(ctk.CTkFrame):
@@ -33,7 +38,7 @@ class SettingsTab(ctk.CTkFrame):
         self.res_var = tk.StringVar(value=s.capture_resolution)
         self.device_idx_var = tk.StringVar(value=str(s.device_idx))
         self.monitor_idx_var = tk.StringVar(value=str(s.monitor_idx))
-        self.theme_var = tk.StringVar(value=s.ui_theme)
+        self.theme_var = tk.StringVar(value=_THEME_KEY_TO_LABEL.get(s.ui_theme, "EchoSight Sonar"))
         self.jpeg_q_var = tk.IntVar(value=s.jpeg_quality)
         self.hotkeys_var = tk.BooleanVar(value=s.global_hotkeys_enabled)
         self.chimes_var = tk.BooleanVar(value=s.audio_chimes_enabled)
@@ -85,9 +90,9 @@ class SettingsTab(ctk.CTkFrame):
         ctk.CTkLabel(theme_box, text="Theme:", text_color=t.text_muted).pack(side="left", padx=(0, 8))
         self.theme_seg = ctk.CTkSegmentedButton(
             theme_box,
-            values=["echosight", "dark"],
+            values=["EchoSight Sonar", "Classic Dark"],
             variable=self.theme_var,
-            selected_color="#0e7490" if t.key == "echosight" else t.accent,
+            selected_color=t.tab_selected,
             selected_hover_color=t.accent_hover,
             command=self._on_theme_changed,
         )
@@ -121,14 +126,18 @@ class SettingsTab(ctk.CTkFrame):
         self.opacity_slider.pack(side="left", fill="x", expand=True, padx=(0, 18))
 
         ctk.CTkLabel(sl_row, text="Position:").pack(side="left", padx=(0, 8))
-        ctk.CTkOptionMenu(
+        self.overlay_pos_menu = ctk.CTkOptionMenu(
             sl_row,
             variable=self.overlay_pos_var,
             values=["top-right", "top-left", "bottom-right", "bottom-left", "custom"],
+            fg_color=t.bg_btn_secondary,
+            button_color=t.accent,
+            button_hover_color=t.accent_hover,
             width=130,
             dynamic_resizing=False,
             command=lambda _v: self._apply_overlay(),
-        ).pack(side="left")
+        )
+        self.overlay_pos_menu.pack(side="left")
 
         # Card 2: Storage, Capture Resolution & Hotkeys
         self.st_card = ctk.CTkFrame(
@@ -145,14 +154,18 @@ class SettingsTab(ctk.CTkFrame):
         r0 = ctk.CTkFrame(spad, fg_color="transparent")
         r0.pack(fill="x", pady=(0, 8))
         ctk.CTkLabel(r0, text="Capture Resolution:", width=140, anchor="w").pack(side="left")
-        ctk.CTkOptionMenu(
+        self.res_menu = ctk.CTkOptionMenu(
             r0,
             variable=self.res_var,
             values=list(CAPTURE_RESOLUTION_PRESETS),
+            fg_color=t.bg_btn_secondary,
+            button_color=t.accent,
+            button_hover_color=t.accent_hover,
             width=140,
             dynamic_resizing=False,
             command=lambda _v: self._save_all(),
-        ).pack(side="left", padx=(0, 12))
+        )
+        self.res_menu.pack(side="left", padx=(0, 12))
         ctk.CTkLabel(r0, text="GPU Device:").pack(side="left", padx=(0, 4))
         ctk.CTkEntry(r0, textvariable=self.device_idx_var, width=42).pack(side="left", padx=(0, 10))
         ctk.CTkLabel(r0, text="Monitor:").pack(side="left", padx=(0, 4))
@@ -169,13 +182,29 @@ class SettingsTab(ctk.CTkFrame):
         r1.pack(fill="x", pady=(0, 6))
         ctk.CTkLabel(r1, text="Raw Storage Root:", width=140, anchor="w").pack(side="left")
         ctk.CTkEntry(r1, textvariable=self.raw_dir_var).pack(side="left", fill="x", expand=True, padx=(0, 8))
-        ctk.CTkButton(r1, text="Browse", width=85, command=lambda: self._pick(self.raw_dir_var)).pack(side="right")
+        self.btn_browse_raw = ctk.CTkButton(
+            r1,
+            text="Browse",
+            width=85,
+            fg_color=t.bg_btn_secondary,
+            hover_color=t.bg_btn_secondary_hover,
+            command=lambda: self._pick(self.raw_dir_var),
+        )
+        self.btn_browse_raw.pack(side="right")
 
         r2 = ctk.CTkFrame(spad, fg_color="transparent")
         r2.pack(fill="x", pady=(0, 10))
         ctk.CTkLabel(r2, text="Formatted Root:", width=140, anchor="w").pack(side="left")
         ctk.CTkEntry(r2, textvariable=self.fmt_dir_var).pack(side="left", fill="x", expand=True, padx=(0, 8))
-        ctk.CTkButton(r2, text="Browse", width=85, command=lambda: self._pick(self.fmt_dir_var)).pack(side="right")
+        self.btn_browse_fmt = ctk.CTkButton(
+            r2,
+            text="Browse",
+            width=85,
+            fg_color=t.bg_btn_secondary,
+            hover_color=t.bg_btn_secondary_hover,
+            command=lambda: self._pick(self.fmt_dir_var),
+        )
+        self.btn_browse_fmt.pack(side="right")
 
         r3 = ctk.CTkFrame(spad, fg_color="transparent")
         r3.pack(fill="x", pady=(0, 10))
@@ -202,34 +231,13 @@ class SettingsTab(ctk.CTkFrame):
         ).pack(side="left")
 
         r3b = ctk.CTkFrame(spad, fg_color="transparent")
-        r3b.pack(fill="x", pady=(0, 10))
+        r3b.pack(fill="x")
         ctk.CTkSwitch(
             r3b,
             text="Persist API keys in local config (Windows DPAPI encrypted — unchecked = session / env var only)",
             variable=self.store_api_key_var,
             command=self._save_all,
         ).pack(side="left")
-
-        bar = ctk.CTkFrame(spad, fg_color="transparent")
-        bar.pack(fill="x")
-        self.btn_save = ctk.CTkButton(
-            bar,
-            text="Save All Settings",
-            width=150,
-            fg_color=t.accent,
-            hover_color=t.accent_hover,
-            text_color=t.accent_text,
-            command=self._save_all,
-        )
-        self.btn_save.pack(side="left", padx=(0, 10))
-        self.btn_wizard = ctk.CTkButton(
-            bar,
-            text="Re-run Guided Setup Wizard",
-            fg_color=t.bg_btn_secondary,
-            hover_color=t.bg_btn_secondary_hover,
-            command=self.ctx.reopen_setup_wizard,
-        )
-        self.btn_wizard.pack(side="right")
 
         # Card 2.5: Think-Aloud Microphone Commentary (§2.3)
         self.mic_card = ctk.CTkFrame(
@@ -260,6 +268,9 @@ class SettingsTab(ctk.CTkFrame):
             m_r1,
             variable=self.mic_device_var,
             values=[self.mic_device_var.get()],
+            fg_color=t.bg_btn_secondary,
+            button_color=t.accent,
+            button_hover_color=t.accent_hover,
             width=300,
             dynamic_resizing=False,
             command=lambda _v: self._save_all(),
@@ -278,23 +289,31 @@ class SettingsTab(ctk.CTkFrame):
         m_r2 = ctk.CTkFrame(mpad, fg_color="transparent")
         m_r2.pack(fill="x", pady=(0, 6))
         ctk.CTkLabel(m_r2, text="Mode:", width=52, anchor="w").pack(side="left")
-        ctk.CTkOptionMenu(
+        self.mic_mode_menu = ctk.CTkOptionMenu(
             m_r2,
             variable=self.mic_mode_var,
             values=["Push-to-Talk", "Mute Toggle"],
+            fg_color=t.bg_btn_secondary,
+            button_color=t.accent,
+            button_hover_color=t.accent_hover,
             width=130,
             dynamic_resizing=False,
             command=lambda _v: self._save_all(),
-        ).pack(side="left", padx=(0, 12))
+        )
+        self.mic_mode_menu.pack(side="left", padx=(0, 12))
         ctk.CTkLabel(m_r2, text="PTT Key (Mouse5=X2):").pack(side="left", padx=(0, 4))
-        ctk.CTkOptionMenu(
+        self.mic_ptt_menu = ctk.CTkOptionMenu(
             m_r2,
             variable=self.mic_ptt_key_var,
             values=list(_PTT_KEY_CHOICES),
+            fg_color=t.bg_btn_secondary,
+            button_color=t.accent,
+            button_hover_color=t.accent_hover,
             width=100,
             dynamic_resizing=False,
             command=lambda _v: self._save_all(),
-        ).pack(side="left", padx=(0, 12))
+        )
+        self.mic_ptt_menu.pack(side="left", padx=(0, 12))
         ctk.CTkLabel(m_r2, text="Pre-roll ms:").pack(side="left", padx=(0, 4))
         ctk.CTkEntry(m_r2, textvariable=self.mic_preroll_var, width=54).pack(side="left", padx=(0, 10))
         ctk.CTkLabel(m_r2, text="Post-roll ms:").pack(side="left", padx=(0, 4))
@@ -416,6 +435,35 @@ class SettingsTab(ctk.CTkFrame):
         )
         self.btn_restore_watch.pack(side="right")
 
+        # Sticky bottom action bar so "Save All Settings" clearly applies to every card
+        self.footer_bar = ctk.CTkFrame(
+            self, corner_radius=10, fg_color=t.bg_card, border_width=1, border_color=t.border_card
+        )
+        self.footer_bar.pack(fill="x", pady=(6, 0))
+        fpad = ctk.CTkFrame(self.footer_bar, fg_color="transparent")
+        fpad.pack(fill="x", padx=14, pady=8)
+        self.btn_save = ctk.CTkButton(
+            fpad,
+            text="Save All Settings",
+            width=155,
+            height=32,
+            fg_color=t.accent,
+            hover_color=t.accent_hover,
+            text_color=t.accent_text,
+            font=ctk.CTkFont(size=12, weight="bold"),
+            command=self._save_all,
+        )
+        self.btn_save.pack(side="left", padx=(0, 10))
+        self.btn_wizard = ctk.CTkButton(
+            fpad,
+            text="Re-run Guided Setup Wizard",
+            height=32,
+            fg_color=t.bg_btn_secondary,
+            hover_color=t.bg_btn_secondary_hover,
+            command=self.ctx.reopen_setup_wizard,
+        )
+        self.btn_wizard.pack(side="right")
+
         self._sync_safety_switch_state()
 
     def _sync_safety_switch_state(self) -> None:
@@ -533,7 +581,7 @@ class SettingsTab(ctk.CTkFrame):
         self.res_var.set(s.capture_resolution)
         self.device_idx_var.set(str(s.device_idx))
         self.monitor_idx_var.set(str(s.monitor_idx))
-        self.theme_var.set(s.ui_theme)
+        self.theme_var.set(_THEME_KEY_TO_LABEL.get(s.ui_theme, "EchoSight Sonar"))
         self.jpeg_q_var.set(s.jpeg_quality)
         self.q_lbl.configure(text=f"JPEG Quality: {s.jpeg_quality}")
         self.hotkeys_var.set(s.global_hotkeys_enabled)
@@ -594,27 +642,45 @@ class SettingsTab(ctk.CTkFrame):
         self.st_card.configure(fg_color=t.bg_card, border_color=t.border_card)
         self.mic_card.configure(fg_color=t.bg_card, border_color=t.border_card)
         self.safety_card.configure(fg_color=t.bg_card, border_color=t.border_card)
+        self.footer_bar.configure(fg_color=t.bg_card, border_color=t.border_card)
         self.res_hint_lbl.configure(text_color=t.text_muted)
         self.mic_note_lbl.configure(text_color=t.text_muted)
         self.safety_desc_lbl.configure(text_color=t.text_muted)
         self.btn_save.configure(fg_color=t.accent, hover_color=t.accent_hover, text_color=t.accent_text)
-        self.btn_wizard.configure(fg_color=t.bg_btn_secondary, hover_color=t.bg_btn_secondary_hover)
-        self.watchlist_menu.configure(
-            fg_color=t.bg_btn_secondary, button_color=t.accent, button_hover_color=t.accent_hover
-        )
+        for btn in (
+            self.btn_wizard,
+            self.btn_browse_raw,
+            self.btn_browse_fmt,
+            self.btn_refresh_mic,
+            self.btn_restore_watch,
+        ):
+            btn.configure(fg_color=t.bg_btn_secondary, hover_color=t.bg_btn_secondary_hover)
+        for menu in (
+            self.overlay_pos_menu,
+            self.res_menu,
+            self.mic_device_menu,
+            self.mic_mode_menu,
+            self.mic_ptt_menu,
+            self.watchlist_menu,
+        ):
+            menu.configure(fg_color=t.bg_btn_secondary, button_color=t.accent, button_hover_color=t.accent_hover)
         self.btn_remove_watch.configure(fg_color=t.danger_bg, text_color=t.danger)
         self.btn_add_watch.configure(fg_color=t.accent, hover_color=t.accent_hover, text_color=t.accent_text)
-        self.btn_restore_watch.configure(fg_color=t.bg_btn_secondary, hover_color=t.bg_btn_secondary_hover)
         self.theme_seg.configure(
-            selected_color="#0e7490" if t.key == "echosight" else t.accent,
+            selected_color=t.tab_selected,
             selected_hover_color=t.accent_hover,
         )
 
+    def _theme_key(self) -> str:
+        raw = self.theme_var.get()
+        return _THEME_LABEL_TO_KEY.get(raw, raw if raw in _THEME_KEY_TO_LABEL else "echosight")
+
     def _on_theme_changed(self, value: str) -> None:
-        self.ctx.settings.ui_theme = value
+        key = _THEME_LABEL_TO_KEY.get(value, value if value in _THEME_KEY_TO_LABEL else "echosight")
+        self.ctx.settings.ui_theme = key
         self.ctx.save_settings()
         self.ctx.apply_theme()
-        self.ctx.log(f"[THEME] Switched theme to '{value}'.")
+        self.ctx.log(f"[THEME] Switched theme to '{key}'.")
 
     def _save_all(self) -> None:
         s = self.ctx.settings
@@ -629,7 +695,7 @@ class SettingsTab(ctk.CTkFrame):
             s.monitor_idx = max(0, int(self.monitor_idx_var.get().strip()))
         except ValueError:
             s.monitor_idx = 0
-        s.ui_theme = self.theme_var.get()
+        s.ui_theme = self._theme_key()
         s.jpeg_quality = int(self.jpeg_q_var.get())
         s.global_hotkeys_enabled = bool(self.hotkeys_var.get())
         s.audio_chimes_enabled = bool(self.chimes_var.get())

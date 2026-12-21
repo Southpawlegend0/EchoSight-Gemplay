@@ -15,6 +15,12 @@ from echosight.hub.theme import ThemePalette
 from echosight.services.telemetry import TelemetrySnapshot
 from echosight.win32_input import release_all_active_injectors
 
+_MODE_KEY_TO_LABEL = {
+    "local": "Local Server",
+    "openai_compatible": "OpenAI-Compatible API",
+}
+_MODE_LABEL_TO_KEY = {v: k for k, v in _MODE_KEY_TO_LABEL.items()}
+
 
 class AgentTab(ctk.CTkFrame):
     """GemPlay live agent runner controls with Local R9700 & OpenAI-Compatible API support."""
@@ -24,7 +30,7 @@ class AgentTab(ctk.CTkFrame):
         self.ctx = ctx
 
         s = ctx.settings
-        self.mode_var = tk.StringVar(value=s.provider_mode)
+        self.mode_var = tk.StringVar(value=_MODE_KEY_TO_LABEL.get(s.provider_mode, "Local Server"))
         self.local_url_var = tk.StringVar(value=s.local_endpoint_url)
         self.local_model_var = tk.StringVar(value=s.local_model_name)
         self.local_key_var = tk.StringVar(value=s.local_api_key)
@@ -90,7 +96,9 @@ class AgentTab(ctk.CTkFrame):
             text="⏸  Pause / Take Over (F10)",
             fg_color=t.danger_bg,
             hover_color="#7f1d1d",
-            text_color=t.danger,
+            text_color=t.danger_soft_text,
+            border_width=1,
+            border_color=t.danger,
             height=32,
             command=self._pause_takeover,
         )
@@ -121,9 +129,9 @@ class AgentTab(ctk.CTkFrame):
 
         self.mode_seg = ctk.CTkSegmentedButton(
             hdr,
-            values=["local", "openai_compatible"],
+            values=["Local Server", "OpenAI-Compatible API"],
             variable=self.mode_var,
-            selected_color="#0e7490" if t.key == "echosight" else t.accent,
+            selected_color=t.tab_selected,
             selected_hover_color=t.accent_hover,
             command=lambda _v: self._render_fields(),
         )
@@ -176,13 +184,17 @@ class AgentTab(ctk.CTkFrame):
         self._render_fields()
         self._update_reflex_badge()
 
+    def _mode_key(self) -> str:
+        raw = self.mode_var.get()
+        return _MODE_LABEL_TO_KEY.get(raw, raw if raw in _MODE_KEY_TO_LABEL else "local")
+
     def _render_fields(self) -> None:
         for c in self.fields_box.winfo_children():
             c.destroy()
         inner = ctk.CTkFrame(self.fields_box, fg_color="transparent")
         inner.pack(fill="x", padx=14, pady=12)
 
-        if self.mode_var.get() == "local":
+        if self._mode_key() == "local":
             ctk.CTkLabel(inner, text="Local Server URL (R9700):", width=195, anchor="w").grid(
                 row=0, column=0, pady=4, sticky="w"
             )
@@ -201,7 +213,7 @@ class AgentTab(ctk.CTkFrame):
             self._key_entry = ctk.CTkEntry(
                 inner,
                 textvariable=self.local_key_var,
-                show="" if self.show_key_var.get() else "*",
+                show="" if self.show_key_var.get() else "•",
                 placeholder_text="Optional Bearer token (or leave blank)",
                 width=360,
             )
@@ -233,7 +245,7 @@ class AgentTab(ctk.CTkFrame):
             self._key_entry = ctk.CTkEntry(
                 inner,
                 textvariable=self.api_key_var,
-                show="" if self.show_key_var.get() else "*",
+                show="" if self.show_key_var.get() else "•",
                 placeholder_text="Bearer token / API key",
                 width=360,
             )
@@ -256,7 +268,7 @@ class AgentTab(ctk.CTkFrame):
 
     def _toggle_key_mask(self) -> None:
         if hasattr(self, "_key_entry") and self._key_entry.winfo_exists():
-            self._key_entry.configure(show="" if self.show_key_var.get() else "*")
+            self._key_entry.configure(show="" if self.show_key_var.get() else "•")
 
     def _update_reflex_badge(self) -> None:
         t = self.ctx.theme
@@ -302,13 +314,13 @@ class AgentTab(ctk.CTkFrame):
         self.fields_box.configure(fg_color=t.bg_well, border_color=t.border_subtle)
         self.reflex_badge.configure(fg_color=t.accent_soft_bg)
         self._update_reflex_badge()
-        self.btn_takeover.configure(fg_color=t.danger_bg, text_color=t.danger)
+        self.btn_takeover.configure(fg_color=t.danger_bg, text_color=t.danger_soft_text, border_color=t.danger)
         self.btn_save.configure(fg_color=t.accent, hover_color=t.accent_hover, text_color=t.accent_text)
         self.btn_ping.configure(fg_color=t.bg_btn_secondary, hover_color=t.bg_btn_secondary_hover)
         self.latency_lbl.configure(text_color=t.text_muted)
         self.ping_lbl.configure(text_color=t.text_muted)
         self.mode_seg.configure(
-            selected_color="#0e7490" if t.key == "echosight" else t.accent,
+            selected_color=t.tab_selected,
             selected_hover_color=t.accent_hover,
         )
 
@@ -325,7 +337,7 @@ class AgentTab(ctk.CTkFrame):
 
     def sync_from_settings(self) -> None:
         s = self.ctx.settings
-        self.mode_var.set(s.provider_mode)
+        self.mode_var.set(_MODE_KEY_TO_LABEL.get(s.provider_mode, "Local Server"))
         self.local_url_var.set(s.local_endpoint_url)
         self.local_model_var.set(s.local_model_name)
         self.local_key_var.set(s.local_api_key)
@@ -341,7 +353,7 @@ class AgentTab(ctk.CTkFrame):
 
     def _save(self) -> None:
         s = self.ctx.settings
-        mode = self.mode_var.get()
+        mode = self._mode_key()
         local_url = self.local_url_var.get().strip() or s.local_endpoint_url
         api_url = self.api_url_var.get().strip() or s.api_base_url
         try:
@@ -373,7 +385,7 @@ class AgentTab(ctk.CTkFrame):
 
     def _resolve_draft_endpoint(self) -> tuple[str, str]:
         """Read current draft widget values without implicitly saving to disk."""
-        mode = self.mode_var.get()
+        mode = self._mode_key()
         if mode == "openai_compatible":
             raw_url = self.api_url_var.get().strip()
             key = self.api_key_var.get().strip()

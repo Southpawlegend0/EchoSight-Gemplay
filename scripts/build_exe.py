@@ -40,6 +40,8 @@ def build_pyinstaller_cmd() -> list[str]:
         "--hidden-import",
         "echosight.distillation",
         "--hidden-import",
+        "echosight.local_ingest",
+        "--hidden-import",
         "echosight.keys",
         "--hidden-import",
         "echosight.wav_utils",

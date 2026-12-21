@@ -323,18 +323,28 @@ def load_distill_annotations(
     return annotations
 
 
+_DISTILL_TRAIN_FILENAMES: tuple[str, ...] = ("train_gemma4.jsonl", "train_gemma4_local.jsonl")
+
+
+def _discover_distill_train_files(distill_dir: Path) -> list[Path]:
+    """Find train_gemma4.jsonl and/or Hopper train_gemma4_local.jsonl under distill_dir."""
+    direct = [distill_dir / name for name in _DISTILL_TRAIN_FILENAMES if (distill_dir / name).exists()]
+    if direct:
+        return direct
+    found: list[Path] = []
+    for name in _DISTILL_TRAIN_FILENAMES:
+        found.extend(sorted(distill_dir.rglob(name)))
+    return found
+
+
 def index_distill_outputs(distill_dir: Path) -> tuple[dict[Path, Path], dict[str, list[Path]]]:
-    """Index train_gemma4.jsonl files under distill_dir by exact session_dir(s) and folder name (C-3)."""
+    """Index train_gemma4.jsonl & Hopper train_gemma4_local.jsonl under distill_dir by exact session_dir(s) (C-3)."""
     by_exact: dict[Path, Path] = {}
     by_name: dict[str, list[Path]] = {}
     if not distill_dir.exists():
         return by_exact, by_name
 
-    candidates: list[Path] = []
-    if (distill_dir / "train_gemma4.jsonl").exists():
-        candidates.append(distill_dir / "train_gemma4.jsonl")
-    else:
-        candidates.extend(sorted(distill_dir.rglob("train_gemma4.jsonl")))
+    candidates = _discover_distill_train_files(distill_dir)
 
     for train_path in candidates:
         manifest_path = train_path.parent / "chunks_manifest.json"
@@ -352,7 +362,8 @@ def index_distill_outputs(distill_dir: Path) -> tuple[dict[Path, Path], dict[str
                                 if s_str:
                                     sp = Path(s_str)
                                     by_exact[sp.resolve()] = train_path
-                                    by_name.setdefault(sp.name.lower(), []).append(train_path)
+                                    if train_path not in by_name.setdefault(sp.name.lower(), []):
+                                        by_name[sp.name.lower()].append(train_path)
                                     indexed_any = True
                     sess_str = manifest.get("session_dir")
                     if isinstance(sess_str, str) and sess_str.strip():
@@ -363,9 +374,39 @@ def index_distill_outputs(distill_dir: Path) -> tuple[dict[Path, Path], dict[str
                         indexed_any = True
             except Exception as exc:
                 logger.warning("Failed reading %s: %s", manifest_path, exc)
+
+        # Hopper pass2_final/train_gemma4_local.jsonl has no chunks_manifest.json:
+        # index every distinct meta.session_dir directly from its rows so multi-session
+        # Hopper batches stay strictly isolated per session_dir.
+        if not indexed_any:
+            try:
+                with train_path.open("r", encoding="utf-8") as fh:
+                    for raw_line in fh:
+                        line = raw_line.strip()
+                        if not line:
+                            continue
+                        try:
+                            row = json.loads(line)
+                        except json.JSONDecodeError:
+                            continue
+                        meta = row.get("meta") if isinstance(row, dict) else None
+                        s_str = meta.get("session_dir") if isinstance(meta, dict) else None
+                        if isinstance(s_str, str) and s_str.strip():
+                            sp = Path(s_str.strip())
+                            try:
+                                by_exact[sp.resolve()] = train_path
+                            except OSError:
+                                pass
+                            if train_path not in by_name.setdefault(sp.name.lower(), []):
+                                by_name[sp.name.lower()].append(train_path)
+                            indexed_any = True
+            except OSError as exc:
+                logger.warning("Failed scanning %s: %s", train_path, exc)
+
         if not indexed_any:
             # Fallback: match by work directory folder name
-            by_name.setdefault(train_path.parent.name.lower(), []).append(train_path)
+            if train_path not in by_name.setdefault(train_path.parent.name.lower(), []):
+                by_name[train_path.parent.name.lower()].append(train_path)
 
     return by_exact, by_name
 
@@ -377,7 +418,7 @@ def _resolve_distill_train_path(
     *,
     single_work_dir: Path | None = None,
 ) -> Path | None:
-    """Resolve the matching train_gemma4.jsonl for a raw session_dir."""
+    """Resolve the matching train_gemma4.jsonl or train_gemma4_local.jsonl for a raw session_dir."""
     resolved = session_dir.resolve()
     if resolved in by_exact:
         return by_exact[resolved]
@@ -392,11 +433,14 @@ def _resolve_distill_train_path(
             len(matches),
         )
         return None
-    if single_work_dir is not None and (single_work_dir / "train_gemma4.jsonl").exists():
+    if single_work_dir is not None:
         manifest_path = single_work_dir / "chunks_manifest.json"
         if not manifest_path.exists():
-            return single_work_dir / "train_gemma4.jsonl"
-    logger.warning("No matching train_gemma4.jsonl found for session %s.", session_dir.name)
+            for name in _DISTILL_TRAIN_FILENAMES:
+                cand = single_work_dir / name
+                if cand.exists():
+                    return cand
+    logger.warning("No matching train_gemma4.jsonl / train_gemma4_local.jsonl found for session %s.", session_dir.name)
     return None
 
 

@@ -8,6 +8,7 @@ FROM python:3.12-slim
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1 \
+    TZ=America/New_York \
     ECHOSIGHT_WORKSPACE=/workspace \
     UNSLOTH_API_BASE=http://host.docker.internal:8888/v1 \
     HF_HOME=/home/echosight/.cache/huggingface
@@ -16,14 +17,18 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         ffmpeg \
         libsndfile1 \
         libglib2.0-0 \
+        tzdata \
     && rm -rf /var/lib/apt/lists/*
 
-# Install CPU-only PyTorch + TorchVision + TorchAudio together (prevents torchvision::nms ABI mismatch)
+# Install pinned CPU-only PyTorch + TorchVision + TorchAudio together (prevents ABI drift)
 RUN pip install --upgrade pip \
-    && pip install --index-url https://download.pytorch.org/whl/cpu torch torchaudio torchvision \
+    && pip install --index-url https://download.pytorch.org/whl/cpu \
+        torch==2.6.0 \
+        torchaudio==2.6.0 \
+        torchvision==0.21.0 \
     && pip install \
         soundfile==0.14.0 \
-        numpy \
+        numpy==2.2.4 \
         opencv-python-headless==5.1.0.95 \
         "optimum[onnxruntime]==2.1.0" \
         transformers==4.57.6 \

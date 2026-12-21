@@ -1,4 +1,7 @@
 {
+  "thresholds": {
+    "default": 0.28
+  },
   "global": [
     "UI notification chime",
     "menu click",

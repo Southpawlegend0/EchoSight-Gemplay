@@ -10,10 +10,10 @@
 #   $env:UNSLOTH_API_KEY = "sk-unsloth-..."
 #   docker compose build
 #   docker compose up -d
-#   docker compose exec echosight-worker python /workspace/scripts/audio_worker.py --device cpu
-#   docker compose exec echosight-worker python /workspace/scripts/run_pass1_vision.py --model muse-glimmer-1.5 --write-receipt
-#   # (Swap R9700 in Unsloth Studio from muse-glimmer-1.5 -> qwen4-35b-a3b)
-#   docker compose exec echosight-worker python /workspace/scripts/run_pass2_fusion.py --model qwen4-35b-a3b
+#   docker compose exec echosight-worker python /workspace/scripts/audio_worker.py --device cpu --station all
+#   docker compose exec echosight-worker python /workspace/scripts/run_pass1_vision.py --model unsloth/Muse-Glimmer-1.5-30B-GGUF --station all --write-receipt
+#   # (Swap R9700 in Unsloth Studio from Muse-Glimmer-1.5-30B-GGUF -> Qwen4-35B-A3B-GGUF)
+#   docker compose exec echosight-worker python /workspace/scripts/run_pass2_fusion.py --model unsloth/Qwen4-35B-A3B-GGUF --station all --export-gemma4
 
 services:
   echosight-worker:
@@ -23,6 +23,7 @@ services:
     container_name: echosight-worker
     restart: unless-stopped
     environment:
+      - TZ=${TZ:-America/New_York}
       - ECHOSIGHT_WORKSPACE=/workspace
       - UNSLOTH_API_BASE=${UNSLOTH_API_BASE:-http://host.docker.internal:8888/v1}
       - UNSLOTH_API_KEY=${UNSLOTH_API_KEY:-}

@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 import wave
 from dataclasses import dataclass
@@ -212,8 +213,27 @@ def load_clap2_cues(workspace: Path, game: str) -> list[str]:
     return unique
 
 
+def load_clap2_threshold_for_game(workspace: Path, game: str, default: float) -> float:
+    """Read optional per-game threshold override from config/clap2_cues.json (`thresholds`)."""
+    cues_path = workspace / "config" / "clap2_cues.json"
+    if not cues_path.exists():
+        return default
+    try:
+        data = json.loads(cues_path.read_text(encoding="utf-8"))
+        thresholds = data.get("thresholds")
+        if isinstance(thresholds, dict):
+            game_key = game.strip().lower()
+            if game_key in thresholds:
+                return float(thresholds[game_key])
+            if "default" in thresholds:
+                return float(thresholds["default"])
+    except Exception:
+        pass
+    return default
+
+
 class ONNXCEDBackend:
-    """CPU CED tagger using Optimum ONNXRuntime (with logged PyTorch fallback — P1-3)."""
+    """CPU CED tagger using Optimum ONNXRuntime (with logged PyTorch fallback — P1-3, P1-8)."""
 
     def __init__(
         self,
@@ -224,13 +244,35 @@ class ONNXCEDBackend:
         hop_s: float = 0.25,
     ) -> None:
         self.model_id = model_id
-        self.revision = revision
+        self.revision = revision or os.environ.get("CED_MODEL_REVISION", "").strip() or None
         self.threshold = threshold
         self.window_s = window_s
         self.hop_s = hop_s
         self.active_backend: str = "unloaded"
+        self._onnx_outputs_probabilities: bool = False
         self._extractor: Any = None
         self._model: Any = None
+
+    @staticmethod
+    def _inspect_onnx_emits_probabilities(ort_model: Any) -> bool:
+        """Deterministically detect at load time whether the ONNX output is post-sigmoid probabilities."""
+        session = getattr(ort_model, "model", None)
+        if session is not None and hasattr(session, "get_outputs"):
+            try:
+                outputs = session.get_outputs()
+                if outputs:
+                    out_name = str(getattr(outputs[0], "name", "") or "").lower()
+                    if any(tok in out_name for tok in ("prob", "sigmoid", "score")):
+                        return True
+                    if "logit" in out_name:
+                        return False
+            except Exception:
+                pass
+        # Check model config hint if available
+        cfg = getattr(ort_model, "config", None)
+        if cfg is not None and bool(getattr(cfg, "apply_sigmoid", False)):
+            return True
+        return False
 
     def _ensure_loaded(self) -> None:
         if self._model is not None:
@@ -250,6 +292,7 @@ class ONNXCEDBackend:
                 provider="CPUExecutionProvider",
                 **kw,
             )
+            self._onnx_outputs_probabilities = self._inspect_onnx_emits_probabilities(self._model)
             self.active_backend = "onnx"
         except Exception as exc:
             print(
@@ -294,10 +337,10 @@ class ONNXCEDBackend:
                     {"waveform": np.asarray(chunk, dtype=np.float32)[None, :]},
                 )[0][0]
                 raw_arr = np.asarray(raw_out, dtype=np.float32)
-                if raw_arr.size > 0 and (float(raw_arr.min()) < 0.0 or float(raw_arr.max()) > 1.0):
-                    probs = 1.0 / (1.0 + np.exp(-np.clip(raw_arr, -50.0, 50.0)))
+                if self._onnx_outputs_probabilities:
+                    probs = np.clip(raw_arr, 0.0, 1.0)
                 else:
-                    probs = raw_arr
+                    probs = 1.0 / (1.0 + np.exp(-np.clip(raw_arr, -50.0, 50.0)))
             else:
                 inputs = self._extractor(chunk, sampling_rate=sample_rate, return_tensors="pt")
                 with torch.no_grad():
@@ -379,7 +422,8 @@ class OpenClipCLAP2Backend:
         with torch.no_grad():
             try:
                 text_feats = self._model.encode_text(text_tokens, normalize=True)
-            except TypeError:
+            except TypeError as exc:
+                print(f"[WARN] CLAP2 encode_text(normalize=True) unsupported ({exc}); using manual L2 norm.", file=sys.stderr)
                 text_feats = self._model.encode_text(text_tokens)
                 text_feats = text_feats / text_feats.norm(dim=-1, keepdim=True)
 
@@ -403,7 +447,8 @@ class OpenClipCLAP2Backend:
             with torch.no_grad():
                 try:
                     audio_feats = self._model.encode_audio(audio_inputs, normalize=True)
-                except TypeError:
+                except TypeError as exc:
+                    print(f"[WARN] CLAP2 encode_audio(normalize=True) unsupported ({exc}); using manual L2 norm.", file=sys.stderr)
                     audio_feats = self._model.encode_audio(audio_inputs)
                     audio_feats = audio_feats / audio_feats.norm(dim=-1, keepdim=True)
                 sims = (audio_feats @ text_feats.T).squeeze(0).cpu().numpy()
@@ -434,10 +479,12 @@ class Qwen3ASRAlignerBackend:
         asr_model_id: str = QWEN_ASR_MODEL_ID,
         aligner_model_id: str = QWEN_ALIGNER_MODEL_ID,
         window_pad_s: float = 0.25,
+        max_window_s: float = 15.0,
     ) -> None:
         self.asr_model_id = asr_model_id
         self.aligner_model_id = aligner_model_id
         self.window_pad_s = window_pad_s
+        self.max_window_s = max(2.0, float(max_window_s))
         self._model: Any = None
 
     def _ensure_loaded(self) -> None:
@@ -475,7 +522,17 @@ class Qwen3ASRAlignerBackend:
         total_s = len(mono) / float(sr) if sr > 0 else 0.0
 
         detections: list[AudioDetection] = []
+        # Split long continuous speech windows into bounded sub-windows (P2-5)
+        bounded_windows: list[tuple[float, float]] = []
         for w_start, w_end in speech_windows:
+            cur = float(w_start)
+            end = float(w_end)
+            while cur < end:
+                sub_end = min(end, cur + self.max_window_s)
+                bounded_windows.append((cur, sub_end))
+                cur = sub_end
+
+        for w_start, w_end in bounded_windows:
             pad_start = max(0.0, w_start - self.window_pad_s)
             pad_end = min(total_s, w_end + self.window_pad_s)
             i0 = int(round(pad_start * sr))
@@ -483,7 +540,9 @@ class Qwen3ASRAlignerBackend:
             if i1 <= i0:
                 continue
             slice_arr = np.asarray(mono[i0:i1], dtype=np.float32)
-            results = self._model.transcribe(audio=(slice_arr, sr), return_time_stamps=True)
+            # Resample explicitly to 16 kHz mono so non-16kHz captures don't depend on internal resampler (P2-5)
+            slice_16k = to_mono_16k(slice_arr, sr)
+            results = self._model.transcribe(audio=(slice_16k, 16000), return_time_stamps=True)
             if not isinstance(results, list):
                 results = [results]
             for item in results:
@@ -494,11 +553,11 @@ class Qwen3ASRAlignerBackend:
                 if ts_items:
                     rel_s = float(getattr(ts_items[0], "start_time", getattr(ts_items[0], "start", 0.0)))
                     rel_e = float(getattr(ts_items[-1], "end_time", getattr(ts_items[-1], "end", pad_end - pad_start)))
-                    t_start = round(pad_start + rel_s, 2)
-                    t_end = round(pad_start + rel_e, 2)
+                    t_start = round(max(pad_start, min(pad_end, pad_start + rel_s)), 2)
+                    t_end = round(max(t_start, min(pad_end, pad_start + rel_e)), 2)
                 else:
-                    t_start = round(w_start, 2)
-                    t_end = round(w_end, 2)
+                    t_start = round(max(pad_start, min(pad_end, w_start)), 2)
+                    t_end = round(max(t_start, min(pad_end, w_end)), 2)
                 raw_conf = getattr(item, "confidence", None)
                 conf = round(float(raw_conf), 2) if raw_conf is not None else None
                 detections.append(
@@ -618,7 +677,15 @@ def process_audio_clip(
 
     ced_dets = ced_backend.detect(audio_16k, sample_rate=16000)
     cues = load_clap2_cues(workspace, clip.game)
-    clap2_dets = clap2_backend.detect(audio, sr, cues)
+    orig_thresh = getattr(clap2_backend, "threshold", None)
+    if orig_thresh is not None:
+        game_thresh = load_clap2_threshold_for_game(workspace, clip.game, float(orig_thresh))
+        clap2_backend.threshold = game_thresh  # type: ignore[attr-defined]
+    try:
+        clap2_dets = clap2_backend.detect(audio, sr, cues)
+    finally:
+        if orig_thresh is not None:
+            clap2_backend.threshold = orig_thresh  # type: ignore[attr-defined]
 
     asr_dets: list[AudioDetection] = []
     if asr_backend is not None:
@@ -645,6 +712,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--stop-at", default=None, help="Clean Cron stop time in 24h HH:MM (e.g. 06:30)")
     parser.add_argument("--max-minutes", type=float, default=None, help="Max runtime minutes before clean pause")
     parser.add_argument("--ced-threshold", type=float, default=0.35, help="CED AudioSet probability threshold")
+    parser.add_argument("--ced-revision", default=None, help="Optional pinned Hugging Face revision/SHA for CED")
     parser.add_argument("--clap2-threshold", type=float, default=0.28, help="CLAP2 cosine cue threshold")
     parser.add_argument("--speech-threshold", type=float, default=0.40, help="CED speech threshold to trigger ASR")
     parser.add_argument("--disable-asr", action="store_true", help="Skip conditional Qwen3-ASR + ForcedAligner")
@@ -667,6 +735,7 @@ def main(argv: list[str] | None = None) -> int:
         batch_size=batch_size,
         station_filter=args.station,
         require_ext="pair",
+        dry_run=args.dry_run,
     )
     if args.dry_run:
         summary = {
@@ -681,7 +750,7 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(summary, separators=(",", ":")))
         return 0
 
-    ced = ONNXCEDBackend(threshold=args.ced_threshold)
+    ced = ONNXCEDBackend(threshold=args.ced_threshold, revision=args.ced_revision)
     clap2 = OpenClipCLAP2Backend(threshold=args.clap2_threshold)
     asr: QwenASRBackend | None = None if args.disable_asr else Qwen3ASRAlignerBackend()
 
@@ -717,7 +786,7 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 failed += 1
     finally:
-        clear_worker_heartbeat(workspace)
+        clear_worker_heartbeat(workspace, "pass1_audio")
 
     print(
         json.dumps(

@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import re
 import sys
 from pathlib import Path
@@ -59,6 +60,21 @@ from _common import (  # noqa: E402
 )
 
 VALID_SRC_VALUES = frozenset({"v", "a", "i", "v+a", "v+i", "a+i", "v+a+i"})
+
+# Canonical 10-mode screen/UI taxonomy (full parity with src/echosight/distillation.py)
+UI_MODE_TAGS: tuple[str, ...] = (
+    "gameplay",
+    "build_mode",
+    "inventory",
+    "crafting",
+    "menu",
+    "dialogue",
+    "map",
+    "radial_wheel",
+    "loading",
+    "cutscene",
+)
+UI_MODE_SET: frozenset[str] = frozenset(UI_MODE_TAGS)
 
 GEMINI_GRADUATION_RUBRIC: tuple[str, ...] = (
     "audio_visual_conflict",
@@ -116,6 +132,11 @@ def _build_fusion_system_prompt(strict_tags: bool) -> str:
         f"- {tag_rule}\n"
         "- `src` must indicate which modalities corroborated the event using `+`-joined letters from "
         "{v, a, i} in order: one of `v`, `a`, `i`, `v+a`, `v+i`, `a+i`, `v+a+i`.\n"
+        "- `ui_mode` must be one of the 10 canonical screen modes: "
+        + ", ".join(UI_MODE_TAGS)
+        + ".\n"
+        "- `thought` must be 1-2 short first-person agent sentences (<=35 words, Observation -> Intent) "
+        "grounded in visuals/audio at or before `t`.\n"
         "- Set `hero` to true ONLY if the clip satisfies one or more of the provided `hero_criteria`.\n"
         "- Gemini Graduation Rubric (STRICT — target only the top ~10-20% hardest/highest-value clips): "
         "set `graduate_gemini` to true and list matching `graduation_reasons` from ["
@@ -163,8 +184,10 @@ def build_fusion_response_schema(strict_tags: bool = False) -> dict[str, Any]:
                                 "t": {"type": "number"},
                                 "a": action_schema,
                                 "src": {"type": "string", "enum": sorted(VALID_SRC_VALUES)},
+                                "ui_mode": {"type": "string", "enum": list(UI_MODE_TAGS)},
+                                "thought": {"type": "string"},
                             },
-                            "required": ["t", "a", "src"],
+                            "required": ["t", "a", "src", "ui_mode", "thought"],
                             "additionalProperties": False,
                         },
                     },
@@ -352,7 +375,13 @@ def parse_and_validate_fusion_output(
         if strict_tags and action not in canonical_set:
             raise ValueError(f"Action '{action}' is not in the 27 canonical tags (--strict-tags)")
         src = _normalize_src(str(item["src"]))
-        clean_seq.append({"t": t_val, "a": action, "src": src})
+        raw_ui = str(item.get("ui_mode") or "gameplay").strip().lower()
+        ui_mode = raw_ui if raw_ui in UI_MODE_SET else "gameplay"
+        thought = str(item.get("thought") or "").strip()
+        step_entry: dict[str, Any] = {"t": t_val, "a": action, "src": src, "_ui_mode": ui_mode}
+        if thought:
+            step_entry["_thought"] = thought
+        clean_seq.append(step_entry)
 
     clean_seq.sort(key=lambda e: e["t"])
     result: dict[str, Any] = {"clip": clip_id, "hero": hero, "seq": clean_seq}
@@ -360,14 +389,17 @@ def parse_and_validate_fusion_output(
         raw_reasons = parsed.get("graduation_reasons") or []
         valid_rubric = set(GEMINI_GRADUATION_RUBRIC)
         reasons = [str(r) for r in raw_reasons if str(r) in valid_rubric]
-        result["_graduate_gemini"] = bool(parsed.get("graduate_gemini", False)) or bool(reasons)
-        result["_graduation_reasons"] = reasons
+        # Respect explicit `graduate_gemini: false` (P1-6)
+        grad_flag = bool(parsed.get("graduate_gemini", False))
+        result["_graduate_gemini"] = grad_flag
+        result["_graduation_reasons"] = reasons if grad_flag else []
     return result
 
 
 def strip_internal_fields(record: dict[str, Any]) -> dict[str, Any]:
-    """Return the exact Target minified output line.json dict without internal rubric keys."""
-    return {"clip": record["clip"], "hero": bool(record["hero"]), "seq": record["seq"]}
+    """Return the exact Target minified output line.json dict without internal rubric/SFT keys."""
+    clean_seq = [{"t": s["t"], "a": s["a"], "src": s["src"]} for s in record.get("seq", [])]
+    return {"clip": record["clip"], "hero": bool(record["hero"]), "seq": clean_seq}
 
 
 def _merge_jsonl_by_key(existing: list[dict[str, Any]], incoming: list[dict[str, Any]], key: str) -> list[dict[str, Any]]:
@@ -415,15 +447,90 @@ def _load_clip_sidecar(clip: ClipItem | None) -> dict[str, Any]:
         return {}
 
 
+def _resolve_audio_slice_ref(
+    sidecar: dict[str, Any],
+    sample_start: int | None,
+    sample_end: int | None,
+    *,
+    fallback_filename: str = "audio_stereo.wav",
+    sample_rate: int = 96000,
+) -> dict[str, Any]:
+    """Build segment-aware audio_slice metadata matching wav_utils.resolve_slice_ref (P1-7)."""
+    segments = sidecar.get("audio_segments")
+    if (
+        isinstance(segments, list)
+        and segments
+        and sample_start is not None
+        and sample_end is not None
+    ):
+        s_lo = int(sample_start)
+        s_hi = int(sample_end)
+        matching: list[dict[str, Any]] = []
+        for seg in segments:
+            if not isinstance(seg, dict) or not seg.get("file"):
+                continue
+            seg_start = int(seg.get("start_frame", 0))
+            seg_end = int(seg.get("end_frame", seg_start + int(seg.get("num_frames", 0))))
+            lo = max(s_lo, seg_start)
+            hi = min(s_hi, seg_end)
+            if hi > lo:
+                matching.append(
+                    {
+                        "path": str(seg["file"]),
+                        "sample_start": lo - seg_start,
+                        "sample_end": hi - seg_start,
+                        "global_sample_start": lo,
+                        "global_sample_end": hi,
+                    }
+                )
+        if matching:
+            primary = matching[0]
+            ref: dict[str, Any] = {
+                "type": "audio_slice",
+                "path": primary["path"],
+                "sample_start": s_lo,
+                "sample_end": s_hi,
+                "segment_sample_start": primary["sample_start"],
+                "segment_sample_end": primary["sample_end"],
+                "sample_rate": sample_rate,
+            }
+            if len(matching) > 1:
+                ref["segments"] = matching
+            return ref
+
+    return {
+        "type": "audio_slice",
+        "path": fallback_filename,
+        "sample_start": sample_start,
+        "sample_end": sample_end,
+        "sample_rate": sample_rate,
+    }
+
+
+def _synthesize_first_person_thought(event_type: str, modalities: str, ui_mode: str) -> str:
+    """Fallback first-person Observation -> Intent thought when a legacy response omits `thought`."""
+    readable = event_type.replace("_", " ")
+    cues: list[str] = []
+    mod_set = set(modalities.split("+"))
+    if "v" in mod_set:
+        cues.append("visual cues")
+    if "a" in mod_set:
+        cues.append("audio cues")
+    cue_str = " and ".join(cues) if cues else "the current state"
+    mode_hint = f" in {ui_mode.replace('_', ' ')}" if ui_mode != "gameplay" else ""
+    return f"Based on {cue_str}{mode_hint}, I need to execute {readable} now."
+
+
 def export_gemma4_sft_rows(
     fused_records: list[dict[str, Any]],
     clips_by_id: dict[str, ClipItem],
     *,
     teacher_model: str = PASS2_DEFAULT_MODEL,
 ) -> list[dict[str, Any]]:
-    """Export Gemma 4 SFT rows aligned to `train_gemma4.jsonl` schema (P0-6).
+    """Export Gemma 4 SFT rows at full schema parity with `train_gemma4.jsonl` (P1-7).
 
-    - Uses 4-frame `frames_720p/{w-3..w}.jpg` image refs + `audio_slice` offsets.
+    - Resolves 4-frame image refs from recorded `frame_rel` (or `frames/{i:06d}.jpg`) + segment-aware `audio_slice`.
+    - Emits validated 10-mode `ui_mode` enum and natural-language first-person `thought`.
     - Strictly skips `stale_dxgi`, `redacted`, and unmatched rows (never emits empty actions).
     - Enforces causal alignment (`t_val <= inp_t <= t_val + 0.25`).
     """
@@ -441,6 +548,13 @@ def export_gemma4_sft_rows(
         input_records: list[dict[str, Any]] = []
         if clip and clip.input_jsonl_path and clip.input_jsonl_path.exists():
             input_records, _ = read_jsonl(clip.input_jsonl_path)
+
+        frame_rel_by_win: dict[int, str] = {}
+        for inp in input_records:
+            wi = inp.get("window_idx")
+            fr = str(inp.get("frame_rel") or "").strip()
+            if wi is not None and fr:
+                frame_rel_by_win[int(wi)] = fr.replace("\\", "/")
 
         for step in rec.get("seq", []):
             t_val = float(step["t"])
@@ -465,20 +579,30 @@ def export_gemma4_sft_rows(
             if w_idx is not None:
                 w_int = int(w_idx)
                 history_indices = [max(0, w_int - k) for k in (3, 2, 1, 0)]
-                image_refs = [{"type": "image", "path": f"frames_720p/{i:06d}.jpg"} for i in history_indices]
+                image_refs = [
+                    {
+                        "type": "image",
+                        "path": frame_rel_by_win.get(i) or f"frames/{i:06d}.jpg",
+                    }
+                    for i in history_indices
+                ]
             else:
                 image_refs = []
 
-            audio_ref = {
-                "type": "audio_slice",
-                "path": audio_filename,
-                "sample_start": matched_inp.get("audio_sample_start"),
-                "sample_end": matched_inp.get("audio_sample_end"),
-                "sample_rate": audio_sample_rate,
-            }
+            audio_ref = _resolve_audio_slice_ref(
+                sidecar,
+                matched_inp.get("audio_sample_start"),
+                matched_inp.get("audio_sample_end"),
+                fallback_filename=audio_filename,
+                sample_rate=audio_sample_rate,
+            )
             event_type = str(step["a"])
             modalities = str(step["src"])
-            thought = f"{event_type} ({modalities})"
+            raw_ui = str(step.get("_ui_mode") or "gameplay").strip().lower()
+            ui_mode = raw_ui if raw_ui in UI_MODE_SET else "gameplay"
+            thought = str(step.get("_thought") or "").strip() or _synthesize_first_person_thought(
+                event_type, modalities, ui_mode
+            )
             verbatim_token = str(matched_inp["action_token"])
 
             sft_rows.append(
@@ -490,7 +614,7 @@ def export_gemma4_sft_rows(
                         "window_idx": w_idx,
                         "chunk_id": clip_id,
                         "session_dir": session_dir,
-                        "ui_mode": "unknown",
+                        "ui_mode": ui_mode,
                         "event_type": event_type,
                         "event_category": _event_category(event_type),
                         "audio_cue": "a" in modalities.split("+"),
@@ -510,12 +634,14 @@ def export_gemma4_sft_rows(
 
 
 def _deduplicate_sft_rows(existing: list[dict[str, Any]], incoming: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    merged: dict[tuple[str, str], dict[str, Any]] = {}
+    merged: dict[tuple[str, str, str, str], dict[str, Any]] = {}
     for idx, row in enumerate(existing + incoming):
         meta = row.get("meta") if isinstance(row.get("meta"), dict) else {}
         scope = str(meta.get("session_dir") or meta.get("chunk_id") or f"row_{idx}")
         win = str(meta.get("window_idx") if meta.get("window_idx") is not None else meta.get("t_start", idx))
-        merged[(scope, win)] = row
+        t_key = str(meta.get("t_start", ""))
+        ev_key = str(meta.get("event_type", ""))
+        merged[(scope, win, t_key, ev_key)] = row
     return list(merged.values())
 
 
@@ -540,13 +666,26 @@ def _call_fusion_with_fallback(
     except NonRetryableAPIError as exc:
         if exc.status_code != 400:
             raise
-        return client.chat_completions(
-            model=model,
-            messages=messages,
-            temperature=0.1,
-            max_tokens=max_tokens,
-            response_format={"type": "json_object"},
-        )
+        # First HTTP 400 fallback: relax strict json_schema while PRESERVING enable_thinking=False (P1-3)
+        try:
+            return client.chat_completions(
+                model=model,
+                messages=messages,
+                temperature=0.1,
+                max_tokens=max_tokens,
+                response_format={"type": "json_object"},
+                extra_body=extra_body,
+            )
+        except NonRetryableAPIError as exc2:
+            if exc2.status_code != 400:
+                raise
+            return client.chat_completions(
+                model=model,
+                messages=messages,
+                temperature=0.1,
+                max_tokens=max_tokens,
+                response_format={"type": "json_object"},
+            )
 
 
 def fuse_clip(
@@ -617,6 +756,7 @@ def run_pass2_batch(
     skip_model_check: bool = False,
     require_loaded: bool = False,
     auto_graduate_heroes: bool = True,
+    max_graduation_ratio: float = 0.20,
     stop_at: str | None = None,
     max_minutes: float | None = None,
 ) -> dict[str, Any]:
@@ -646,7 +786,7 @@ def run_pass2_batch(
 
     hero_criteria = manifest.get("hero_criteria", DEFAULT_HERO_CRITERIA)
     active = load_active_batch(workspace)
-    clips = discover_clips(workspace, station_filter=station_filter, require_ext=".mp4")
+    clips = discover_clips(workspace, station_filter=station_filter, require_ext="pair")
     if active is not None:
         locked = {str(cid) for cid in active.get("clip_ids", [])}
         clips = [c for c in clips if c.clip_id in locked]
@@ -684,13 +824,13 @@ def run_pass2_batch(
             else:
                 failed_clips.append(clip.clip_id)
     finally:
-        clear_worker_heartbeat(workspace)
+        clear_worker_heartbeat(workspace, "pass2_fusion")
 
     clean_new = [strip_internal_fields(r) for r in fused_raw]
 
     out_name = "prefix_action.jsonl" if not station_filter or station_filter == "all" else f"{station_filter}_prefix_action.jsonl"
     out_jsonl = dirs["pass2_final"] / out_name
-    existing_out, _ = read_jsonl(out_jsonl)
+    existing_out, bad_existing_out = read_jsonl(out_jsonl)
     all_out = _merge_jsonl_by_key(existing_out, clean_new, "clip")
     atomic_write_jsonl(out_jsonl, all_out)
 
@@ -699,13 +839,18 @@ def run_pass2_batch(
     hero_list = [rec["clip"] for rec in all_out if rec.get("hero")]
     atomic_write_text(hero_txt, ("\n".join(hero_list) + "\n") if hero_list else "")
 
-    # Write Gemini Graduation Rubric queue with workspace-relative paths + sidecar provenance (P2-7)
-    grad_new: list[dict[str, Any]] = []
+    # Write Gemini Graduation Rubric queue with workspace-relative paths, sidecar provenance, and ratio cap (P1-6)
+    grad_candidates: list[tuple[tuple[int, int, int, int], dict[str, Any]]] = []
     for rec in fused_raw:
-        flagged = bool(rec.get("_graduate_gemini", False)) or (auto_graduate_heroes and bool(rec.get("hero", False)))
+        explicit_grad = bool(rec.get("_graduate_gemini", False))
+        hero_flag = bool(rec.get("hero", False))
+        # Respect explicit `graduate_gemini: false` when present unless auto_graduate_heroes is True
+        # and the model didn't explicitly reject graduation
+        explicitly_rejected = "_graduate_gemini" in rec and not explicit_grad
+        flagged = explicit_grad or (auto_graduate_heroes and hero_flag and not explicitly_rejected)
         if flagged:
             reasons = list(rec.get("_graduation_reasons") or [])
-            if not reasons and rec.get("hero"):
+            if not reasons and hero_flag:
                 reasons = ["hero_clip"]
             clip_obj = clips_by_id.get(rec["clip"])
             sidecar = _load_clip_sidecar(clip_obj)
@@ -715,31 +860,43 @@ def run_pass2_batch(
                     rel_mp4 = str(clip_obj.mp4_path.resolve().relative_to(workspace.resolve())).replace("\\", "/")
                 except ValueError:
                     rel_mp4 = clip_obj.mp4_path.name
-            grad_new.append(
-                {
-                    "clip_id": rec["clip"],
-                    "game": clip_obj.game if clip_obj else "unknown",
-                    "batch_id": batch_id,
-                    "hero": bool(rec.get("hero", False)),
-                    "reasons": reasons,
-                    "seq_len": len(rec.get("seq", [])),
-                    "rel_mp4_path": rel_mp4,
-                    "session_dir": sidecar.get("session_dir"),
-                    "window_idx_start": sidecar.get("window_idx_start"),
-                    "window_idx_end": sidecar.get("window_idx_end"),
-                    "timestamp": utc_now_iso(),
-                }
+            priority = (int(explicit_grad), len(reasons), int(hero_flag), len(rec.get("seq", [])))
+            grad_candidates.append(
+                (
+                    priority,
+                    {
+                        "clip_id": rec["clip"],
+                        "game": clip_obj.game if clip_obj else "unknown",
+                        "batch_id": batch_id,
+                        "hero": hero_flag,
+                        "reasons": reasons,
+                        "seq_len": len(rec.get("seq", [])),
+                        "rel_mp4_path": rel_mp4,
+                        "session_dir": sidecar.get("session_dir"),
+                        "window_idx_start": sidecar.get("window_idx_start"),
+                        "window_idx_end": sidecar.get("window_idx_end"),
+                        "timestamp": utc_now_iso(),
+                    },
+                )
             )
+    grad_candidates.sort(key=lambda item: item[0], reverse=True)
+    if grad_candidates and 0.0 < max_graduation_ratio < 1.0 and len(fused_raw) > 0:
+        cap = max(1, int(math.ceil(len(fused_raw) * max_graduation_ratio)))
+        grad_new = [entry for _, entry in grad_candidates[:cap]]
+    else:
+        grad_new = [entry for _, entry in grad_candidates]
+
     grad_jsonl = dirs["pass2_final"] / "gemini_graduation.jsonl"
-    existing_grad, _ = read_jsonl(grad_jsonl)
+    existing_grad, bad_existing_grad = read_jsonl(grad_jsonl)
     all_grad = _merge_jsonl_by_key(existing_grad, grad_new, "clip_id")
     atomic_write_jsonl(grad_jsonl, all_grad)
 
     gemma4_path: Path | None = None
+    bad_existing_sft = 0
     if export_gemma4:
-        sft_rows = export_gemma4_sft_rows(clean_new, clips_by_id, teacher_model=resolved_model)
+        sft_rows = export_gemma4_sft_rows(fused_raw, clips_by_id, teacher_model=resolved_model)
         gemma4_path = dirs["pass2_final"] / "train_gemma4_local.jsonl"
-        existing_sft, _ = read_jsonl(gemma4_path)
+        existing_sft, bad_existing_sft = read_jsonl(gemma4_path)
         atomic_write_jsonl(gemma4_path, _deduplicate_sft_rows(existing_sft, sft_rows))
 
     # Record completed clips and only close active_batch if EVERY locked clip is completed (P1-6)
@@ -766,6 +923,11 @@ def run_pass2_batch(
         "total_clips_fused": len(verified_records),
         "failed_clip_ids": failed_clips,
         "malformed_line_count": malformed_count,
+        "discarded_malformed_existing": {
+            "prefix_action": bad_existing_out,
+            "gemini_graduation": bad_existing_grad,
+            "train_gemma4_local": bad_existing_sft,
+        },
         "hero_clips_count": len(hero_list),
         "hero_clips_file": str(hero_txt),
         "gemini_graduated_count": len(all_grad),
@@ -806,6 +968,12 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Fail if model is not already loaded (disables Unsloth Studio on-demand auto-load)",
     )
+    parser.add_argument(
+        "--max-graduation-ratio",
+        type=float,
+        default=0.20,
+        help="Max fraction of batch clips graduated to Gemini (default: 0.20; 0 or >=1 disables cap)",
+    )
     parser.add_argument("--stop-at", default=None, help="Clean Cron stop time in 24h HH:MM (e.g. 06:30)")
     parser.add_argument("--max-minutes", type=float, default=None, help="Max runtime minutes before clean pause")
     return parser
@@ -825,6 +993,7 @@ def main(argv: list[str] | None = None) -> int:
         skip_gate=args.skip_gate,
         skip_model_check=args.skip_model_check,
         require_loaded=args.require_loaded,
+        max_graduation_ratio=args.max_graduation_ratio,
         stop_at=args.stop_at,
         max_minutes=args.max_minutes,
     )

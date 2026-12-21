@@ -55,7 +55,15 @@ class ReplayTab(ctk.CTkFrame):
         r1.pack(fill="x", pady=(0, 12))
         ctk.CTkLabel(r1, text="Session Folder:", font=ctk.CTkFont(weight="bold")).pack(side="left", padx=(0, 8))
         ctk.CTkEntry(r1, textvariable=self.session_var).pack(side="left", fill="x", expand=True, padx=(0, 8))
-        ctk.CTkButton(r1, text="Browse", width=90, command=self._browse_session).pack(side="right")
+        self.btn_browse = ctk.CTkButton(
+            r1,
+            text="Browse",
+            width=90,
+            fg_color=t.bg_btn_secondary,
+            hover_color=t.bg_btn_secondary_hover,
+            command=self._browse_session,
+        )
+        self.btn_browse.pack(side="right")
 
         r2 = ctk.CTkFrame(pad, fg_color="transparent")
         r2.pack(fill="x", pady=(0, 14))
@@ -89,8 +97,12 @@ class ReplayTab(ctk.CTkFrame):
         self.btn_stop = ctk.CTkButton(
             self.bar,
             text="■  Stop / Release Keys (F10)",
-            fg_color=t.danger,
+            fg_color=t.danger_idle_bg,
             hover_color="#dc2626",
+            text_color="#ffffff",
+            text_color_disabled=t.danger_idle_text,
+            border_width=1,
+            border_color=t.danger_idle_border,
             height=38,
             state="disabled",
             command=self._stop_replay,
@@ -105,8 +117,14 @@ class ReplayTab(ctk.CTkFrame):
     def apply_theme(self, t: ThemePalette) -> None:
         self.card.configure(fg_color=t.bg_card, border_color=t.border_card)
         self.bar.configure(fg_color=t.bg_well, border_color=t.border_subtle)
+        self.btn_browse.configure(fg_color=t.bg_btn_secondary, hover_color=t.bg_btn_secondary_hover)
         self.btn_start.configure(fg_color=t.accent, hover_color=t.accent_hover, text_color=t.accent_text)
-        self.btn_stop.configure(fg_color=t.danger)
+        if self.ctx.replayer.is_running:
+            self.btn_stop.configure(fg_color=t.danger, border_color=t.danger, text_color_disabled=t.danger_idle_text)
+        else:
+            self.btn_stop.configure(
+                fg_color=t.danger_idle_bg, border_color=t.danger_idle_border, text_color_disabled=t.danger_idle_text
+            )
         self.status_lbl.configure(text_color=t.text_muted)
 
     def set_session(self, session_dir: Path) -> None:
@@ -152,20 +170,22 @@ class ReplayTab(ctk.CTkFrame):
             dry_run=bool(self.dry_run_var.get()),
         )
         if ok:
+            t = self.ctx.theme
             self.btn_start.configure(state="disabled")
-            self.btn_stop.configure(state="normal")
+            self.btn_stop.configure(state="normal", fg_color=t.danger, border_color=t.danger)
 
     def _stop_replay(self) -> None:
         self.ctx.replayer.stop()
 
     def update_telemetry(self, snap: TelemetrySnapshot) -> None:
+        t = self.ctx.theme
         if snap.state == "REPLAYING":
             self.btn_start.configure(state="disabled")
-            self.btn_stop.configure(state="normal")
+            self.btn_stop.configure(state="normal", fg_color=t.danger, border_color=t.danger)
             self.status_lbl.configure(
                 text=f"{snap.health_note}  •  elapsed {snap.elapsed_s:.1f}s  •  drift {snap.clock_drift_ms:+.2f}ms"
             )
         elif snap.state == "IDLE":
             self.btn_start.configure(state="normal")
-            self.btn_stop.configure(state="disabled")
+            self.btn_stop.configure(state="disabled", fg_color=t.danger_idle_bg, border_color=t.danger_idle_border)
             self.status_lbl.configure(text="Idle")

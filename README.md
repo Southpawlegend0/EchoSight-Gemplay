@@ -44,17 +44,17 @@ Large-scale game-agent research (such as ByteDance Seed's Lumine recipe) relies 
 | :---: | :---: |
 | ![1. Recorder](assets/screenshots/tab1_recorder.png) | ![2. Replay](assets/screenshots/tab2_replay.png) |
 
-| 3. Teacher Distillation (Gemini Batch / Local OpenAI) | 4. Dataset Formatter (Control &amp; Distill Merge) |
+| 3a. Teacher Distillation (Single Session) | 3b. Local Teacher Hopper (30s Docker) |
 | :---: | :---: |
-| ![3. Distill](assets/screenshots/tab3_distill.png) | ![4. Dataset Formatter](assets/screenshots/tab4_formatter.png) |
+| ![3a. Distill Single Session](assets/screenshots/tab3_distill.png) | ![3b. Distill Local Hopper](assets/screenshots/tab3_distill_hopper.png) |
 
-| 5. GemPlay (Live Agent / API) | 6. Environment Health Dashboard |
+| 4. Dataset Formatter (Control &amp; Distill Merge) | 5. GemPlay (Live Agent / API) |
 | :---: | :---: |
-| ![5. GemPlay](assets/screenshots/tab5_gemplay.png) | ![6. Health](assets/screenshots/tab6_health.png) |
+| ![4. Dataset Formatter](assets/screenshots/tab4_formatter.png) | ![5. GemPlay](assets/screenshots/tab5_gemplay.png) |
 
-| 7. Settings, Overlay &amp; Safety Guard |
-| :---: |
-| ![7. Settings &amp; Safety Guard](assets/screenshots/tab7_settings.png) |
+| 6. Environment Health Dashboard | 7. Settings, Overlay &amp; Safety Guard |
+| :---: | :---: |
+| ![6. Health](assets/screenshots/tab6_health.png) | ![7. Settings &amp; Safety Guard](assets/screenshots/tab7_settings.png) |
 
 ---
 
@@ -165,27 +165,27 @@ EchoSight includes a built-in, **pure Windows user-mode** safety net (enabled by
 
 ```mermaid
 flowchart TB
-    ORCH["Gemma 4 12B Orchestrator\nHermes Agent · Display GPU · c=64k\nDispatches Pass 1/2, enforces gates & Cron windows"]
+    ORCH["Gemma 4 12B Orchestrator<br/>Hermes Agent · Display GPU · c=8192 (~6k auto-compact)<br/>Dispatches Pass 1/2, enforces gates & Cron windows"]
 
-    HUB["EchoSight.exe\nTab 3: Send to Local Hopper\nSafety Guard + Alt-Tab Redaction"]
-    HOPPER["Read-Only Hopper (:ro)\nqueue/raw/station_XX/\n.mp4 + .wav + .input.jsonl + .meta.json"]
+    HUB["EchoSight.exe<br/>Tab 3: Local Hopper Workflow<br/>Safety Guard + Alt-Tab Redaction"]
+    HOPPER["Read-Only Hopper (:ro)<br/>queue/raw/station_XX/<br/>.mp4 + .wav + .input.jsonl + .meta.json"]
 
     subgraph AUDIO["Pass 1 — CPU Audio Team (3 Stacked · Zero GPU Contention)"]
         direction TB
-        CED["1. CED (mispeech/ced-base ONNX)\n16 kHz AudioSet SFX + Speech Gate"]
-        CLAP["2. CLAP2 (laion/clap2-medium-audioxl-s1B)\nZero-Shot Custom Game Cues"]
-        ASR["3. Qwen3-ASR 1.7B + ForcedAligner-0.6B\nConditional Word-Timestamped Dialogue"]
+        CED["1. CED (mispeech/ced-base ONNX)<br/>16 kHz AudioSet SFX + Speech Gate"]
+        CLAP["2. CLAP2 (laion/clap2-medium-audioxl-s1B)<br/>Zero-Shot Custom Game Cues"]
+        ASR["3. Qwen3-ASR 1.7B + ForcedAligner-0.6B<br/>Conditional Word-Timestamped Dialogue"]
         CED --> CLAP --> ASR
     end
 
-    GLIMMER["Pass 1 — Vision (Compute GPU)\nMeta Muse Glimmer 1.5 (30B)\nUD-Q4_K_XL + BF16 mmproj · 1 Hz Sliding Windows"]
+    GLIMMER["Pass 1 — Vision (Compute GPU)<br/>Meta Muse Glimmer 1.5 (30B)<br/>UD-Q4_K_XL + BF16 mmproj · 1 Hz Overlapping 4-Frame Windows"]
 
-    GATE{{"Deterministic Gate\nreceipts/pass1_done.json\n(1 GPU Swap / Batch)"}}
+    GATE{{"Deterministic Gate<br/>receipts/pass1_done.json<br/>(1 GPU Swap / Batch)"}}
 
-    QWEN["Pass 2 — Fusion & Rubric Review (Compute GPU)\nQwen4-35B-A3B (UD-Q4_K_M · mtp+ngram)\nFuses Visual + Audio + Causal 30 Hz Inputs"]
+    QWEN["Pass 2 — Fusion & Rubric Review (Compute GPU)<br/>Qwen4-35B-A3B (UD-Q4_K_XL · mtp+ngram)<br/>Fuses Visual + Audio + Causal 30 Hz Inputs"]
 
-    OUT_LOCAL["Local Training Shards (80–90%)\nprefix_action.jsonl\ntrain_gemma4_local.jsonl"]
-    OUT_GEM["Gemini Graduation Queue (Top 10–20%)\ngemini_graduation.jsonl\nAmbiguous / Hero / Conflict Clips"]
+    OUT_LOCAL["Local Training Shards (80–90%)<br/>prefix_action.jsonl<br/>train_gemma4_local.jsonl"]
+    OUT_GEM["Gemini Graduation Queue (Top 10–20% Cap)<br/>gemini_graduation.jsonl<br/>Ambiguous / Hero / Conflict Clips"]
 
     HUB -->|"30s CFR Chunks"| HOPPER
     ORCH -.->|"Locks N-Clip Batch"| AUDIO
@@ -231,7 +231,8 @@ flowchart TB
 │   └── pass2_final/                      # (:rw) prefix_action.jsonl, train_gemma4_local.jsonl,
 │                                         #       hero_clips.txt, gemini_graduation.jsonl
 └── receipts/                             # (:rw) active_batch.json, completed_clips.jsonl,
-                                          #       pass1_done.json, pass2_done.json, errors.jsonl
+                                          #       pass1_done.json, pass2_done.json, errors.jsonl,
+                                          #       .batch.lock, worker.<stage>.heartbeat
 ```
 
 ### Schema Flow (Pass 1 &rarr; Pass 2 Output)
@@ -239,7 +240,7 @@ flowchart TB
 - **Pass 1 Audio (`.audio.jsonl`):** `{"clip_id":"...","t_start":3.2,"t_end":3.5,"src":["ced","clap2"],"sfx":"gunshot","p":0.91,"dialogue":null}`
 - **Pass 1 Vision (`.visual.jsonl`):** `{"clip_id":"...","game":"palworld","duration_s":30.0,"t":3.2,"visual":"crosshair on target; muzzle flash","hud":"HP 851/851; Pal Sphere 51"}`
 - **Pass 2 Minified Sequence (`prefix_action.jsonl`):** `{"clip":"...","hero":false,"seq":[{"t":3.2,"a":"combat_fire_hit","src":"v+a+i"}]}`
-- **Pass 2 Gemma 4 SFT (`train_gemma4_local.jsonl`):** 4-frame `frames_720p/{w-3..w}.jpg` + causal `audio_slice` + `<|channel>thought\n...\n<channel|><|action_start|>...<|action_end|>`
+- **Pass 2 Gemma 4 SFT (`train_gemma4_local.jsonl`):** 4-frame recorded `frame_rel` refs + segment-aware `audio_slice` + validated 10-mode `ui_mode` + first-person `<|channel>thought\n...\n<channel|><|action_start|>...<|action_end|>`
 
 ---
 
