@@ -1,0 +1,54 @@
+# Hardened Docker Compose for EchoSight Local Distillation Pipeline
+#
+# Dataset Protection:
+#   - queue/raw, config, scripts, and soul.md are mounted READ-ONLY (:ro).
+#   - Even if an unattended agent attempts to modify or delete raw clips,
+#     the Linux kernel rejects it with "Read-only file system".
+#   - Only pass1_audio, pass1_visual, pass2_final, and receipts are writable.
+#
+# Usage (from C:\EchoSight):
+#   $env:UNSLOTH_API_KEY = "sk-unsloth-..."
+#   docker compose build
+#   docker compose up -d
+#   docker compose exec echosight-worker python /workspace/scripts/audio_worker.py --device cpu
+#   docker compose exec echosight-worker python /workspace/scripts/run_pass1_vision.py --model muse-glimmer-1.5 --write-receipt
+#   # (Swap R9700 in Unsloth Studio from muse-glimmer-1.5 -> qwen4-35b-a3b)
+#   docker compose exec echosight-worker python /workspace/scripts/run_pass2_fusion.py --model qwen4-35b-a3b
+
+services:
+  echosight-worker:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: echosight-worker
+    restart: unless-stopped
+    environment:
+      - ECHOSIGHT_WORKSPACE=/workspace
+      - UNSLOTH_API_BASE=${UNSLOTH_API_BASE:-http://host.docker.internal:8888/v1}
+      - UNSLOTH_API_KEY=${UNSLOTH_API_KEY:-}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 24g
+    cpus: 8
+    pids_limit: 256
+    volumes:
+      # --- READ-ONLY (:ro) — protected against accidental deletion/edits ---
+      - ./queue/raw:/workspace/queue/raw:ro
+      - ./config:/workspace/config:ro
+      - ./scripts:/workspace/scripts:ro
+      - ./soul.md:/workspace/soul.md:ro
+      # --- READ-WRITE (:rw) — pipeline outputs & receipts only ---
+      - ./queue/pass1_audio:/workspace/queue/pass1_audio:rw
+      - ./queue/pass1_visual:/workspace/queue/pass1_visual:rw
+      - ./queue/pass2_final:/workspace/queue/pass2_final:rw
+      - ./receipts:/workspace/receipts:rw
+      # --- Persistent HuggingFace model cache (CED, CLAP2, Qwen3-ASR) ---
+      - hf_cache:/home/echosight/.cache/huggingface
+
+volumes:
+  hf_cache:
+    name: echosight_hf_cache

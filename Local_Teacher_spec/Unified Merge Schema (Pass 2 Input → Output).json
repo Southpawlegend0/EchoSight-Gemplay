@@ -1,0 +1,14 @@
+{
+  "clip_id": "palworld_001",
+  "game": "Palworld",
+  "duration_s": 10.0,
+  "events": [
+    {
+      "t": 3.20,
+      "visual": "crosshair on enemy pal; muzzle flash",
+      "audio": ["sfx=gunshot (0.91)", "sfx=hit_confirm_chime (0.79)"],
+      "input": ["mouse_left:down", "dx:+14,dy:-3"]
+    }
+  ],
+  "hero_criteria": ["failure_or_recovery", "audio_visual_conflict", "dense_combat_chain"]
+}

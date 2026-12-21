@@ -388,6 +388,9 @@ class HubSettings:
     distill_local_api_key: str = ""
     distill_model: str = "gemini-3.8-flash"
     distill_local_auto_collect: bool = True
+    local_hopper_root: str = ""
+    local_hopper_batch_size: int = 10
+    local_hopper_stop_at: str = ""
 
     def add_game_preset(self, name: str) -> str:
         """Add a custom game tag to game_presets (case-insensitive dedup) and set as last_game."""
@@ -515,6 +518,8 @@ def _clamp_settings(settings: HubSettings) -> HubSettings:
         "gemini_api_key",
         "distill_local_api_key",
         "distill_model",
+        "local_hopper_root",
+        "local_hopper_stop_at",
     ):
         val = getattr(settings, str_attr)
         if not isinstance(val, str):
@@ -531,6 +536,9 @@ def _clamp_settings(settings: HubSettings) -> HubSettings:
         settings.overlay_opacity = defaults.overlay_opacity
     settings.device_idx = _coerce_bounded_int(settings.device_idx, 0, 0, 16)
     settings.monitor_idx = _coerce_bounded_int(settings.monitor_idx, 0, 0, 16)
+    settings.local_hopper_batch_size = _coerce_bounded_int(
+        settings.local_hopper_batch_size, defaults.local_hopper_batch_size, 0, 500
+    )
     settings.overlay_custom_x = _coerce_optional_int(settings.overlay_custom_x)
     settings.overlay_custom_y = _coerce_optional_int(settings.overlay_custom_y)
     if settings.overlay_position not in ("top-left", "top-right", "bottom-left", "bottom-right", "custom"):

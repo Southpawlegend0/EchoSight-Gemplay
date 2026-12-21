@@ -106,12 +106,18 @@ class DistillTab(ctk.CTkFrame):
         self.downscale_var = tk.BooleanVar(value=True)
         self.cleanup_var = tk.BooleanVar(value=False)
         self.retry_only_var = tk.BooleanVar(value=False)
+        self.hopper_root_var = tk.StringVar(value=s.local_hopper_root or "")
+        self.hopper_batch_size_var = tk.StringVar(
+            value=str(max(0, int(getattr(s, "local_hopper_batch_size", 10) if getattr(s, "local_hopper_batch_size", 10) is not None else 10)))
+        )
+        self.hopper_stop_at_var = tk.StringVar(value=str(getattr(s, "local_hopper_stop_at", "") or ""))
 
         self._build_ui()
         self._apply_backend_mode_ui()
         self._refresh_env_pills()
         self._scan_sessions()
         self._refresh_work_status()
+        self._refresh_hopper_status()
 
     def _build_ui(self) -> None:
         t = self.ctx.theme
@@ -218,6 +224,21 @@ class DistillTab(ctk.CTkFrame):
             command=self._open_work_dir,
         )
         self.btn_open_work.pack(side="right", padx=(0, 8), pady=8)
+
+        self.btn_send_hopper = ctk.CTkButton(
+            self.btn_bar,
+            text="Send to Local Hopper",
+            width=144,
+            height=34,
+            fg_color="#0f3d2e",
+            hover_color="#14533e",
+            text_color="#34d399",
+            border_width=1,
+            border_color="#1f6f54",
+            font=ctk.CTkFont(size=12, weight="bold"),
+            command=self._start_send_to_hopper,
+        )
+        self.btn_send_hopper.pack(side="right", padx=(0, 6), pady=8)
 
         self.btn_send_fmt = ctk.CTkButton(
             self.btn_bar,
@@ -533,6 +554,101 @@ class DistillTab(ctk.CTkFrame):
         self.inspector_box.pack(fill="both", expand=True)
         self.inspector_box.configure(state="disabled")
 
+        # Card 4: Optional Local Teacher Hopper & Batch Manager (general-purpose, user-configurable)
+        self.hopper_card = ctk.CTkFrame(
+            self.scroll, corner_radius=10, fg_color=t.bg_card, border_width=1, border_color=t.border_card
+        )
+        self.hopper_card.pack(fill="x", pady=(10, 0))
+        hpad = ctk.CTkFrame(self.hopper_card, fg_color="transparent")
+        hpad.pack(fill="x", padx=14, pady=10)
+
+        h_top = ctk.CTkFrame(hpad, fg_color="transparent")
+        h_top.pack(fill="x", pady=(0, 6))
+        ctk.CTkLabel(
+            h_top,
+            text="Local Teacher Hopper & Batch Manager (Optional)",
+            font=ctk.CTkFont(size=13, weight="bold"),
+        ).pack(side="left")
+        self.hopper_status_lbl = ctk.CTkLabel(
+            h_top,
+            text="Not configured (set Hopper Folder to enable)",
+            text_color=t.text_muted,
+            font=ctk.CTkFont(family="Consolas", size=11),
+        )
+        self.hopper_status_lbl.pack(side="right")
+
+        h_row1 = ctk.CTkFrame(hpad, fg_color="transparent")
+        h_row1.pack(fill="x", pady=(0, 6))
+        ctk.CTkLabel(h_row1, text="Hopper Root:", width=88, anchor="w", font=ctk.CTkFont(size=12)).pack(side="left")
+        self.hopper_root_entry = ctk.CTkEntry(
+            h_row1, textvariable=self.hopper_root_var, placeholder_text="e.g. C:\\EchoSight (any local teacher folder)"
+        )
+        self.hopper_root_entry.pack(side="left", fill="x", expand=True, padx=(0, 6))
+        self.btn_browse_hopper = ctk.CTkButton(
+            h_row1,
+            text="Browse",
+            width=72,
+            height=28,
+            fg_color=t.bg_btn_secondary,
+            hover_color=t.bg_btn_secondary_hover,
+            command=self._browse_hopper_root,
+        )
+        self.btn_browse_hopper.pack(side="left")
+
+        h_row2 = ctk.CTkFrame(hpad, fg_color="transparent")
+        h_row2.pack(fill="x")
+        ctk.CTkLabel(h_row2, text="Batch Size:", width=76, anchor="w", font=ctk.CTkFont(size=12)).pack(side="left")
+        self.hopper_batch_entry = ctk.CTkEntry(h_row2, textvariable=self.hopper_batch_size_var, width=56)
+        self.hopper_batch_entry.pack(side="left", padx=(0, 12))
+        ctk.CTkLabel(h_row2, text="Stop Window (HH:MM):", anchor="w", font=ctk.CTkFont(size=12)).pack(
+            side="left", padx=(0, 6)
+        )
+        self.hopper_stop_entry = ctk.CTkEntry(
+            h_row2, textvariable=self.hopper_stop_at_var, width=68, placeholder_text="06:30"
+        )
+        self.hopper_stop_entry.pack(side="left", padx=(0, 12))
+
+        self.btn_save_hopper = ctk.CTkButton(
+            h_row2,
+            text="Save Prefs",
+            width=84,
+            height=28,
+            fg_color=t.bg_btn_secondary,
+            hover_color=t.bg_btn_secondary_hover,
+            command=self._save_hopper_prefs,
+        )
+        self.btn_save_hopper.pack(side="left", padx=(0, 6))
+        self.btn_refresh_hopper = ctk.CTkButton(
+            h_row2,
+            text="Refresh",
+            width=72,
+            height=28,
+            fg_color=t.bg_btn_secondary,
+            hover_color=t.bg_btn_secondary_hover,
+            command=self._refresh_hopper_status,
+        )
+        self.btn_refresh_hopper.pack(side="left", padx=(0, 6))
+        self.btn_open_grad = ctk.CTkButton(
+            h_row2,
+            text="Graduated Clips",
+            width=114,
+            height=28,
+            fg_color=t.bg_btn_secondary,
+            hover_color=t.bg_btn_secondary_hover,
+            command=self._open_graduated_file,
+        )
+        self.btn_open_grad.pack(side="left", padx=(0, 6))
+        self.btn_reset_batch = ctk.CTkButton(
+            h_row2,
+            text="Unlock Batch",
+            width=98,
+            height=28,
+            fg_color=t.bg_btn_secondary,
+            hover_color=t.bg_btn_secondary_hover,
+            command=self._reset_hopper_batch,
+        )
+        self.btn_reset_batch.pack(side="left")
+
     def _make_pill(self, parent: ctk.CTkBaseClass, label: str) -> ctk.CTkLabel:
         t = self.ctx.theme
         lbl = ctk.CTkLabel(
@@ -557,6 +673,8 @@ class DistillTab(ctk.CTkFrame):
         self.cfg_card.configure(fg_color=t.bg_card, border_color=t.border_card)
         self.act_card.configure(fg_color=t.bg_card, border_color=t.border_card)
         self.info_card.configure(fg_color=t.bg_card, border_color=t.border_card)
+        self.hopper_card.configure(fg_color=t.bg_card, border_color=t.border_card)
+        self.hopper_status_lbl.configure(text_color=t.text_muted)
         self.btn_bar.configure(fg_color=t.bg_well, border_color=t.border_subtle)
         self.subtitle_lbl.configure(text_color=t.text_muted)
         self.status_lbl.configure(text_color=t.text_muted)
@@ -586,6 +704,11 @@ class DistillTab(ctk.CTkFrame):
             self.btn_open_work,
             self.btn_send_fmt,
             self.btn_open_frames,
+            self.btn_browse_hopper,
+            self.btn_save_hopper,
+            self.btn_refresh_hopper,
+            self.btn_open_grad,
+            self.btn_reset_batch,
         ):
             btn.configure(fg_color=t.bg_btn_secondary, hover_color=t.bg_btn_secondary_hover)
         self._apply_backend_mode_ui()
@@ -604,8 +727,12 @@ class DistillTab(ctk.CTkFrame):
         if self.ctx.settings.distill_local_api_key and not self.local_api_key_var.get():
             self.local_api_key_var.set(self.ctx.settings.distill_local_api_key)
         self.auto_collect_local_var.set(bool(self.ctx.settings.distill_local_auto_collect))
+        self.hopper_root_var.set(self.ctx.settings.local_hopper_root or "")
+        self.hopper_batch_size_var.set(str(self.ctx.settings.local_hopper_batch_size))
+        self.hopper_stop_at_var.set(self.ctx.settings.local_hopper_stop_at or "")
         self._apply_backend_mode_ui()
         self._refresh_env_pills()
+        self._refresh_hopper_status()
 
     def _current_mode(self) -> str:
         val = self.backend_var.get().strip().lower()
@@ -672,6 +799,116 @@ class DistillTab(ctk.CTkFrame):
         self._refresh_env_pills()
         self._scan_sessions()
         self._refresh_work_status()
+        self._refresh_hopper_status()
+
+    def _browse_hopper_root(self) -> None:
+        picked = filedialog.askdirectory(title="Select Local Teacher Hopper Root Folder")
+        if not picked:
+            return
+        self.hopper_root_var.set(picked)
+        self.ctx.settings.local_hopper_root = picked
+        self.ctx.save_settings()
+        self._refresh_hopper_status()
+
+    def _save_hopper_prefs(self) -> None:
+        root_str = self.hopper_root_var.get().strip()
+        raw_bs = self.hopper_batch_size_var.get().strip()
+        try:
+            batch_sz = int(raw_bs) if raw_bs else 10
+            if not (0 <= batch_sz <= 500):
+                raise ValueError("Batch Size must be between 0 (all) and 500.")
+        except ValueError as exc:
+            messagebox.showerror("Invalid Batch Size", str(exc))
+            return
+        stop_at = self.hopper_stop_at_var.get().strip()
+        if stop_at:
+            parts = stop_at.split(":")
+            if (
+                len(parts) != 2
+                or not all(p.isdigit() for p in parts)
+                or not (0 <= int(parts[0]) <= 23 and 0 <= int(parts[1]) <= 59)
+            ):
+                messagebox.showerror("Invalid Stop Window", "Use 24-hour HH:MM format (00:00–23:59) or leave blank.")
+                return
+        self.ctx.settings.local_hopper_root = root_str
+        self.ctx.settings.local_hopper_batch_size = batch_sz
+        self.ctx.settings.local_hopper_stop_at = stop_at
+        self.ctx.save_settings()
+        if root_str:
+            from echosight.local_ingest import save_hopper_batch_prefs
+
+            try:
+                save_hopper_batch_prefs(Path(root_str), batch_size=batch_sz, stop_at=stop_at)
+            except (OSError, ValueError, json.JSONDecodeError) as exc:
+                messagebox.showerror("Save Failed", f"Could not write stations_manifest.json:\n{exc}")
+                return
+        self.ctx.log(f"[HOPPER] Saved prefs: root='{root_str or '(unset)'}', batch_size={batch_sz}, stop_at='{stop_at}'")
+        self._refresh_hopper_status()
+
+    def _refresh_hopper_status(self) -> None:
+        root_str = self.hopper_root_var.get().strip()
+        if not root_str:
+            self.hopper_status_lbl.configure(text="Not configured (set Hopper Root to enable)")
+            return
+        from echosight.local_ingest import read_hopper_status
+
+        st = read_hopper_status(Path(root_str))
+        if not st["exists"]:
+            self.hopper_status_lbl.configure(text=f"Folder not created yet: {root_str}")
+            return
+        active = st["active_batch"]
+        active_txt = (
+            f"{len(active.get('clip_ids', []))} clips ({active.get('state', '?')})"
+            if isinstance(active, dict)
+            else "Idle"
+        )
+        self.hopper_status_lbl.configure(
+            text=(
+                f"Pending: {st['pending_clips']} | Active: {active_txt} | "
+                f"Done: {st['completed_clips']} | Gemini Grad: {st['gemini_graduated_clips']}"
+            )
+        )
+
+    def _reset_hopper_batch(self) -> None:
+        root_str = self.hopper_root_var.get().strip()
+        if not root_str or not Path(root_str).exists():
+            messagebox.showwarning("No Hopper Root", "Configure an existing Hopper Root folder first.")
+            return
+        from echosight.local_ingest import is_worker_heartbeat_fresh, reset_active_batch
+
+        fresh, hb = is_worker_heartbeat_fresh(Path(root_str))
+        if fresh:
+            stage = (hb or {}).get("stage", "worker")
+            if not messagebox.askyesno(
+                "Worker Appears Active!",
+                f"A live Docker worker heartbeat was detected (stage={stage}).\n\n"
+                "Force-unlocking mid-run may interrupt the active batch. Force unlock anyway?",
+            ):
+                return
+            reset_active_batch(Path(root_str), force=True)
+        else:
+            if not messagebox.askyesno(
+                "Unlock Active Batch",
+                "Unlock receipts/active_batch.json and pass1_done.json?\n\n"
+                "Your raw clips and completed clips are untouched.",
+            ):
+                return
+            reset_active_batch(Path(root_str), force=False)
+        self.ctx.log(f"[HOPPER] Unlocked active batch in {root_str}")
+        self._refresh_hopper_status()
+
+    def _open_graduated_file(self) -> None:
+        root_str = self.hopper_root_var.get().strip()
+        if not root_str:
+            messagebox.showwarning("No Hopper Root", "Configure a Hopper Root folder first.")
+            return
+        grad_path = Path(root_str) / "queue" / "pass2_final" / "gemini_graduation.jsonl"
+        target = grad_path if grad_path.exists() else (Path(root_str) / "queue" / "pass2_final")
+        if not target.exists():
+            messagebox.showinfo("No Graduated Clips Yet", f"Not found yet:\n{grad_path}")
+            return
+        if os.name == "nt":
+            os.startfile(str(target))  # noqa: S606
 
     def _set_pill(self, pill: ctk.CTkLabel, text: str, ok: bool, *, warn: bool = False) -> None:
         t = self.ctx.theme
@@ -976,6 +1213,7 @@ class DistillTab(ctk.CTkFrame):
         state = "disabled" if busy else "normal"
         self.btn_prepare.configure(state=state)
         self.btn_collect.configure(state=state)
+        self.btn_send_hopper.configure(state=state)
         self.btn_cancel.configure(state="normal" if busy else "disabled")
         self._apply_backend_mode_ui()
         if busy:
@@ -1119,6 +1357,59 @@ class DistillTab(ctk.CTkFrame):
             )
 
         self._run_stage("Prepare", _do)
+
+    def _start_send_to_hopper(self) -> None:
+        hopper_str = self.hopper_root_var.get().strip()
+        if not hopper_str:
+            picked_hopper = filedialog.askdirectory(title="Select Local Teacher Hopper Root Folder (e.g. C:\\EchoSight)")
+            if not picked_hopper:
+                return
+            hopper_str = picked_hopper
+            self.hopper_root_var.set(hopper_str)
+            self.ctx.settings.local_hopper_root = hopper_str
+            self.ctx.save_settings()
+
+        sdir_str = self.session_dir_var.get().strip()
+        if not sdir_str or not Path(sdir_str).exists():
+            picked = filedialog.askdirectory(
+                title="Select Session or Night's Game Log Folder to Send to Local Hopper"
+            )
+            if not picked:
+                return
+            sdir_str = picked
+            self.session_dir_var.set(sdir_str)
+        try:
+            idle_skip = self._parse_float_field(self.idle_skip_var, "Idle Skip >", 0.0, 1.0)
+        except ValueError as exc:
+            messagebox.showerror("Invalid Setting", str(exc))
+            return
+
+        hopper_path = Path(hopper_str)
+
+        def _do(on_prog: Any) -> dict[str, Any]:
+            from echosight.local_ingest import ingest_path_to_hopper
+
+            on_prog(f"Ingesting {Path(sdir_str).name} -> {hopper_path}\\queue\\raw ...")
+            summary = ingest_path_to_hopper(
+                Path(sdir_str),
+                local_teacher_root=hopper_path,
+                idle_skip_ratio=idle_skip,
+                log_cb=on_prog,
+                cancel_event=self._cancel_event,
+            )
+            on_prog(
+                f"Hopper queued {summary.clips_written} new clip(s) "
+                f"(skipped {summary.clips_skipped_existing} existing, {summary.clips_skipped_idle} idle, "
+                f"{summary.sessions_skipped_unsafe} safety-blocked)."
+            )
+            self.ctx.post_ui(lambda: self._refresh_hopper_status() if self.winfo_exists() else None)
+            return {"status": "ok", "rows_exported": summary.clips_written}
+
+        self._run_stage(
+            "Send to Local Hopper",
+            _do,
+            running_badge=("SENDING TO LOCAL HOPPER...", "#0f3d2e", "#34d399"),
+        )
 
     def _start_run_local(self) -> None:
         if self._current_mode() not in ("local", "both"):

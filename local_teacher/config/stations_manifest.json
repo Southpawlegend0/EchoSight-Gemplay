@@ -1,0 +1,73 @@
+{
+  "version": 1,
+  "workspace_root": "/workspace",
+  "pass1_model": "unsloth/Muse-Glimmer-1.5-30B-GGUF",
+  "pass2_model": "unsloth/Qwen4-35B-A3B-GGUF",
+  "hero_criteria": [
+    "failure_or_recovery",
+    "audio_visual_conflict",
+    "dense_combat_chain"
+  ],
+  "stations": [
+    {
+      "station_id": "station_01",
+      "game": "palworld",
+      "raw_subdir": "station_01",
+      "enabled": true
+    },
+    {
+      "station_id": "station_02",
+      "game": "cyberpunk",
+      "raw_subdir": "station_02",
+      "enabled": true
+    },
+    {
+      "station_id": "station_03",
+      "game": "palworld",
+      "raw_subdir": "station_03",
+      "enabled": false
+    },
+    {
+      "station_id": "station_04",
+      "game": "cyberpunk",
+      "raw_subdir": "station_04",
+      "enabled": false
+    },
+    {
+      "station_id": "station_05",
+      "game": "palworld",
+      "raw_subdir": "station_05",
+      "enabled": false
+    },
+    {
+      "station_id": "station_06",
+      "game": "cyberpunk",
+      "raw_subdir": "station_06",
+      "enabled": false
+    },
+    {
+      "station_id": "station_07",
+      "game": "palworld",
+      "raw_subdir": "station_07",
+      "enabled": false
+    },
+    {
+      "station_id": "station_08",
+      "game": "cyberpunk",
+      "raw_subdir": "station_08",
+      "enabled": false
+    },
+    {
+      "station_id": "station_09",
+      "game": "palworld",
+      "raw_subdir": "station_09",
+      "enabled": false
+    },
+    {
+      "station_id": "station_10",
+      "game": "cyberpunk",
+      "raw_subdir": "station_10",
+      "enabled": false
+    }
+  ]
+}
