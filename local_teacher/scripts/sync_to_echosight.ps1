@@ -27,6 +27,7 @@ $Dirs = @(
     (Join-Path $TargetRoot "queue\raw"),
     (Join-Path $TargetRoot "queue\pass1_audio"),
     (Join-Path $TargetRoot "queue\pass1_visual"),
+    (Join-Path $TargetRoot "queue\pass1_narration"),
     (Join-Path $TargetRoot "queue\pass2_final"),
     (Join-Path $TargetRoot "receipts")
 )

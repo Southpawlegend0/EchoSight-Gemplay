@@ -1217,6 +1217,7 @@ def prepare_session(
     max_targets: int = MAX_TARGETS_PER_CHUNK,
     idle_skip_threshold: float = IDLE_CHUNK_SKIP_THRESHOLD,
     chunk_duration_s: int = CHUNK_DURATION_SECONDS,
+    include_mic_narration: bool = False,
     ffmpeg_bin: str | None = None,
     on_progress: ProgressCallback | None = None,
     cancel_event: threading.Event | None = None,
@@ -1268,6 +1269,15 @@ def prepare_session(
 
     fingerprint = _session_fingerprint(session_dir)
     fingerprint["chunk_duration_s"] = int(chunk_duration_s)
+    fingerprint["include_mic_narration"] = bool(include_mic_narration)
+    mic_transcripts: list[dict[str, Any]] = []
+    if include_mic_narration:
+        from echosight.mic_transcribe import transcribe_session_mic
+
+        mic_transcripts = transcribe_session_mic(
+            session_dir,
+            on_progress=lambda msg: _emit(msg, on_progress),
+        )
     prev_manifest = _load_json(work_dir / "chunks_manifest.json")
     same_session = isinstance(prev_manifest, dict) and prev_manifest.get("session_fingerprint") == fingerprint
     prev_chunk_bounds: dict[str, tuple[int, int]] = {}
@@ -1382,29 +1392,40 @@ def prepare_session(
                 }
             )
 
-        active_chunks.append(
-            {
-                "chunk_id": chunk_id,
-                "session_dir": str(session_dir),
-                "game": game,
-                "game_slug": game_slug,
-                "tag": tag,
-                "video_hz": video_hz,
-                "mp4_rel": mp4_rel,
-                "window_start": chunk[0].window_idx,
-                "window_end": chunk[-1].window_idx,
-                "num_windows": len(chunk),
-                "t_start": round(t_start, 6),
-                "t_end": round(t_end, 6),
-                "duration_s": round(len(chunk) * frame_step_s, 3),
-                "idle_ratio": round(idle_ratio, 4),
-                "stale_count": stale_count,
-                "media_resolution": media_resolution,
-                "route_reason": route_reason,
-                "event_summary": event_summary,
-                "targets": target_entries,
-            }
-        )
+        chunk_entry: dict[str, Any] = {
+            "chunk_id": chunk_id,
+            "session_dir": str(session_dir),
+            "game": game,
+            "game_slug": game_slug,
+            "tag": tag,
+            "video_hz": video_hz,
+            "mp4_rel": mp4_rel,
+            "window_start": chunk[0].window_idx,
+            "window_end": chunk[-1].window_idx,
+            "num_windows": len(chunk),
+            "t_start": round(t_start, 6),
+            "t_end": round(t_end, 6),
+            "duration_s": round(len(chunk) * frame_step_s, 3),
+            "idle_ratio": round(idle_ratio, 4),
+            "stale_count": stale_count,
+            "media_resolution": media_resolution,
+            "route_reason": route_reason,
+            "event_summary": event_summary,
+            "targets": target_entries,
+        }
+        if mic_transcripts:
+            from echosight.mic_transcribe import select_narration_for_span
+
+            chunk_narr = select_narration_for_span(
+                mic_transcripts,
+                span_t_start=t_start,
+                span_t_end=t_end,
+                pad_before_s=1.5,
+                pad_after_s=3.0,
+            )
+            if chunk_narr:
+                chunk_entry["mic_narration"] = chunk_narr
+        active_chunks.append(chunk_entry)
 
     # Prune any leftover MP4s from previous runs when chunk count shrinks (P2-4 / H5)
     active_mp4_names = {Path(c["mp4_rel"]).name for c in active_chunks}
@@ -1439,6 +1460,8 @@ def prepare_session(
         "audio_filename": audio_path.name if audio_path is not None else audio_filename,
         "audio_sample_rate": audio_sample_rate,
         "audio_segments": audio_segments,
+        "include_mic_narration": bool(include_mic_narration),
+        "mic_transcript_count": len(mic_transcripts),
         "total_windows": len(records),
         "total_stale_dxgi": sum(1 for r in records if r.stale_dxgi),
         "chunks": active_chunks,
@@ -1462,6 +1485,7 @@ def prepare_multi_session(
     max_targets: int = MAX_TARGETS_PER_CHUNK,
     idle_skip_threshold: float = IDLE_CHUNK_SKIP_THRESHOLD,
     chunk_duration_s: int = CHUNK_DURATION_SECONDS,
+    include_mic_narration: bool = False,
     ffmpeg_bin: str | None = None,
     on_progress: ProgressCallback | None = None,
     cancel_event: threading.Event | None = None,
@@ -1477,6 +1501,7 @@ def prepare_multi_session(
             max_targets=max_targets,
             idle_skip_threshold=idle_skip_threshold,
             chunk_duration_s=chunk_duration_s,
+            include_mic_narration=include_mic_narration,
             ffmpeg_bin=ffmpeg_bin,
             on_progress=on_progress,
             cancel_event=cancel_event,
@@ -1495,6 +1520,7 @@ def prepare_multi_session(
     combined_fp = {
         "multi_session": True,
         "chunk_duration_s": int(chunk_duration_s),
+        "include_mic_narration": bool(include_mic_narration),
         "sessions": [_session_fingerprint(s) for s in resolved_sessions],
     }
     prev_manifest = _load_json(work_dir / "chunks_manifest.json")
@@ -1557,6 +1583,15 @@ def prepare_multi_session(
         )
         total_windows += len(records)
         total_stale += sum(1 for r in records if r.stale_dxgi)
+
+        session_mic_tx: list[dict[str, Any]] = []
+        if include_mic_narration:
+            from echosight.mic_transcribe import transcribe_session_mic
+
+            session_mic_tx = transcribe_session_mic(
+                sdir,
+                on_progress=lambda msg: _emit(msg, on_progress),
+            )
 
         raw_chunks = split_into_chunks(records, video_hz=video_hz, chunk_duration_s=chunk_duration_s)
         for c_idx, chunk in enumerate(raw_chunks):
@@ -1626,30 +1661,41 @@ def prepare_multi_session(
                 }
                 for t in targets
             ]
-            all_chunks.append(
-                {
-                    "chunk_id": chunk_id,
-                    "session_key": session_key,
-                    "session_dir": str(sdir),
-                    "game": game,
-                    "game_slug": game_slug,
-                    "tag": tag,
-                    "video_hz": video_hz,
-                    "mp4_rel": mp4_rel,
-                    "window_start": chunk[0].window_idx,
-                    "window_end": chunk[-1].window_idx,
-                    "num_windows": len(chunk),
-                    "t_start": round(chunk[0].t_start, 6),
-                    "t_end": round(chunk[-1].t_end, 6),
-                    "duration_s": round(len(chunk) * frame_step_s, 3),
-                    "idle_ratio": round(idle_ratio, 4),
-                    "stale_count": stale_count,
-                    "media_resolution": media_resolution,
-                    "route_reason": route_reason,
-                    "event_summary": event_summary,
-                    "targets": target_entries,
-                }
-            )
+            chunk_entry: dict[str, Any] = {
+                "chunk_id": chunk_id,
+                "session_key": session_key,
+                "session_dir": str(sdir),
+                "game": game,
+                "game_slug": game_slug,
+                "tag": tag,
+                "video_hz": video_hz,
+                "mp4_rel": mp4_rel,
+                "window_start": chunk[0].window_idx,
+                "window_end": chunk[-1].window_idx,
+                "num_windows": len(chunk),
+                "t_start": round(chunk[0].t_start, 6),
+                "t_end": round(chunk[-1].t_end, 6),
+                "duration_s": round(len(chunk) * frame_step_s, 3),
+                "idle_ratio": round(idle_ratio, 4),
+                "stale_count": stale_count,
+                "media_resolution": media_resolution,
+                "route_reason": route_reason,
+                "event_summary": event_summary,
+                "targets": target_entries,
+            }
+            if session_mic_tx:
+                from echosight.mic_transcribe import select_narration_for_span
+
+                chunk_narr = select_narration_for_span(
+                    session_mic_tx,
+                    span_t_start=chunk[0].t_start,
+                    span_t_end=chunk[-1].t_end,
+                    pad_before_s=1.5,
+                    pad_after_s=3.0,
+                )
+                if chunk_narr:
+                    chunk_entry["mic_narration"] = chunk_narr
+            all_chunks.append(chunk_entry)
 
     primary_game = games_seen[0] if len(games_seen) == 1 else "multi_game"
     manifest = {
@@ -1696,6 +1742,7 @@ def build_teacher_system_instruction(
     *,
     has_audio: bool = True,
     has_images: bool = True,
+    has_mic_narration: bool = False,
 ) -> str:
     """Build the system instruction addressing causal alignment, audio grounding, agent POV, and taxonomies."""
     taxonomy_block = _format_event_type_taxonomy()
@@ -1751,6 +1798,16 @@ def build_teacher_system_instruction(
         "audio cues, hazards, or recovery.\n"
         "6. Return valid JSON matching the provided schema with exactly one annotation per requested "
         "window_idx, echoing chunk_id verbatim."
+        + (
+            "\n7. Optional human think-aloud narration: Treat provided narration lines strictly as "
+            "teacher-only intent/strategy hints — they are NOT in-game audio. NEVER set `audio_cue: true` "
+            "or `audio_react` because of human narration. NEVER leak future facts mentioned in narration "
+            "into an earlier `thought` if the game visuals/audio have not revealed them yet. Rewrite "
+            "relevant intent cleanly in canonical first-person agent POV — NEVER echo conversational "
+            "filler, recording/PTT remarks, or unrelated chatter."
+            if has_mic_narration
+            else ""
+        )
     )
 
 
@@ -1766,6 +1823,14 @@ def build_chunk_prompt(chunk_info: dict[str, Any], manifest: dict[str, Any]) -> 
         f"{' | UI' if t.get('has_ui_key') else ''}"
         for t in chunk_info["targets"]
     ]
+    narr_block = ""
+    mic_narr = chunk_info.get("mic_narration")
+    if isinstance(mic_narr, list) and mic_narr:
+        from echosight.mic_transcribe import format_narration_prompt_block
+
+        formatted_narr = format_narration_prompt_block(mic_narr)
+        if formatted_narr:
+            narr_block = f"{formatted_narr}\n\n"
     return (
         f"Game: {game} | Tag: {tag} | Chunk: {chunk_info['chunk_id']}\n"
         f"Clip duration: {chunk_info['duration_s']:.1f}s ({chunk_info['num_windows']} frames at "
@@ -1773,6 +1838,7 @@ def build_chunk_prompt(chunk_info: dict[str, Any], manifest: dict[str, Any]) -> 
         f"Stale DXGI frames in chunk: {chunk_info['stale_count']}.\n\n"
         "Compressed 30 Hz input events (clip-relative video_time):\n"
         f"{chunk_info['event_summary']}\n\n"
+        f"{narr_block}"
         "Annotate every target window_idx below using ONLY visuals/audio at or before its video_time:\n"
         + "\n".join(target_lines)
     )
@@ -1791,7 +1857,8 @@ def build_batch_request_line(
     del model  # Model is specified on client.batches.create(model=...).
     chunk_game = str(chunk_info.get("game") or manifest["game"])
     chunk_tag = str(chunk_info.get("tag") or manifest["tag"])
-    system_text = build_teacher_system_instruction(chunk_game, chunk_tag)
+    has_narr = bool(chunk_info.get("mic_narration"))
+    system_text = build_teacher_system_instruction(chunk_game, chunk_tag, has_mic_narration=has_narr)
     user_text = build_chunk_prompt(chunk_info, manifest)
     media_resolution = str(chunk_info.get("media_resolution") or "MEDIA_RESOLUTION_HIGH")
     fps_val = float(video_fps)
@@ -2906,11 +2973,13 @@ def _build_local_chat_payload(
     game = str(chunk_info.get("game") or manifest["game"])
     tag = str(chunk_info.get("tag") or manifest["tag"])
     video_hz = int(chunk_info.get("video_hz") or manifest.get("video_hz", 5))
+    has_narr = bool(chunk_info.get("mic_narration"))
     system_text = build_teacher_system_instruction(
         game,
         tag,
         has_audio=False,
         has_images=include_images,
+        has_mic_narration=has_narr,
     )
 
     target_indices = [int(t["window_idx"]) for t in targets]
@@ -2931,12 +3000,20 @@ def _build_local_chat_payload(
         if include_images
         else f"Capture rate: {video_hz} Hz (text-only pass; NO images or audio attached).\n"
     )
+    local_narr_block = ""
+    if has_narr:
+        from echosight.mic_transcribe import format_narration_prompt_block
+
+        formatted_narr = format_narration_prompt_block(chunk_info.get("mic_narration") or [])
+        if formatted_narr:
+            local_narr_block = f"{formatted_narr}\n\n"
     user_text = (
         f"Game: {game} | Tag: {tag} | Chunk: {chunk_info['chunk_id']}\n"
         f"{modality_note}"
         f"Stale DXGI frames in chunk: {chunk_info['stale_count']}.\n\n"
         "Compressed 30 Hz input events at or before these targets:\n"
         f"{filtered_summary}\n\n"
+        f"{local_narr_block}"
         "Annotate every target window_idx below using ONLY evidence at or before its video_time:\n"
         + "\n".join(target_lines)
     )
@@ -3355,6 +3432,11 @@ def build_parser() -> argparse.ArgumentParser:
         default=IDLE_CHUNK_SKIP_THRESHOLD,
         help="Skip chunks with idle ratio strictly greater than this threshold (default: 0.95).",
     )
+    p_prep.add_argument(
+        "--include-mic-narration",
+        action="store_true",
+        help="Transcribe local mic_thinkaloud.wav spans into teacher-only prompt hints (never sent to training).",
+    )
 
     p_sub = sub.add_parser("submit", help="Upload chunk MP4s and submit a file-based Gemini Batch job.")
     p_sub.add_argument("work_dir", type=Path, help="Work directory created by 'prepare'.")
@@ -3460,6 +3542,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     max_targets=args.max_targets,
                     idle_skip_threshold=args.idle_skip_threshold,
                     chunk_duration_s=args.chunk_seconds,
+                    include_mic_narration=args.include_mic_narration,
                 )
             else:
                 prepare_multi_session(
@@ -3468,6 +3551,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     max_targets=args.max_targets,
                     idle_skip_threshold=args.idle_skip_threshold,
                     chunk_duration_s=args.chunk_seconds,
+                    include_mic_narration=args.include_mic_narration,
                 )
             return 0
         if args.command == "submit":

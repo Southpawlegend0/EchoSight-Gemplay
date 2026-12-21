@@ -103,6 +103,9 @@ class ClipItem:
     wav_path: Path | None
     input_jsonl_path: Path | None
     meta_json_path: Path | None = None
+    narration_jsonl_path: Path | None = None
+    mic_wav_path: Path | None = None
+    mic_ptt_path: Path | None = None
 
 
 def utc_now_iso() -> str:
@@ -199,6 +202,7 @@ def ensure_workspace_dirs(workspace: Path) -> dict[str, Path]:
         "raw": workspace / "queue" / "raw",
         "pass1_audio": workspace / "queue" / "pass1_audio",
         "pass1_visual": workspace / "queue" / "pass1_visual",
+        "pass1_narration": workspace / "queue" / "pass1_narration",
         "pass2_final": workspace / "queue" / "pass2_final",
         "receipts": workspace / "receipts",
     }
@@ -320,6 +324,16 @@ def discover_clips(
             if lname.endswith(".input.jsonl"):
                 cid = _strip_compound_suffix(item, ".input.jsonl")
                 stems.setdefault(cid, {})["input"] = item
+            elif lname.endswith(".narration.jsonl"):
+                cid = _strip_compound_suffix(item, ".narration.jsonl")
+                stems.setdefault(cid, {})["narration"] = item
+            elif lname.endswith(".mic_ptt.jsonl"):
+                cid = _strip_compound_suffix(item, ".mic_ptt.jsonl")
+                stems.setdefault(cid, {})["mic_ptt"] = item
+            elif lname.endswith(".mic.wav"):
+                # Strictly isolated from game-audio `.wav` so audio_worker.py never reads mic audio
+                cid = _strip_compound_suffix(item, ".mic.wav")
+                stems.setdefault(cid, {})["mic_wav"] = item
             elif lname.endswith(".meta.json"):
                 cid = _strip_compound_suffix(item, ".meta.json")
                 stems.setdefault(cid, {})["meta"] = item
@@ -349,6 +363,9 @@ def discover_clips(
                 wav_path=files.get("wav"),
                 input_jsonl_path=files.get("input"),
                 meta_json_path=files.get("meta"),
+                narration_jsonl_path=files.get("narration"),
+                mic_wav_path=files.get("mic_wav"),
+                mic_ptt_path=files.get("mic_ptt"),
             )
 
     return [clips_by_id[cid] for cid in sorted(clips_by_id)]

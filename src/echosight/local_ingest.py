@@ -443,6 +443,116 @@ def _check_session_safety(
     return True, None
 
 
+def _write_chunk_mic_sidecar(
+    session_dir: Path,
+    ptt_events: list[dict[str, Any]],
+    *,
+    span_t_start: float,
+    span_t_end: float,
+    dst_mic_wav: Path,
+    dst_mic_ptt: Path,
+    pad_before_s: float = 1.5,
+    pad_after_s: float = 3.0,
+) -> bool:
+    """Slice overlapping Think-Aloud mic PTT spans into isolated `<clip_id>.mic.wav` + `.mic_ptt.jsonl`.
+
+    Strictly separate from game-audio `<clip_id>.wav`; consumed only by `mic_narration_worker.py`.
+    """
+    mic_wav_path = session_dir / "mic_thinkaloud.wav"
+    if not mic_wav_path.is_file() or not ptt_events:
+        return False
+
+    lo = float(span_t_start) - max(0.0, float(pad_before_s))
+    hi = float(span_t_end) + max(0.0, float(pad_after_s))
+    span_dur = max(0.0, float(span_t_end) - float(span_t_start))
+
+    with wave.open(str(mic_wav_path), "rb") as wf:
+        sr = int(wf.getframerate() or 16000)
+        ch = int(wf.getnchannels() or 1)
+        sw = int(wf.getsampwidth() or 2)
+        total_frames = int(wf.getnframes() or 0)
+        if sw != 2 or total_frames <= 0:
+            return False
+
+        matched: list[tuple[int, int, dict[str, Any]]] = []
+        for idx, ev in enumerate(ptt_events, start=1):
+            try:
+                s0 = max(0, min(total_frames, int(ev.get("audio_start_sample", 0))))
+                s1 = max(s0, min(total_frames, int(ev.get("audio_end_sample", s0))))
+            except (TypeError, ValueError):
+                continue
+            if s1 <= s0:
+                continue
+            u_start = float(ev.get("ptt_down_t", s0 / float(sr)) if ev.get("ptt_down_t") is not None else s0 / float(sr))
+            u_end = float(ev.get("ptt_up_t", s1 / float(sr)) if ev.get("ptt_up_t") is not None else s1 / float(sr))
+            if u_end < u_start:
+                u_end = u_start
+            if u_end < lo or u_start > hi:
+                continue
+            rel_start = round(max(0.0, u_start - float(span_t_start)), 2)
+            rel_end = round(max(rel_start, min(span_dur, u_end - float(span_t_start))), 2)
+            matched.append(
+                (
+                    s0,
+                    s1,
+                    {
+                        "utterance_id": int(ev.get("utterance_id", idx) or idx),
+                        "t_start": rel_start,
+                        "t_end": rel_end,
+                        "anchor_window_idx": int(ev.get("anchor_window_idx", 0) or 0),
+                    },
+                )
+            )
+
+        if not matched:
+            return False
+
+        # Pack only the active PTT audio slices contiguously into <clip_id>.mic.wav
+        packed_chunks: list[bytes] = []
+        out_events: list[dict[str, Any]] = []
+        cursor = 0
+        frame_bytes = 2 * ch
+        for s0, s1, meta_ev in matched:
+            wf.setpos(s0)
+            raw = wf.readframes(s1 - s0)
+            usable = len(raw) - (len(raw) % frame_bytes)
+            if usable <= 0:
+                continue
+            n_frames = usable // frame_bytes
+            packed_chunks.append(raw[:usable])
+            out_events.append(
+                {
+                    **meta_ev,
+                    "clip_start_sample": cursor,
+                    "clip_end_sample": cursor + n_frames,
+                }
+            )
+            cursor += n_frames
+
+        if not out_events:
+            return False
+
+        dst_mic_wav.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(prefix=dst_mic_wav.name + ".", suffix=".tmp", dir=str(dst_mic_wav.parent))
+        os.close(fd)
+        tmp_wav = Path(tmp_name)
+        try:
+            with wave.open(str(tmp_wav), "wb") as out_wf:
+                out_wf.setnchannels(ch)
+                out_wf.setsampwidth(2)
+                out_wf.setframerate(sr)
+                for chunk_bytes in packed_chunks:
+                    out_wf.writeframes(chunk_bytes)
+            os.replace(tmp_wav, dst_mic_wav)
+        finally:
+            if tmp_wav.exists():
+                tmp_wav.unlink(missing_ok=True)
+
+        ptt_lines = "\n".join(json.dumps(r, ensure_ascii=False) for r in out_events) + "\n"
+        _atomic_write_text(dst_mic_ptt, ptt_lines)
+        return True
+
+
 def ingest_session_to_hopper(
     session_dir: Path,
     *,
@@ -450,6 +560,7 @@ def ingest_session_to_hopper(
     chunk_seconds: float = DEFAULT_CHUNK_SECONDS,
     idle_skip_ratio: float = DEFAULT_IDLE_SKIP_RATIO,
     station_override: str | None = None,
+    include_mic_narration: bool = False,
     log_cb: Callable[[str], None] | None = None,
     cancel_event: threading.Event | None = None,
 ) -> IngestSummary:
@@ -515,6 +626,15 @@ def ingest_session_to_hopper(
         session_tag = _slugify(session_dir.name)
         prev_dxgi: Any = None
 
+        mic_transcripts: list[dict[str, Any]] = []
+        mic_ptt_events: list[dict[str, Any]] = []
+        if include_mic_narration:
+            from echosight.mic_transcribe import load_mic_ptt_events, load_mic_transcripts
+
+            mic_transcripts = load_mic_transcripts(session_dir)
+            if not mic_transcripts:
+                mic_ptt_events = load_mic_ptt_events(session_dir)
+
         for chunk_idx, start_i in enumerate(range(0, len(ticks), ticks_per_chunk)):
             if cancel_event is not None and cancel_event.is_set():
                 break
@@ -571,6 +691,9 @@ def ingest_session_to_hopper(
             dst_wav = target_dir / f"{clip_id}.wav"
             dst_inp = target_dir / f"{clip_id}.input.jsonl"
             dst_meta = target_dir / f"{clip_id}.meta.json"
+            dst_narr = target_dir / f"{clip_id}.narration.jsonl"
+            dst_mic_wav = target_dir / f"{clip_id}.mic.wav"
+            dst_mic_ptt = target_dir / f"{clip_id}.mic_ptt.jsonl"
 
             if dst_mp4.exists() and dst_wav.exists() and dst_inp.exists():
                 summary.clips_skipped_existing += 1
@@ -590,6 +713,7 @@ def ingest_session_to_hopper(
                 _write_pcm16_wav(wav_slice, wav_reader.sample_rate, wav_reader.channels, dst_wav)
 
                 t_origin = float(chunk_ticks[0].get("t_start", chunk_ticks[0].get("t", 0.0)))
+                t_chunk_end = float(chunk_ticks[-1].get("t_end", chunk_ticks[-1].get("t", t_origin)))
                 next_dxgi = _write_chunk_input_jsonl(
                     chunk_ticks,
                     redacted_flags,
@@ -597,6 +721,31 @@ def ingest_session_to_hopper(
                     t_origin=t_origin,
                     prev_dxgi=prev_dxgi,
                 )
+
+                has_chunk_narration = False
+                if mic_transcripts:
+                    from echosight.mic_transcribe import select_narration_for_span
+
+                    chunk_narr = select_narration_for_span(
+                        mic_transcripts,
+                        span_t_start=t_origin,
+                        span_t_end=t_chunk_end,
+                        pad_before_s=1.5,
+                        pad_after_s=3.0,
+                    )
+                    if chunk_narr:
+                        narr_lines = "\n".join(json.dumps(r, ensure_ascii=False) for r in chunk_narr) + "\n"
+                        _atomic_write_text(dst_narr, narr_lines)
+                        has_chunk_narration = True
+                elif mic_ptt_events:
+                    has_chunk_narration = _write_chunk_mic_sidecar(
+                        session_dir,
+                        mic_ptt_events,
+                        span_t_start=t_origin,
+                        span_t_end=t_chunk_end,
+                        dst_mic_wav=dst_mic_wav,
+                        dst_mic_ptt=dst_mic_ptt,
+                    )
 
                 muxer_used = _mux_frames_to_mp4(
                     cfr_frames,
@@ -623,16 +772,17 @@ def ingest_session_to_hopper(
                     "window_idx_start": min(win_indices) if win_indices else None,
                     "window_idx_end": max(win_indices) if win_indices else None,
                     "redacted_ticks": sum(1 for r in redacted_flags if r),
+                    "has_mic_narration": has_chunk_narration,
                     "muxer": muxer_used,
                 }
                 _atomic_write_text(dst_meta, json.dumps(sidecar, ensure_ascii=False, indent=2) + "\n")
                 prev_dxgi = next_dxgi
             except InterruptedError:
-                for p in (dst_mp4, dst_wav, dst_inp, dst_meta):
+                for p in (dst_mp4, dst_wav, dst_inp, dst_meta, dst_narr, dst_mic_wav, dst_mic_ptt):
                     p.unlink(missing_ok=True)
                 break
             except Exception:
-                for p in (dst_mp4, dst_wav, dst_inp, dst_meta):
+                for p in (dst_mp4, dst_wav, dst_inp, dst_meta, dst_narr, dst_mic_wav, dst_mic_ptt):
                     p.unlink(missing_ok=True)
                 raise
 
@@ -653,6 +803,7 @@ def ingest_path_to_hopper(
     chunk_seconds: float = DEFAULT_CHUNK_SECONDS,
     idle_skip_ratio: float = DEFAULT_IDLE_SKIP_RATIO,
     station_override: str | None = None,
+    include_mic_narration: bool = False,
     log_cb: Callable[[str], None] | None = None,
     cancel_event: threading.Event | None = None,
 ) -> IngestSummary:
@@ -673,6 +824,7 @@ def ingest_path_to_hopper(
             chunk_seconds=chunk_seconds,
             idle_skip_ratio=idle_skip_ratio,
             station_override=station_override,
+            include_mic_narration=include_mic_narration,
             log_cb=log_cb,
             cancel_event=cancel_event,
         )
@@ -909,6 +1061,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--chunk-seconds", type=float, default=DEFAULT_CHUNK_SECONDS)
     parser.add_argument("--idle-skip-ratio", type=float, default=DEFAULT_IDLE_SKIP_RATIO)
     parser.add_argument("--station", default=None, help="Optional station_XX subdir override")
+    parser.add_argument(
+        "--include-mic-narration",
+        action="store_true",
+        help="Transcribe local mic_thinkaloud.wav spans into optional <clip_id>.narration.jsonl Pass 2 hints.",
+    )
     args = parser.parse_args(argv)
 
     summary = ingest_path_to_hopper(
@@ -917,6 +1074,7 @@ def main(argv: list[str] | None = None) -> int:
         chunk_seconds=args.chunk_seconds,
         idle_skip_ratio=args.idle_skip_ratio,
         station_override=args.station,
+        include_mic_narration=args.include_mic_narration,
         log_cb=print,
     )
     print(json.dumps(summary.__dict__, separators=(",", ":")))

@@ -168,34 +168,39 @@ flowchart TB
     ORCH["Gemma 4 12B Orchestrator<br/>Hermes Agent · Display GPU · c=8192 (~6k auto-compact)<br/>Dispatches Pass 1/2, enforces gates & Cron windows"]
 
     HUB["EchoSight.exe<br/>Tab 3: Local Hopper Workflow<br/>Safety Guard + Alt-Tab Redaction"]
-    HOPPER["Read-Only Hopper (:ro)<br/>queue/raw/station_XX/<br/>.mp4 + .wav + .input.jsonl + .meta.json"]
+    HOPPER["Read-Only Hopper (:ro)<br/>queue/raw/station_XX/<br/>.mp4 + .wav + .input.jsonl + .meta.json<br/><i>(optional: .mic.wav + .mic_ptt.jsonl)</i>"]
 
-    subgraph AUDIO["Pass 1 — CPU Audio Team (3 Stacked · Zero GPU Contention)"]
+    subgraph AUDIO["Pass 1 — CPU Game Audio Team (3 Stacked · Zero GPU Contention)"]
         direction TB
         CED["1. CED (mispeech/ced-base ONNX)<br/>16 kHz AudioSet SFX + Speech Gate"]
         CLAP["2. CLAP2 (laion/clap2-medium-audioxl-s1B)<br/>Zero-Shot Custom Game Cues"]
-        ASR["3. Qwen3-ASR 1.7B + ForcedAligner-0.6B<br/>Conditional Word-Timestamped Dialogue"]
+        ASR["3. Qwen3-ASR 1.7B + ForcedAligner-0.6B<br/>Conditional Word-Timestamped NPC Dialogue"]
         CED --> CLAP --> ASR
     end
+
+    MIC["Pass 1 — Optional Think-Aloud Mic Worker (Isolated CPU)<br/>mic_narration_worker.py · Qwen3-ASR 1.7B<br/>Reads ONLY .mic.wav + .mic_ptt.jsonl (Never Game Audio)<br/>Teacher Intent Hints Only · Excluded from Student Training"]
 
     GLIMMER["Pass 1 — Vision (Compute GPU)<br/>Meta Muse Glimmer 1.5 (30B)<br/>UD-Q4_K_XL + BF16 mmproj · 1 Hz Overlapping 4-Frame Windows"]
 
     GATE{{"Deterministic Gate<br/>receipts/pass1_done.json<br/>(1 GPU Swap / Batch)"}}
 
-    QWEN["Pass 2 — Fusion & Rubric Review (Compute GPU)<br/>Qwen4-35B-A3B (UD-Q4_K_XL · mtp+ngram)<br/>Fuses Visual + Audio + Causal 30 Hz Inputs"]
+    QWEN["Pass 2 — Fusion & Rubric Review (Compute GPU)<br/>Qwen4-35B-A3B (UD-Q4_K_XL · mtp+ngram)<br/>Fuses Visual + Game Audio + 30 Hz Inputs (+ Optional Mic Hints)"]
 
     OUT_LOCAL["Local Training Shards (80–90%)<br/>prefix_action.jsonl<br/>train_gemma4_local.jsonl"]
     OUT_GEM["Gemini Graduation Queue (Top 10–20% Cap)<br/>gemini_graduation.jsonl<br/>Ambiguous / Hero / Conflict Clips"]
 
     HUB -->|"30s CFR Chunks"| HOPPER
     ORCH -.->|"Locks N-Clip Batch"| AUDIO
+    ORCH -.->|"Optional Mic Pass"| MIC
     ORCH -.->|"Dispatches Pass 1"| GLIMMER
     ORCH -.->|"Dispatches Pass 2"| QWEN
 
-    HOPPER --> AUDIO
-    HOPPER --> GLIMMER
-    AUDIO -->|".audio.jsonl"| GATE
-    GLIMMER -->|".visual.jsonl"| GATE
+    HOPPER -->|".wav (Game Only)"| AUDIO
+    HOPPER -.->|"Optional .mic.wav"| MIC
+    HOPPER -->|".mp4"| GLIMMER
+    AUDIO -->|"pass1_audio/.audio.jsonl"| GATE
+    MIC -.->|"pass1_narration/.narration.jsonl"| GATE
+    GLIMMER -->|"pass1_visual/.visual.jsonl"| GATE
     GATE --> QWEN
     QWEN --> OUT_LOCAL
     QWEN --> OUT_GEM
@@ -221,12 +226,14 @@ flowchart TB
 │   ├── stations_manifest.json            # Batch size, 24h stop window, enabled stations
 │   └── clap2_cues.json                   # Per-game zero-shot audio cues
 ├── scripts/                              # (:ro)
-│   ├── audio_worker.py                   # Pass 1 CPU Audio Team (CED + CLAP2 + Qwen3-ASR)
+│   ├── audio_worker.py                   # Pass 1 CPU Game Audio Team (CED + CLAP2 + Qwen3-ASR)
+│   ├── mic_narration_worker.py           # Optional isolated Pass 1 Think-Aloud Mic Worker (Qwen3-ASR 1.7B)
 │   ├── run_pass1_vision.py               # Pass 1 Vision (Meta Muse Glimmer 1.5 30B)
 │   └── run_pass2_fusion.py               # Pass 2 Fusion + Graduation Rubric (Qwen4-35B-A3B)
 ├── queue/
-│   ├── raw/station_01/                   # (:ro) Hopper — .mp4, .wav, .input.jsonl, .meta.json
-│   ├── pass1_audio/                      # (:rw) Clock-aligned .audio.jsonl
+│   ├── raw/station_01/                   # (:ro) Hopper — .mp4, .wav, .input.jsonl, .meta.json (+ opt .mic.wav/.mic_ptt.jsonl)
+│   ├── pass1_audio/                      # (:rw) Clock-aligned .audio.jsonl (in-game audio only)
+│   ├── pass1_narration/                  # (:rw) Optional .narration.jsonl (teacher-only mic hints)
 │   ├── pass1_visual/                     # (:rw) Clock-aligned .visual.jsonl
 │   └── pass2_final/                      # (:rw) prefix_action.jsonl, train_gemma4_local.jsonl,
 │                                         #       hero_clips.txt, gemini_graduation.jsonl

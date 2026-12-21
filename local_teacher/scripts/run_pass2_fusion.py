@@ -111,7 +111,7 @@ def _event_category(event_type: str) -> str:
     return "custom"
 
 
-def _build_fusion_system_prompt(strict_tags: bool) -> str:
+def _build_fusion_system_prompt(strict_tags: bool, *, has_mic_narration: bool = False) -> str:
     if strict_tags:
         tag_rule = (
             "Each `a` value MUST be strictly one of these 27 canonical tags: "
@@ -152,6 +152,13 @@ def _build_fusion_system_prompt(strict_tags: bool) -> str:
         "For normal exploration, gathering, standard menus, and clean routine gameplay, ALWAYS set "
         "`graduate_gemini: false` and `graduation_reasons: []`.\n"
         "- Output ONLY valid JSON matching the schema. No markdown fences or prose."
+        + (
+            "\n- Optional `mic_narration` entries are human think-aloud intent hints ONLY — NEVER in-game audio. "
+            "NEVER add `a` to `src` because of `mic_narration` (`a` is strictly in-game audio). "
+            "NEVER leak future info into an earlier `thought`, and NEVER copy conversational filler or PTT chatter."
+            if has_mic_narration
+            else ""
+        )
     )
 
 
@@ -275,6 +282,7 @@ def build_unified_merge_payload(
     visual_records: list[dict[str, Any]],
     audio_records: list[dict[str, Any]],
     input_records: list[dict[str, Any]],
+    narration_records: list[dict[str, Any]] | None = None,
     hero_criteria: list[str] | None = None,
     audio_lookback_s: float = 0.35,
     input_lookahead_s: float = 0.25,
@@ -323,13 +331,26 @@ def build_unified_merge_payload(
             }
         )
 
-    return {
+    payload: dict[str, Any] = {
         "clip_id": clip.clip_id,
         "game": _display_game(clip.game),
         "duration_s": round(duration_s, 2),
         "events": events,
         "hero_criteria": list(hero_criteria or DEFAULT_HERO_CRITERIA),
     }
+    if narration_records:
+        clean_narr = [
+            {
+                "t_start": round(float(n.get("t_start", 0.0) or 0.0), 2),
+                "t_end": round(float(n.get("t_end", n.get("t_start", 0.0)) or 0.0), 2),
+                "text": str(n.get("text") or "").strip(),
+            }
+            for n in narration_records
+            if str(n.get("text") or "").strip()
+        ]
+        if clean_narr:
+            payload["mic_narration"] = clean_narr
+    return payload
 
 
 def _normalize_src(raw_src: str) -> str:
@@ -696,6 +717,7 @@ def fuse_clip(
     model: str = PASS2_DEFAULT_MODEL,
     hero_criteria: list[str] | None = None,
     strict_tags: bool = False,
+    include_mic_narration: bool = True,
 ) -> dict[str, Any]:
     dirs = ensure_workspace_dirs(workspace)
     audio_path = dirs["pass1_audio"] / f"{clip.clip_id}.audio.jsonl"
@@ -717,17 +739,32 @@ def fuse_clip(
     if clip.input_jsonl_path and clip.input_jsonl_path.exists():
         input_records, _ = read_jsonl(clip.input_jsonl_path)
 
+    narration_records: list[dict[str, Any]] = []
+    if include_mic_narration:
+        pass1_narr_path = dirs["pass1_narration"] / f"{clip.clip_id}.narration.jsonl"
+        if pass1_narr_path.exists():
+            narration_records, _ = read_jsonl(pass1_narr_path)
+        elif clip.narration_jsonl_path and clip.narration_jsonl_path.exists():
+            narration_records, _ = read_jsonl(clip.narration_jsonl_path)
+
     merge_payload = build_unified_merge_payload(
         clip,
         visual_records=visual_records,
         audio_records=audio_records,
         input_records=input_records,
+        narration_records=narration_records,
         hero_criteria=hero_criteria,
     )
 
     max_tok = max(2048, min(6144, len(merge_payload.get("events", [])) * 90))
     messages = [
-        {"role": "system", "content": _build_fusion_system_prompt(strict_tags=strict_tags)},
+        {
+            "role": "system",
+            "content": _build_fusion_system_prompt(
+                strict_tags=strict_tags,
+                has_mic_narration=bool(merge_payload.get("mic_narration")),
+            ),
+        },
         {"role": "user", "content": json.dumps(merge_payload, ensure_ascii=False, separators=(",", ":"))},
     ]
     raw = _call_fusion_with_fallback(
@@ -759,6 +796,7 @@ def run_pass2_batch(
     max_graduation_ratio: float = 0.20,
     stop_at: str | None = None,
     max_minutes: float | None = None,
+    include_mic_narration: bool = True,
 ) -> dict[str, Any]:
     dirs = ensure_workspace_dirs(workspace)
     if not skip_gate:
@@ -814,6 +852,7 @@ def run_pass2_batch(
                     model=resolved_model,
                     hero_criteria=hero_criteria,
                     strict_tags=strict_tags,
+                    include_mic_narration=include_mic_narration,
                 ),
                 workspace=workspace,
                 clip_id=clip.clip_id,
@@ -976,6 +1015,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--stop-at", default=None, help="Clean Cron stop time in 24h HH:MM (e.g. 06:30)")
     parser.add_argument("--max-minutes", type=float, default=None, help="Max runtime minutes before clean pause")
+    parser.add_argument(
+        "--no-mic-narration",
+        action="store_true",
+        help="Ignore optional <clip_id>.narration.jsonl sidecars (for A/B comparison without re-ingesting).",
+    )
     return parser
 
 
@@ -996,6 +1040,7 @@ def main(argv: list[str] | None = None) -> int:
         max_graduation_ratio=args.max_graduation_ratio,
         stop_at=args.stop_at,
         max_minutes=args.max_minutes,
+        include_mic_narration=not args.no_mic_narration,
     )
     print(json.dumps(receipt, separators=(",", ":")))
     return 0 if receipt["clean"] else 1

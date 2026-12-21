@@ -14,6 +14,7 @@ Execute batches **pass-by-pass across all stations**, never station-by-station:
 1. **PASS 1 (`unsloth/Muse-Glimmer-1.5-30B-GGUF` + CPU Audio):**
    - Run **once across all enabled stations** (`--station all`, never loop per station — the hopper locks one batch across all enabled stations):
      - Run `python /workspace/scripts/audio_worker.py --device cpu --station all`
+     - *(Optional, strictly isolated from game audio)* If any queued clips include `.mic.wav` + `.mic_ptt.jsonl`, run `python /workspace/scripts/mic_narration_worker.py --device cpu --station all` (writes only to `queue/pass1_narration/`).
      - Run `python /workspace/scripts/run_pass1_vision.py --model unsloth/Muse-Glimmer-1.5-30B-GGUF --station all --write-receipt`
      - *(Unsloth Studio auto-loads `unsloth/Muse-Glimmer-1.5-30B-GGUF` from Saved Load Settings on the first request.)*
    - **FORBIDDEN during Pass 1:** Do NOT call `unsloth/Qwen4-35B-A3B-GGUF`. Calling it risks VRAM contention or interrupting the R9700 Pass 1 model.

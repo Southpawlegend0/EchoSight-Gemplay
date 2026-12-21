@@ -351,6 +351,7 @@ class HubSettings:
     mic_preroll_ms: int = 300
     mic_postroll_ms: int = 250
     mic_sample_rate: int = 16000
+    include_mic_narration_in_distill: bool = False
 
     # Hotkeys, safety & feedback
     global_hotkeys_enabled: bool = True
@@ -569,6 +570,7 @@ def _clamp_settings(settings: HubSettings) -> HubSettings:
         "enable_thinking",
         "mtp_speculative_enabled",
         "mic_thinkaloud_enabled",
+        "include_mic_narration_in_distill",
         "distill_local_auto_collect",
     ):
         val = getattr(settings, bool_attr)

@@ -115,6 +115,7 @@ class DistillTab(ctk.CTkFrame):
 
         self.poll_var = tk.BooleanVar(value=False)  # Safer default: submit, close Hub, collect later
         self.auto_collect_local_var = tk.BooleanVar(value=bool(s.distill_local_auto_collect))
+        self.include_mic_narration_var = tk.BooleanVar(value=bool(s.include_mic_narration_in_distill))
         self.downscale_var = tk.BooleanVar(value=True)
         self.cleanup_var = tk.BooleanVar(value=False)
         self.retry_only_var = tk.BooleanVar(value=False)
@@ -554,6 +555,16 @@ class DistillTab(ctk.CTkFrame):
         self.sw_retry = ctk.CTkSwitch(sw, text="Retry failed only", variable=self.retry_only_var)
         self.sw_retry.pack(side="left")
 
+        sw_mic = ctk.CTkFrame(self.adv_cfg_frame, fg_color="transparent")
+        sw_mic.pack(fill="x", pady=(6, 0))
+        self.sw_mic_narration = ctk.CTkSwitch(
+            sw_mic,
+            text="Include Think-Aloud transcripts in teacher prompt (local ASR only; excluded from training)",
+            variable=self.include_mic_narration_var,
+            command=self._on_mic_narration_toggled,
+        )
+        self.sw_mic_narration.pack(side="left")
+
         # Card 3: Collapsible Chunk & Output Inspector (collapsed by default)
         self.info_card = ctk.CTkFrame(
             self.scroll, corner_radius=10, fg_color=t.bg_card, border_width=1, border_color=t.border_card
@@ -803,6 +814,16 @@ class DistillTab(ctk.CTkFrame):
             h_row2, textvariable=self.hopper_stop_at_var, width=66, placeholder_text="06:30"
         )
         self.hopper_stop_entry.pack(side="left", padx=(0, 14))
+
+        h_row_mic = ctk.CTkFrame(hpad, fg_color="transparent")
+        h_row_mic.pack(fill="x", pady=(6, 0))
+        self.sw_hopper_mic_narration = ctk.CTkSwitch(
+            h_row_mic,
+            text="Include Think-Aloud transcripts in Pass 2 teacher fusion (local ASR only; excluded from training)",
+            variable=self.include_mic_narration_var,
+            command=self._on_mic_narration_toggled,
+        )
+        self.sw_hopper_mic_narration.pack(side="left")
         ctk.CTkLabel(h_row2, text="Idle Skip >:", anchor="w").pack(side="left", padx=(0, 6))
         self.hopper_idle_entry = ctk.CTkEntry(h_row2, textvariable=self.hopper_idle_skip_var, width=50)
         self.hopper_idle_entry.pack(side="left", padx=(0, 14))
@@ -961,6 +982,7 @@ class DistillTab(ctk.CTkFrame):
         if self.ctx.settings.distill_local_api_key and not self.local_api_key_var.get():
             self.local_api_key_var.set(self.ctx.settings.distill_local_api_key)
         self.auto_collect_local_var.set(bool(self.ctx.settings.distill_local_auto_collect))
+        self.include_mic_narration_var.set(bool(self.ctx.settings.include_mic_narration_in_distill))
         self.hopper_root_var.set(self.ctx.settings.local_hopper_root or "")
         self.hopper_batch_size_var.set(str(self.ctx.settings.local_hopper_batch_size))
         self.hopper_stop_at_var.set(self.ctx.settings.local_hopper_stop_at or "")
@@ -986,6 +1008,11 @@ class DistillTab(ctk.CTkFrame):
         self.ctx.settings.distill_local_auto_collect = bool(self.auto_collect_local_var.get())
         if not self.ctx.save_settings():
             self.ctx.log("[DISTILL] Warning: could not persist auto-collect preference.")
+
+    def _on_mic_narration_toggled(self) -> None:
+        self.ctx.settings.include_mic_narration_in_distill = bool(self.include_mic_narration_var.get())
+        if not self.ctx.save_settings():
+            self.ctx.log("[DISTILL] Warning: could not persist Think-Aloud narration preference.")
 
     def _apply_backend_mode_ui(self) -> None:
         """Show ONLY active backend buttons/settings and style mode indicator with ThemePalette tokens."""
@@ -1051,7 +1078,7 @@ class DistillTab(ctk.CTkFrame):
             self.sw_auto_collect,
         ):
             w.configure(state=local_state)
-        for w in (self.sw_downscale, self.sw_retry):
+        for w in (self.sw_downscale, self.sw_retry, self.sw_mic_narration, self.sw_hopper_mic_narration):
             w.configure(state=ctrl_state)
         if hasattr(self, "pill_key"):
             self._refresh_env_pills()
@@ -1737,6 +1764,8 @@ class DistillTab(ctk.CTkFrame):
             messagebox.showerror("Invalid Setting", str(exc))
             return
 
+        include_mic = bool(self.include_mic_narration_var.get())
+
         def _do(on_prog: Any) -> None:
             from echosight.distillation import prepare_session
 
@@ -1745,6 +1774,7 @@ class DistillTab(ctk.CTkFrame):
                 Path(wdir_str),
                 max_targets=max_targets,
                 idle_skip_threshold=idle_skip,
+                include_mic_narration=include_mic,
                 on_progress=on_prog,
                 cancel_event=self._cancel_event,
             )
@@ -1780,6 +1810,7 @@ class DistillTab(ctk.CTkFrame):
             return
 
         hopper_path = Path(hopper_str)
+        include_mic = bool(self.include_mic_narration_var.get())
 
         def _do(on_prog: Any) -> dict[str, Any]:
             from echosight.local_ingest import ingest_path_to_hopper
@@ -1789,6 +1820,7 @@ class DistillTab(ctk.CTkFrame):
                 Path(sdir_str),
                 local_teacher_root=hopper_path,
                 idle_skip_ratio=idle_skip,
+                include_mic_narration=include_mic,
                 log_cb=on_prog,
                 cancel_event=self._cancel_event,
             )
