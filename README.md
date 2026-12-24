@@ -18,27 +18,47 @@
 
 ## Why EchoSight?
 
-Large-scale game-agent research (such as ByteDance Seed's Lumine recipe) relies on thousands of hours of gameplay and massive GPU clusters. **EchoSight** is a lightweight, open-source consumer-hardware harness built to test how far a single **Gemma 4 12B Unified** rig (or any OpenAI-compatible multimodal endpoint) can go by trading raw scale for **higher-signal data, English-UI captures, and native audio-visual perception**.
+Large-scale game-agent research (such as ByteDance Seed's Lumine recipe) relies on thousands of hours of gameplay and massive GPU clusters. **EchoSight** is a lightweight, open-source consumer-hardware harness built to test how far a single **Gemma 4 12B Unified** rig (or any OpenAI-compatible multimodal endpoint) can go by trading raw scale for **higher-signal data, English-UI captures, native audio-visual perception, and hardware-aware KV caching**.
 
 * **Native Audio + Vision (Causal, Zero Label Leakage):** Captures non-blocking, timestamped DXGI frames at **5 Hz** paired with the *preceding* **200 ms** of silence-aligned WASAPI loopback audio (normalized 7.1/5.1 &rarr; stereo fold-down, windowed-sinc anti-aliased to 16 kHz mono for training).
 * **Decoupled 5 Hz / 30 Hz Control Loop:** Logs 30 Hz relative mouse deltas (`WM_INPUT`) and ANSI hardware scan-code key states (6 × 33.33 ms slices per 200 ms window) and replays them 1:1 via user-mode `SendInput` (typically `<1 ms` timing drift using high-precision sleep + short spin-wait scheduling).
-* **Raw-Data-First A/B Discipline:** Keeps raw captures untouched on disk (variable capture resolution up to native 1440p + stereo audio + 30 Hz sub-ticks) and decouples formatting into a streaming, low-RAM `format_dataset.py` so Phase 2 experiments require **zero re-recording**.
-* **Strictly Windows User-Mode (No Kernel Drivers or Game Hooking):** Zero kernel drivers, zero game memory reads, and zero DirectX/Vulkan hooking. The floating HUD overlay uses a click-through desktop window (`WS_EX_TRANSPARENT | WS_EX_NOACTIVATE`) with `WDA_EXCLUDEFROMCAPTURE` (Borderless Windowed on Windows 10 2004+ / Windows 11) so it stays hidden from training frames, backed by a read-only **Last-Chance Online/Anti-Cheat Safety Guard**.
+* **Raw-Data-First A/B Discipline:** Keeps raw captures untouched on disk (variable capture resolution up to native 1440p + stereo audio + 30 Hz sub-ticks) and decouples formatting into a streaming, low-RAM `format_dataset.py` so experiments require **zero re-recording**.
+* **Strictly Windows User-Mode (No Kernel Drivers or Game Hooking):** Zero kernel drivers, zero game memory reads, and zero DirectX/Vulkan hooking. The floating HUD uses a click-through desktop window (`WS_EX_TRANSPARENT | WS_EX_NOACTIVATE`) with `WDA_EXCLUDEFROMCAPTURE` so it stays hidden from training frames, backed by a read-only **Last-Chance Online/Anti-Cheat Safety Guard**.
 
 ---
 
-## Architecture Overview
+## Custom C++ SWA Runner &amp; Gemma 4 Split-Layer Attention
 
-**`EchoSight.exe`** is the standalone Windows desktop Control Hub (with a 4-step **Guided Setup Wizard**, dual **EchoSight Sonar / Classic Dark** themes, and a variable-transparency floating HUD), with **GemPlay** as the live runner mode:
+Standard OpenAI `/v1/chat/completions` servers re-send base64 JPEGs and drop prior `input_audio` turns on every tick, adding a `+126–608 ms` stateful TTFT penalty. EchoSight solves this with an **Isolated Thin C++ SWA Runner** ([runtime/echosight_runner.cpp](runtime/echosight_runner.cpp) + [src/echosight/swa_runner.py](src/echosight/swa_runner.py), build guide in [runtime/README.md](runtime/README.md)) engineered specifically around **Gemma 4 12B Unified's split-layer hybrid attention**:
 
-1. **Recorder (Passive Capture + Think-Aloud Mic):** Captures variable-resolution frames (`native` 1440p, 1080p, 720p, or 540p via `dxcam` with selectable `device_idx` / `monitor_idx`), selectable WASAPI loopback audio (e.g., *SteelSeries Sonar*, *Windows Default Output*) with a live VU meter, 30 Hz K&amp;M events (`WM_INPUT` relative mouse + keyboard/button edge timestamps + cursor position/visibility + foreground window metadata), `<1 GB` low-disk auto-stop, and optional **Mouse5 (`X2`) Think-Aloud Mic Commentary** (`mic_thinkaloud.wav` silence-padded 16 kHz mono with 300 ms pre-roll / 250 ms post-roll, `mic_ptt_events.jsonl`, and automatic `X2` masking out of `action_token`).
-2. **Replay (1:1 Calibration):** Executes 1:1 hardware scan-code `SendInput` replay with countdown, sub-pixel mouse scaling, 5 Hz window-token verification mode, automatic foreground-window focus guard (releases &amp; aborts if focus leaves the target game), and a level-triggered **`F10` emergency kill-switch** + `atexit` key release.
-3. **Distill (`echosight_pipeline.py` &amp; `local_teacher/` — Cloud, Local &amp; Two-Pass Hopper Distillation):** Chunks single or multiple raw sessions into **60-second 1080p MP4s** (redacting alt-tabbed non-game windows and enforcing the Safety Guard before mux/upload), runs either file-based **Gemini Batch API** (`gemini-3.8-flash`, default `5.0 FPS`, density-gated `MEDIA_RESOLUTION_HIGH`, `--dry-run` cost estimation, pre-flight `models.get`, and `usageMetadata` tracking) **or** the **`distill-local`** OpenAI-compatible batch runner. **New in v0.5.0:** Includes a standalone, Docker-hardened **Two-Pass Local Teacher &amp; Read-Only Hopper Pipeline** (`local_teacher/` + `src/echosight/local_ingest.py`) with 1-click **Send to Local Hopper** and a configurable **Local Teacher Hopper &amp; Batch Manager** card in Tab 3 (custom Hopper Root, fixed batch-size locking, 24h `HH:MM` Cron stop windows, parallel CPU Audio Team via `CED` ONNX + `CLAP2` + conditional `Qwen3-ASR 1.7B` &amp; `ForcedAligner`, Pass 1 sliding-window Vision, Pass 2 fusion with a **Gemini Graduation Rubric** targeting the top ~10–20% hardest/ambiguous clips, and `train_gemma4.jsonl`-compatible SFT export). Supports strict **`Local` / `Cloud` / `Both`** mode isolation (hard `allow_cloud=False` block in Local mode + separate DPAPI-encrypted cloud vs. local keys), enforces a **27-tag canonical `event_type` taxonomy** (across `movement`, `combat`, `world`, `state`), **10-mode `ui_mode` enum**, `audio_cue` &amp; `needs_thought` training flags, compact first-person agent POV rules, and `teacher_model` provenance to generate native Gemma 4 **`<|channel>thought\n...\n<channel|>`** traces without overwriting ground-truth actions.
-4. **Dataset Formatter (`format_dataset.py` — Control &amp; Stateful SWA Trajectories):** Streams audio slices directly from disk (atomic manifest swap, sample-rate-adaptive anti-alias FIR filtering for 44.1–192 kHz, trailing-200 ms stall clamping, `stale_dxgi` &amp; alt-tab filtering enabled by default) into either clean Control-baseline datasets (`1280×720` JPEGs + causally aligned `200 ms` `16 kHz` mono PCM WAVs + `dataset.jsonl`, with optional Distill merge) **or** **`--stateful` 16–24 tick multi-turn SWA trajectories** (`stateful_trajectories.jsonl` with `DeterministicArbiter` 5-slot headers, single-pass `864×480` gameplay + `1056×576` hi-res menu frames, native-scaled high-contrast cursor painting, teacher `threat_level` `T0`–`T4` mapping without target leakage, `L0`/`L1`/`L2` thought parity, and configurable telemetry &amp; action-history dropout).
-5. **GemPlay (Live Agent — Local Server, Isolated C++ SWA Runner &amp; API):** Configures local **Gemma 4 12B Unified** via either standard HTTP (`Unsloth Studio` / `llama-server`), the **Isolated Thin C++ SWA Runner (`EchoSight C++ SWA`)**, or any **OpenAI-compatible API** (with fail-closed Windows DPAPI encryption or `ECHOSIGHT_API_KEY` env var). **`EchoSight C++ SWA`** (`runtime/echosight_runner.cpp` + `src/echosight/swa_runner.py`) links against isolated prebuilt ROCm 7 `llama.cpp` DLLs (`llama.dll`, `mtmd.dll`, `llama-common.dll`, `ggml-hip.dll`), delivering **Pinned Zone A** (with automatic `kv_swa` eviction re-eval past 2,048 tokens), a **true 1,024-token SWA ring buffer (`swa_full=false`)**, **raw RGB24 + 16 kHz F32 PCM binary IPC** (zero HTTP/JPEG/base64), **native `draft-mtp` speculative decoding**, **hardwired L0 empty-thought prefill (`<|channel>thought\n<channel|>`)**, `image_max_tokens=266` default for `hi_res_menus` parity, and persistent **Launch / Stop SWA Server**, **Health Check (`PING` / smoke check)**, and **Async MTP** controls in Tab 5—cutting stateful R9700 TTFT by **`2.25×–3.79×`** (`140 ms` at `img=80`, `162 ms` at `img=128`, **`135 ms` single-pass `864×480` at `img=192`**, `218 ms` at full `img=266`; see [RESEARCH_FINDINGS.md](RESEARCH_FINDINGS.md) `RF-007` and [docs/STATEFUL_V1_HARNESS_PLAN.md](docs/STATEFUL_V1_HARNESS_PLAN.md)). *(Verified on AMD ROCm 7; an optional **CUDA-backed `llama.cpp`** runner build is slated for NVIDIA users—currently unverified locally, though standard HTTP `llama-server` / vLLM / Ollama already works on CUDA today.)*
-6. **Health &amp; Settings (Tabs 6–7):** Built-in OS readiness dashboard (100% DPI scaling, Enhance Pointer Precision OFF, `WDA_EXCLUDEFROMCAPTURE` OS support, DXGI, WASAPI, `WM_INPUT`, plus optional Distillation toolchain checks), live overlay/theme controls, **DPAPI key-storage opt-in**, **Think-Aloud Mic Commentary** controls, per-game YAML profiles (`configs/game_profiles/`), and the configurable **Last-Chance Online/Anti-Cheat Safety Guard**.
+* **How Gemma 4's Split-Layer Attention Works Here (40 Local SWA + 8 Global Layers):**
+  * **40 Local Sliding-Window Attention (SWA) Layers (`n_swa = 1,024`, `swa_full=false`):** Operate as a true ring buffer covering the most recent ~4–5 ticks of high-frequency visual/audio reflexes with constant memory and **zero rollover stutter** past 1,024 tokens.
+  * **8 Global Full-Attention Layers (`n_ctx = 4,096`):** Keep **Pinned Zone A (`0..zone_a_pos`)** — system rules, controls, and objective context — plus longer multi-turn episode state accessible across the entire run. When `kv_swa` wraps past 2,048 tokens on a Zone B reset (`RSTB`/auto-reset), `echosight_runner.cpp` automatically detects `kv_swa` eviction and re-evaluates cached Zone A tokens so all 40 local layers stay grounded.
+* **2.25×–3.79× Faster Stateful TTFT (`RF-007`):** Links directly against prebuilt `llama.cpp` shared libraries (`llama.dll`, `mtmd.dll`, `llama-common.dll`, `ggml-hip.dll`) over raw **RGB24 + 16 kHz F32 PCM binary stdin / JSON-lines stdout IPC**, with native **`draft-mtp` speculative decoding (`n_max=6`)** and hardwired **L0 empty-thought prefill (`<|channel>thought\n<channel|>`)**. On a dedicated **AMD Radeon AI PRO R9700 (32 GB, ROCm 7)**:
+  * Stateful TTFT dropped from **`315 → 140 ms`** (`img=80`) and **`826 → 218 ms`** (`img=266`).
+  * **Real-Frame Vision Sweet Spot (`img=192` Single-Pass `864×480`):** Zero-shot legibility tests on *Cyberpunk 2077* combat &amp; inventory frames showed `img=80` hallucinated HUD numbers and `img=128` slipped single digits, while **`img=192`** read **100% exact HP/ammo/menu text** at **`135.2 ms`** image-only TTFT (halving IPC bytes vs. 1080p) while reserving `img=266` (`1056×576`) for safe-menu `inspect_hi_res()`.
+* **Backend Support:** Verified on **AMD ROCm 7**. Because `echosight_runner.cpp` targets standard `llama.cpp` / `mtmd` C APIs, an optional **CUDA-backed `llama.cpp`** runner build is slated for NVIDIA users *(currently unverified locally; standard HTTP `llama-server`, vLLM, and Ollama already work on CUDA today)*.
 
-### Control Hub Walkthrough (All 7 Tabs)
+<p align="center">
+  <img src="assets/echosight_v060_architecture.png" alt="EchoSight Stateful Gemma 4 12B Split-Layer SWA Architecture & RF-007 Benchmarks" width="960" />
+</p>
+
+Full reproducible hardware logs live in [RESEARCH_FINDINGS.md](RESEARCH_FINDINGS.md) (`RF-001`–`RF-007`), and the locked 3-layer spec lives in [docs/STATEFUL_V1_HARNESS_PLAN.md](docs/STATEFUL_V1_HARNESS_PLAN.md).
+
+---
+
+## Control Hub Architecture &amp; Walkthrough
+
+**`EchoSight.exe`** is the standalone Windows desktop Control Hub (4-step **Guided Setup Wizard**, dual **EchoSight Sonar / Classic Dark** themes, and a variable-transparency floating HUD) with **GemPlay** as the live agent mode:
+
+1. **Recorder (Passive Capture + Think-Aloud Mic):** Captures variable-resolution frames (`native` 1440p, 1080p, 720p, or 540p via `dxcam`), selectable WASAPI loopback audio with a live VU meter, 30 Hz `WM_INPUT` mouse + scan-code keys + cursor/foreground-window metadata, `<1 GB` low-disk auto-stop, and optional **Mouse5 (`X2`) Think-Aloud Mic Commentary** (`mic_thinkaloud.wav` + `mic_ptt_events.jsonl`, automatically masking `X2` out of `action_token`).
+2. **Replay (1:1 Calibration):** Executes 1:1 hardware scan-code `SendInput` replay with countdown, sub-pixel mouse scaling, 5 Hz window-token verification, foreground-window focus guard, and a level-triggered **`F10` kill-switch** + `atexit` key release.
+3. **Distill (Cloud, Local &amp; Two-Pass Hopper):** Chunks raw sessions into **60-second 1080p MP4s** (redacting alt-tabbed windows) for **Gemini Batch API** (`gemini-3.8-flash`), **`distill-local`** OpenAI-compatible servers, or the Docker-hardened **Two-Pass Local Teacher Hopper** (`local_teacher/`). Enforces strict `Local` / `Cloud` / `Both` isolation, a **27-tag `event_type` taxonomy**, **10-mode `ui_mode` enum**, teacher **`threat_level` (`T0`–`T4`)**, and native Gemma 4 `<|channel>thought\n...\n<channel|>` traces without overwriting ground-truth actions.
+4. **Dataset Formatter (`format_dataset.py` — Control &amp; Stateful SWA):** Streams raw captures directly from disk (sample-rate-adaptive anti-alias FIR filtering, trailing-200 ms stall clamping, `stale_dxgi` &amp; alt-tab filtering) into either Control-baseline `dataset.jsonl` (`1280×720`) **or** **`--stateful` 16–24 tick SWA trajectories** (`stateful_trajectories.jsonl` with `DeterministicArbiter` headers, `864×480` gameplay + `1056×576` safe menus, native-scaled cursor painting, `L0`/`L1`/`L2` thought parity, and telemetry/action dropout).
+5. **GemPlay (Live Agent — Local Server, C++ SWA Runner &amp; API):** Configures **Gemma 4 12B Unified** via **`EchoSight C++ SWA`** (persistent **Launch / Stop SWA Server**, **Health Check `PING` / smoke check**, **Async MTP**, `image_max_tokens=266` default), standard HTTP (`Unsloth Studio` / `llama-server`), or any **OpenAI-compatible API** with fail-closed Windows DPAPI key encryption.
+6. **Health &amp; Settings (Tabs 6–7):** OS readiness dashboard (100% DPI scaling, Enhance Pointer Precision OFF, `WDA_EXCLUDEFROMCAPTURE`, DXGI, WASAPI, `WM_INPUT`), overlay/theme controls, DPAPI key opt-in, Think-Aloud Mic controls, per-game YAML profiles (`configs/game_profiles/`), and the configurable **Last-Chance Online/Anti-Cheat Safety Guard**.
+
+### All 7 Control Hub Tabs
 
 | 1. Recorder &amp; Session Preview | 2. 1:1 SendInput Replay |
 | :---: | :---: |
@@ -48,7 +68,7 @@ Large-scale game-agent research (such as ByteDance Seed's Lumine recipe) relies 
 | :---: | :---: |
 | ![3a. Distill Single Session](assets/screenshots/tab3_distill.png) | ![3b. Distill Local Hopper](assets/screenshots/tab3_distill_hopper.png) |
 
-| 4. Dataset Formatter (Control &amp; Distill Merge) | 5. GemPlay (Live Agent / API) |
+| 4. Dataset Formatter (Control &amp; Stateful SWA) | 5. GemPlay (C++ SWA Runner &amp; API) |
 | :---: | :---: |
 | ![4. Dataset Formatter](assets/screenshots/tab4_formatter.png) | ![5. GemPlay](assets/screenshots/tab5_gemplay.png) |
 
@@ -58,13 +78,72 @@ Large-scale game-agent research (such as ByteDance Seed's Lumine recipe) relies 
 
 ---
 
+## Action Token &amp; Stateful Turn Spec (Lumine vs. EchoSight)
+
+EchoSight preserves the core **Lumine 5 Hz &rarr; 30 Hz** action-chunk contract verbatim in Control-baseline `dataset.jsonl`, and extends it in **`--stateful` V1** (`stateful_trajectories.jsonl`) for audio-visual perception, reflex safety, and split-layer SWA inference.
+
+### Core Action Token (Lumine Spec)
+Every 200 ms observation window (5 Hz) maps to six 33.33 ms control slices (30 Hz):
+```text
+<|action_start|> dX dY dZ ; k1 ; k2 ; k3 ; k4 ; k5 ; k6 <|action_end|>
+```
+* **`dX`, `dY`:** Summed raw relative mouse movement counts across the 200 ms window (`WM_INPUT`).
+* **`dZ`:** Summed mouse wheel scroll notches (`+` up / `-` down).
+* **`k1`–`k6`:** Active held keyboard/mouse inputs for each 33.33 ms slice (`None` when idle).
+
+### Where EchoSight Stateful V1 Deviates from Lumine
+
+| Dimension | Lumine Spec (Control Baseline) | EchoSight Stateful V1 (`--stateful`) |
+| :--- | :--- | :--- |
+| **Modalities** | Vision + text only | **Native Vision + Causal 200 ms 16 kHz Audio** (WASAPI loopback) + stereo L/R &amp; spike tags (`AUD:L2/R7`, `AUD:SPK_L7`) |
+| **Input Resolution** | `1280×720` (uniform) | **Single-pass `864×480`** (`img=192` gameplay sweet spot) + **`1056×576`** (`img=266` safe-menu `inspect_hi_res()`) |
+| **Per-Tick Telemetry** | None (raw frames only) | **5-slot Layer 2 Arbiter header:** `[THREAT CTRL CUR AUD THINK]` with 25% random sentinel dropout (`T?`, `?`, `AUD:?`) |
+| **Cursor Grounding** | Raw game cursor only | **3-state `CUR` (`FREE` / `LOCK` / `?`)** + native-scaled high-contrast sonar cursor overlay on `CUR:FREE` |
+| **Assistant Output** | `<|action_start|> ... <|action_end|>` | **Gemma 4 thought channel + threat prefix:** `<|channel>thought\n...\n<channel|>T0..T4 <|action_start|> ... <|action_end|>` |
+| **Thinking Control** | Model-driven / always-on | **Arbiter-gated `L0`/`L1`/`L2`** with hardwired `L0` empty-thought prefill and **`T4` damage reflex lockout** |
+| **Context Packing** | Short clips / full-attention | **16–24 tick SWA trajectories** (`~2–3K` tokens crossing Gemma 4's 1,024-token SWA boundary) + **35% action-history dropout** |
+| **Serving &amp; Tuning** | Multi-GPU full fine-tune + HTTP | **Consumer single-GPU LoRA** + **Isolated Thin C++ SWA Runner** (binary RGB24/PCM IPC + `draft-mtp`, `~135 ms` TTFT) |
+
+### Example Comparison
+
+**Control Baseline (`dataset.jsonl` — Lumine Spec):**
+```json
+{"session_id": "2026-12-18_palworld_exploration_01", "game": "Palworld", "tag": "exploration", "window_idx": 42, "image": "2026-12-18_palworld_exploration_01/frames/000042.jpg", "audio": "2026-12-18_palworld_exploration_01/audio/000042.wav", "action_token": "<|action_start|> 92 0 0 ; Shift W ; Shift W ; Shift W ; F W ; F W ; F <|action_end|>"}
+```
+
+**EchoSight Stateful V1 (`stateful_trajectories.jsonl` — Turn Example):**
+```text
+User:      <image 864x480> <audio 200ms 16kHz> [T0 OK LOCK AUD:L2/R7 L0]
+Assistant: <|channel>thought
+<channel|>T1 <|action_start|> 92 0 0 ; Shift W ; Shift W ; Shift W ; F W ; F W ; F <|action_end|>
+```
+*(When the Arbiter opens `L1`/`L2` — e.g., menu entry or `STALL`/`RECOVERY_1` — the thought block is populated; when `THREAT == T4`, `L0` is hard-locked so reflex latency is never stalled by reasoning.)*
+
+---
+
+## Current Status &amp; Milestones
+
+> **Safety &amp; Anti-Cheat Disclaimer:** Intended strictly for **single-player / offline** gameplay research and local benchmarking. **Not recommended or supported for use with anti-cheat-protected or online/multiplayer games.** Even standard Windows user-mode input (`SendInput`) can violate game Terms of Service or trigger anti-cheat detection—always close `EchoSight.exe` before launching any online or protected title. See [SECURITY.md](SECURITY.md).
+
+* **5-Game 20 h Pilot Corpus:** Targeted, English-UI single-player gameplay across **Cyberpunk 2077**, **Palworld**, **Sons of the Forest**, **Schedule 1**, and **Dying Light 2** (with bundled per-game keybinding/goal profiles in `configs/game_profiles/*.yaml`).
+* **Milestones:**
+  * [x] **Harness &amp; Hub (`EchoSight // GemPlay`):** Modular desktop Control Hub, Guided Setup Wizard, selectable WASAPI audio + stereo fold-down, variable capture resolution (up to native 1440p), click-through `WDA_EXCLUDEFROMCAPTURE` HUD, DPAPI key encryption, CI lint &amp; unit tests.
+  * [x] **Milestone 2 (Live Verified on *Palworld*):** Passive 5 Hz / 30 Hz recorder, 1:1 `SendInput` replay verification, and streaming `format_dataset.py` Control-baseline pipeline.
+  * [x] **v0.6.1 Stateful Architecture, Layer 2 Arbiter &amp; SWA Runner (`RF-001`–`RF-007`):** Verified thin C++ SWA runner ([runtime/echosight_runner.cpp](runtime/echosight_runner.cpp)), Tab 5 `EchoSight C++ SWA` Launch/Stop/PING/Async MTP controls, Layer 2 `DeterministicArbiter` ([src/echosight/arbiter.py](src/echosight/arbiter.py)), `--stateful` 16–24 tick trajectory packer (`format_dataset.py`), teacher `threat_level` (`T0`–`T4`), Think-Aloud Mic narration pipeline, and full adversarial audit fixes (**125 passing tests**).
+  * [ ] **Milestone 3 (In Progress):** Passively accumulate the 15–30 hour 5-game pilot corpus.
+  * [ ] **Milestone 4:** Unsloth BF16 LoRA (`r=64`/`128` on Colab/cloud) or 4-bit QLoRA (local R9700) fine-tune &amp; GGUF adapter export for Gemma 4 12B Unified (`UD-Q4_K_XL` / `Q8_0`).
+  * [ ] **Milestone 5:** Closed-loop `GemPlay` 5 Hz streaming inference + one-key DAgger human-takeover logging *(plus slated CUDA-backed `llama.cpp` SWA runner option for NVIDIA users)*.
+  * [ ] **Phase 2 A/B Experiments:** Log-scaled mouse buckets, transition oversampling, foveated dual-crop vision, and 8-px self-HUD telemetry strip.
+
+---
+
 ## Online &amp; Anti-Cheat Last-Chance Safety Guard
 
 EchoSight includes a built-in, **pure Windows user-mode** safety net (enabled by default in both the **First-Run Setup Wizard** and **Tab 7: Settings**) in case you forget to close `EchoSight.exe` before launching an online or anti-cheat-protected game:
 
 * **Zero Invasive APIs:** Polls every **1 second** using strictly read-only standard Windows APIs: `CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS)` (executable names only — **zero `OpenProcess` calls**), read-only Service Control Manager (SCM) status checks (`OpenSCManagerW(SC_MANAGER_CONNECT)` + `QueryServiceStatus` for `SERVICE_RUNNING` only — never blocking on stopped services or idle boot-resident kernel drivers like `vgk.sys`), and `EnumWindows` / `GetWindowTextW` (ignoring browsers, VS Code, terminals, Discord, Steam, `vgtray.exe`, and EchoSight itself to avoid false positives).
-* **Auto-Exit on Anti-Cheat (Toggleable, Default ON):** If an active per-session anti-cheat runtime launches, EchoSight immediately halts any recording/replay, releases all held keys, logs the trigger to `%APPDATA%\EchoSight\logs\echosight.log`, and **closes `EchoSight.exe` automatically**.
-* **Last-Chance Alert on Protected Titles:** If a protected online game window or `.exe` opens (or Auto-Exit is toggled OFF), EchoSight immediately halts capture/replay, releases all held keys, and pops a top-most warning dialog with a 1-click **"Close EchoSight Now (Recommended)"** button.
+* **Auto-Exit on Anti-Cheat (Toggleable, Default ON):** If an active per-session anti-cheat runtime launches, EchoSight immediately halts any recording/replay/SWA server, releases all held keys, logs the trigger to `%APPDATA%\EchoSight\logs\echosight.log`, and **closes `EchoSight.exe` automatically**.
+* **Last-Chance Alert on Protected Titles:** If a protected online game window or `.exe` opens (or Auto-Exit is toggled OFF), EchoSight immediately halts capture/replay/SWA server, releases all held keys, and pops a top-most warning dialog with a 1-click **"Close EchoSight Now (Recommended)"** button.
 * **Configurable Watchlist:** Inspect all monitored entries via the dropdown in **Tab 7 (`Settings`)**, add custom `.exe` / window titles, override entries *(not recommended)*, or restore built-in defaults in one click.
 
 <p align="center">
@@ -144,38 +223,7 @@ EchoSight includes a built-in, **pure Windows user-mode** safety net (enabled by
 
 ---
 
-## Current Status & Milestones
-
-> **Safety &amp; Anti-Cheat Disclaimer:** Intended strictly for **single-player / offline** gameplay research and local benchmarking. **Not recommended or supported for use with anti-cheat-protected or online/multiplayer games.** Even standard Windows user-mode input (`SendInput`) can violate game Terms of Service or trigger anti-cheat detection—always close `EchoSight.exe` before launching any online or protected title. See [SECURITY.md](SECURITY.md).
-
-* **5-Game 20 h Pilot Corpus:** Targeted, English-UI single-player gameplay across **Cyberpunk 2077**, **Palworld**, **Sons of the Forest**, **Schedule 1**, and **Dying Light 2** (with bundled per-game keybinding/goal profiles in `configs/game_profiles/*.yaml`).
-* **Milestones:**
-  * [x] **Harness &amp; Hub (`EchoSight // GemPlay`):** Modular desktop Control Hub, Guided Setup Wizard, selectable WASAPI audio + stereo fold-down, variable capture resolution, click-through `WDA_EXCLUDEFROMCAPTURE` HUD, DPAPI key encryption, CI lint &amp; unit tests.
-  * [x] **Milestone 2 (Live Verified on *Palworld*):** Passive 5 Hz / 30 Hz recorder, 1:1 `SendInput` replay verification, and streaming `format_dataset.py` Control-baseline pipeline.
-  * [x] **v0.6.1 Stateful Architecture, Layer 2 Arbiter &amp; SWA Runner (`RF-001`–`RF-007`):** Verified stateful Gemma 4 12B C++ runner (`runtime/echosight_runner.cpp` + `src/echosight/swa_runner.py`), Tab 5 `EchoSight C++ SWA` Launch/Stop/PING/Async MTP controls, Layer 2 `DeterministicArbiter` (`src/echosight/arbiter.py`), `--stateful` 16–24 tick trajectory packer (`format_dataset.py`), teacher `threat_level` (`T0`–`T4`), and full adversarial audit fixes (`125` passing tests).
-  * [ ] **Milestone 3 (In Progress):** Passively accumulate the 15–30 hour 5-game pilot corpus.
-  * [ ] **Milestone 4:** Unsloth BF16 LoRA (`r=64`/`128` on Colab/cloud) or 4-bit QLoRA (local R9700) fine-tune &amp; GGUF adapter export for Gemma 4 12B Unified (`UD-Q4_K_XL` / `Q8_0`).
-  * [ ] **Milestone 5:** Closed-loop `GemPlay` 5 Hz streaming inference + DAgger human-takeover logging *(plus slated CUDA-backed `llama.cpp` SWA runner option for NVIDIA users)*.
-  * [ ] **Phase 2 A/B Experiments:** Log-scaled mouse buckets, transition oversampling &amp; action-history dropout, stereo `[AUDIO:L80]`/`[AUDIO:R60]` tags, foveated dual-crop vision, and 8-px self-HUD telemetry strip.
-
----
-
-## v0.6.0 Empirical Findings &amp; Architecture Adjustments (`RF-001`–`RF-007`)
-
-Real hardware benchmarking on the dedicated **AMD Radeon AI PRO R9700 (32 GB, `ROCm1`, `-30%` PL, ASPM OFF)** drove four concrete architectural adjustments over the initial stateless 4-frame baseline (full reproducible logs in [RESEARCH_FINDINGS.md](RESEARCH_FINDINGS.md) and locked spec in [docs/STATEFUL_V1_HARNESS_PLAN.md](docs/STATEFUL_V1_HARNESS_PLAN.md)):
-
-<p align="center">
-  <img src="assets/echosight_v060_architecture.png" alt="EchoSight v0.6.0 Stateful Gemma 4 12B Architecture & RF-007 Benchmarks" width="960" />
-</p>
-
-1. **Isolated Thin C++ SWA Runner (`2.25×–3.79×` Faster Stateful TTFT — `RF-007`):** Standard OpenAI `/v1/chat/completions` history re-sent base64 JPEGs and stripped prior `input_audio`, causing a `+126–608 ms` stateful TTFT penalty. Linking a lean standalone C++ runner (`runtime/echosight_runner.cpp` + `src/echosight/swa_runner.py`, toggleable in **Tab 5: GemPlay**) directly against isolated prebuilt ROCm 7 DLLs (`llama.dll`, `mtmd.dll`, `llama-common.dll`, `ggml-hip.dll`) with **Pinned Zone A (`0..P`)**, a **true 1,024-token SWA ring buffer (`swa_full=false`)**, **raw RGB24 + F32 PCM binary IPC**, **native `draft-mtp` (`n_max=6`)**, and **hardwired L0 prefill (`<|channel>thought\n<channel|>`)** dropped stateful TTFT from **`315 → 140 ms`** (`img=80`) and **`826 → 218 ms`** (`img=266`) with zero rollover stutter past 1,024 tokens.
-2. **Real-Frame Vision Sweet Spot (`img=192` Single-Pass `864×480`):** Zero-shot legibility tests on real 1080p *Cyberpunk 2077* combat &amp; inventory frames proved `img=80` hallucinated HUD numbers (`100/100`), `img=128` had minor single-digit slips (`95 → 56`), while **`img=192`** read **100% exact HP/ammo/menu text** (`130`, `012/0570`, `95`, `012/0540`, `5 LEVEL`, `3 STREET CRED`). Single-pass `cv2.INTER_AREA` downscaling (`1080p → 864×480`, aligned to Gemma 4's `48×48` effective patch stride) cut image-only TTFT to **`135.2 ms`** (`-6.8 ms`) and halved IPC bytes (`2.76 → 1.24 MB`), reserving `img=266` (`1056×576`) for safe-menu `inspect_hi_res()`.
-3. **Resilient 5-Slot Plain-Text Arbiter (`[THREAT CTRL CUR AUD THINK]`):** Replaced `<unused*>` embedding surgery with a compact, scaffoldable plain-text header (100% training coverage + 20–30% dropout to neutral sentinels `T?`, `CUR:?`, `AUD:?`). Real *Cyberpunk 2077* captures showed `cursor_visible=True` on `0 / 9,132` frames (software cursor), directly motivating the 3-state **`CUR:?`** sentinel. Added **`T4` damage reflex lockout** (`L0` forced), **`T1 → T0` 2-minute calm decay**, and motion-coupled `STALL`/`LOOP_WARN → RECOVERY_1` gating.
-4. **SFT &amp; Live Parity:** Keep raw recordings untouched at 1080p; format Milestone 4 SFT into **16–24 tick packed trajectories** (`~2–3K` tokens so local SWA crosses the 1,024-token boundary and global layers practice attending back to pinned Zone A) with matching `864×480` frames, `30–50%` action-history dropout, and **one-key DAgger takeover** planned for Milestone 5.
-
----
-
-## Optional Two-Pass Local Teacher &amp; Read-Only Hopper Architecture (v0.5.0)
+## Optional Two-Pass Local Teacher &amp; Read-Only Hopper Architecture
 
 `EchoSight.exe` stays a lightweight Windows app with zero Docker or PyTorch dependencies bundled. For users who want to self-host an **automated, zero-thrashing local distillation pipeline** alongside EchoSight, the repository includes the optional `local_teacher/` architecture (Docker-sandboxed with kernel-enforced `:ro` raw dataset mounts):
 
@@ -263,7 +311,7 @@ flowchart TB
 - **Pass 1 Audio (`.audio.jsonl`):** `{"clip_id":"...","t_start":3.2,"t_end":3.5,"src":["ced","clap2"],"sfx":"gunshot","p":0.91,"dialogue":null}`
 - **Pass 1 Vision (`.visual.jsonl`):** `{"clip_id":"...","game":"palworld","duration_s":30.0,"t":3.2,"visual":"crosshair on target; muzzle flash","hud":"HP 851/851; Pal Sphere 51"}`
 - **Pass 2 Minified Sequence (`prefix_action.jsonl`):** `{"clip":"...","hero":false,"seq":[{"t":3.2,"a":"combat_fire_hit","src":"v+a+i"}]}`
-- **Pass 2 Gemma 4 SFT (`train_gemma4_local.jsonl`):** 4-frame recorded `frame_rel` refs + segment-aware `audio_slice` + validated 10-mode `ui_mode` + first-person `<|channel>thought\n...\n<channel|><|action_start|>...<|action_end|>`
+- **Pass 2 Gemma 4 SFT (`train_gemma4_local.jsonl`):** 4-frame recorded `frame_rel` refs + segment-aware `audio_slice` + validated 10-mode `ui_mode` + teacher `threat_level` (`T0`–`T4`) + first-person `<|channel>thought\n...\n<channel|><|action_start|>...<|action_end|>`
 
 ---
 
@@ -274,7 +322,7 @@ EchoSight works on **any modern Windows 10/11 PC** (NVIDIA, AMD, or Intel displa
 * **OS:** Windows 10 / 11 (64-bit) with Python 3.11+ (or standalone `EchoSight.exe`).
 * **Display &amp; Audio:** Any DXGI-compatible GPU and active Windows audio output (variable capture resolution from `540p` up to native `1440p+`).
 * **Storage:** ~8 GB/hr observed at 1080p (plan ~10–14 GB/hr for native 1440p captures, or ~160–250 GB for a 20-hour pilot); configurable to any drive in Setup with automatic `<1 GB` low-disk stop protection.
-* **Inference (Optional — for Milestone 5 GemPlay):** Any local OpenAI-compatible server (`llama.cpp`, Unsloth Studio, vLLM, LM Studio, Ollama on NVIDIA or AMD GPUs) **or** any remote OpenAI-compatible API key.
+* **Inference (Optional — for Milestone 5 GemPlay):** Isolated **EchoSight C++ SWA Runner** ([runtime/README.md](runtime/README.md), verified on ROCm 7; CUDA option slated), any local OpenAI-compatible server (`llama.cpp`, Unsloth Studio, vLLM, LM Studio, Ollama on NVIDIA or AMD GPUs), **or** any remote OpenAI-compatible API key.
 
 <details>
 <summary>Author's PoC Reference Rig (Dual-AMD Local Setup)</summary>
@@ -304,12 +352,13 @@ pip install -e ".[dev]"
 python -m echosight.hub
 ```
 
-### Option B: Build Standalone `EchoSight.exe`
+### Option B: Build Standalone `EchoSight.exe` (&amp; Optional C++ SWA Runner)
 ```powershell
 .\.venv\Scripts\python.exe scripts\build_exe.py
 # Output: dist\EchoSight.exe (built with --noupx, certifi CA bundle, and rotating crash logs)
 ```
-> **Note on Windows SmartScreen:** Locally built `EchoSight.exe` binaries are unsigned (`codesign_identity=None`), so Windows SmartScreen may show an "Unknown publisher" prompt on another machine. Build locally from source (or run directly via `python -m echosight.hub`) if you prefer transparent Python execution. Runtime logs and unhandled tracebacks are written to `%APPDATA%\EchoSight\logs\echosight.log`.
+> **Note on Windows SmartScreen:** Locally built `EchoSight.exe` binaries are unsigned (`codesign_identity=None`), so Windows SmartScreen may show an "Unknown publisher" prompt on another machine. Build locally from source (or run directly via `python -m echosight.hub`) if you prefer transparent Python execution. Runtime logs and unhandled tracebacks are written to `%APPDATA%\EchoSight\logs\echosight.log`.  
+> **Optional C++ SWA Runner:** See [runtime/README.md](runtime/README.md) for MSVC x64 build instructions for `echosight_runner.exe`.
 
 ### Headless CLI Tools
 ```powershell
@@ -344,49 +393,6 @@ python -m echosight.format_dataset `
 # Offline deterministic Layer 2 Arbiter replay check on recorded sessions
 python scripts/eval_arbiter_replay.py D:\EchoSightData\raw\Palworld\exploration\2026-12-18\<SESSION_ID>
 ```
-
----
-
-## Action Token &amp; Stateful Turn Spec (Lumine vs. EchoSight)
-
-EchoSight keeps the core **Lumine 5 Hz → 30 Hz** action-chunk contract intact (used verbatim in Control-baseline `dataset.jsonl`), and extends it in **`--stateful` V1** (`stateful_trajectories.jsonl`) for audio-visual perception, reflex safety, and consumer-GPU SWA inference.
-
-### Core Action Token (Lumine Spec)
-Every 200 ms observation window (5 Hz) maps to six 33.33 ms control slices (30 Hz):
-```text
-<|action_start|> dX dY dZ ; k1 ; k2 ; k3 ; k4 ; k5 ; k6 <|action_end|>
-```
-* **`dX`, `dY`:** Summed raw relative mouse movement counts across the 200 ms window (`WM_INPUT`).
-* **`dZ`:** Summed mouse wheel scroll notches (`+` up / `-` down).
-* **`k1`–`k6`:** Active held keyboard/mouse inputs for each 33.33 ms slice (`None` when idle).
-
-### Where EchoSight Stateful V1 Deviates from Lumine
-
-| Dimension | Lumine Spec (Control Baseline) | EchoSight Stateful V1 (`--stateful`) |
-| :--- | :--- | :--- |
-| **Modalities** | Vision + text only | **Native Vision + Causal 200 ms 16 kHz Audio** (WASAPI loopback) + stereo L/R &amp; spike tags (`AUD:L2/R7`, `AUD:SPK_L7`) |
-| **Input Resolution** | `1280×720` (uniform) | **Single-pass `864×480`** (`img=192` gameplay sweet spot) + **`1056×576`** (`img=266` safe-menu `inspect_hi_res()`) |
-| **Per-Tick Telemetry** | None (raw frames only) | **5-slot Layer 2 Arbiter header:** `[THREAT CTRL CUR AUD THINK]` with 25% random sentinel dropout (`T?`, `?`, `AUD:?`) |
-| **Cursor Grounding** | Raw game cursor only | **3-state `CUR` (`FREE` / `LOCK` / `?`)** + native-scaled high-contrast sonar cursor overlay on `CUR:FREE` |
-| **Assistant Output** | `<|action_start|> ... <|action_end|>` | **Gemma 4 thought channel + threat prefix:** `<|channel>thought\n...\n<channel|>T0..T4 <|action_start|> ... <|action_end|>` |
-| **Thinking Control** | Model-driven / always-on | **Arbiter-gated `L0`/`L1`/`L2`** with hardwired `L0` empty-thought prefill and **`T4` damage reflex lockout** |
-| **Context Packing** | Short clips / full-attention | **16–24 tick SWA trajectories** (`~2–3K` tokens crossing Gemma 4's 1,024-token SWA boundary) + **35% action-history dropout** |
-| **Serving &amp; Tuning** | Multi-GPU full fine-tune + HTTP | **Consumer single-GPU LoRA** + **Isolated Thin C++ SWA Runner** (binary RGB24/PCM IPC + `draft-mtp`, `~135 ms` TTFT) |
-
-### Example Comparison
-
-**Control Baseline (`dataset.jsonl` — Lumine Spec):**
-```json
-{"session_id": "2026-12-18_palworld_exploration_01", "game": "Palworld", "tag": "exploration", "window_idx": 42, "image": "2026-12-18_palworld_exploration_01/frames/000042.jpg", "audio": "2026-12-18_palworld_exploration_01/audio/000042.wav", "action_token": "<|action_start|> 92 0 0 ; Shift W ; Shift W ; Shift W ; F W ; F W ; F <|action_end|>"}
-```
-
-**EchoSight Stateful V1 (`stateful_trajectories.jsonl` — Turn Example):**
-```text
-User:      <image 864x480> <audio 200ms 16kHz> [T0 OK LOCK AUD:L2/R7 L0]
-Assistant: <|channel>thought
-<channel|>T1 <|action_start|> 92 0 0 ; Shift W ; Shift W ; Shift W ; F W ; F W ; F <|action_end|>
-```
-*(When the Arbiter opens `L1`/`L2` — e.g., menu entry or `STALL`/`RECOVERY_1` — the thought block is populated; when `THREAT == T4`, `L0` is hard-locked so reflex latency is never stalled by reasoning.)*
 
 ---
 
