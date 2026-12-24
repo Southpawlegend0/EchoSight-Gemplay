@@ -160,6 +160,21 @@ EchoSight includes a built-in, **pure Windows user-mode** safety net (enabled by
 
 ---
 
+## v0.6.0 Empirical Findings &amp; Architecture Adjustments (`RF-001`–`RF-007`)
+
+Real hardware benchmarking on the dedicated **AMD Radeon AI PRO R9700 (32 GB, `ROCm1`, `-30%` PL, ASPM OFF)** drove four concrete architectural adjustments over the initial stateless 4-frame baseline (full reproducible logs in [RESEARCH_FINDINGS.md](RESEARCH_FINDINGS.md) and locked spec in [docs/STATEFUL_V1_HARNESS_PLAN.md](docs/STATEFUL_V1_HARNESS_PLAN.md)):
+
+<p align="center">
+  <img src="assets/echosight_v060_architecture.png" alt="EchoSight v0.6.0 Stateful Gemma 4 12B Architecture & RF-007 Benchmarks" width="960" />
+</p>
+
+1. **Isolated Thin C++ SWA Runner (`2.25×–3.79×` Faster Stateful TTFT — `RF-007`):** Standard OpenAI `/v1/chat/completions` history re-sent base64 JPEGs and stripped prior `input_audio`, causing a `+126–608 ms` stateful TTFT penalty. Linking a lean standalone C++ runner (`runtime/echosight_runner.cpp` + `src/echosight/swa_runner.py`, toggleable in **Tab 5: GemPlay**) directly against isolated prebuilt ROCm 7 DLLs (`llama.dll`, `mtmd.dll`, `llama-common.dll`, `ggml-hip.dll`) with **Pinned Zone A (`0..P`)**, a **true 1,024-token SWA ring buffer (`swa_full=false`)**, **raw RGB24 + F32 PCM binary IPC**, **native `draft-mtp` (`n_max=6`)**, and **hardwired L0 prefill (`<|channel>thought\n<channel|>`)** dropped stateful TTFT from **`315 → 140 ms`** (`img=80`) and **`826 → 218 ms`** (`img=266`) with zero rollover stutter past 1,024 tokens.
+2. **Real-Frame Vision Sweet Spot (`img=192` Single-Pass `864×480`):** Zero-shot legibility tests on real 1080p *Cyberpunk 2077* combat &amp; inventory frames proved `img=80` hallucinated HUD numbers (`100/100`), `img=128` had minor single-digit slips (`95 → 56`), while **`img=192`** read **100% exact HP/ammo/menu text** (`130`, `012/0570`, `95`, `012/0540`, `5 LEVEL`, `3 STREET CRED`). Single-pass `cv2.INTER_AREA` downscaling (`1080p → 864×480`, aligned to Gemma 4's `48×48` effective patch stride) cut image-only TTFT to **`135.2 ms`** (`-6.8 ms`) and halved IPC bytes (`2.76 → 1.24 MB`), reserving `img=266` (`1056×576`) for safe-menu `inspect_hi_res()`.
+3. **Resilient 5-Slot Plain-Text Arbiter (`[THREAT CTRL CUR AUD THINK]`):** Replaced `<unused*>` embedding surgery with a compact, scaffoldable plain-text header (100% training coverage + 20–30% dropout to neutral sentinels `T?`, `CUR:?`, `AUD:?`). Real *Cyberpunk 2077* captures showed `cursor_visible=True` on `0 / 9,132` frames (software cursor), directly motivating the 3-state **`CUR:?`** sentinel. Added **`T4` damage reflex lockout** (`L0` forced), **`T1 → T0` 2-minute calm decay**, and motion-coupled `STALL`/`LOOP_WARN → RECOVERY_1` gating.
+4. **SFT &amp; Live Parity:** Keep raw recordings untouched at 1080p; format Milestone 4 SFT into **16–24 tick packed trajectories** (`~2–3K` tokens so local SWA crosses the 1,024-token boundary and global layers practice attending back to pinned Zone A) with matching `864×480` frames, `30–50%` action-history dropout, and **one-key DAgger takeover** planned for Milestone 5.
+
+---
+
 ## Optional Two-Pass Local Teacher &amp; Read-Only Hopper Architecture (v0.5.0)
 
 `EchoSight.exe` stays a lightweight Windows app with zero Docker or PyTorch dependencies bundled. For users who want to self-host an **automated, zero-thrashing local distillation pipeline** alongside EchoSight, the repository includes the optional `local_teacher/` architecture (Docker-sandboxed with kernel-enforced `:ro` raw dataset mounts):
