@@ -94,6 +94,39 @@ static llama_token argmax_logits(const float * logits, int32_t n_vocab) {
     return static_cast<llama_token>(best);
 }
 
+static bool decode_batch_with_spec(
+    llama_context * ctx,
+    common_speculative * spec,
+    common_batch & batch,
+    bool async_mtp,
+    bool has_output
+) {
+    if (spec && async_mtp) {
+        common_speculative_sync(spec);
+    }
+    int32_t ret = llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+    if (ret != 0) {
+        return false;
+    }
+    if (has_output && spec && async_mtp && common_speculative_can_overlap_target(spec)) {
+        common_speculative_process_overlap(spec, batch);
+        llama_synchronize(ctx);
+        common_speculative_finish_target_read(spec);
+    } else {
+        if (has_output) {
+            llama_synchronize(ctx);
+        }
+        if (spec) {
+            if (async_mtp) {
+                common_speculative_process_async(spec, batch);
+            } else {
+                common_speculative_process(spec, batch);
+            }
+        }
+    }
+    return true;
+}
+
 static bool eval_tokens(
     llama_context * ctx,
     common_speculative * spec,
@@ -101,23 +134,25 @@ static bool eval_tokens(
     size_t n_toks,
     llama_pos & n_past,
     int32_t n_batch,
-    bool logits_last
+    bool logits_last,
+    bool async_mtp = false
 ) {
     if (n_toks == 0) return true;
     size_t off = 0;
     while (off < n_toks) {
         size_t chunk = std::min<size_t>(n_toks - off, static_cast<size_t>(n_batch));
         common_batch batch(ctx);
+        bool chunk_has_out = false;
         for (size_t i = 0; i < chunk; ++i) {
             bool is_last = logits_last && (off + i + 1 == n_toks);
+            if (is_last) chunk_has_out = true;
             batch.add(toks[off + i], n_past + static_cast<llama_pos>(i), 0, is_last);
         }
-        if (llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0) {
+        if (!decode_batch_with_spec(ctx, spec, batch, async_mtp, chunk_has_out)) {
             return false;
         }
-        llama_synchronize(ctx);
-        if (spec) {
-            common_speculative_process(spec, batch);
+        if (spec && async_mtp && !chunk_has_out) {
+            common_speculative_sync(spec);
         }
         n_past += static_cast<llama_pos>(chunk);
         off += chunk;
@@ -287,14 +322,20 @@ int main(int argc, char ** argv) {
         );
     }
 
+    const char * env_async = std::getenv("ECHOSIGHT_ASYNC_MTP");
+    const bool async_mtp = (env_async != nullptr && std::strcmp(env_async, "1") == 0);
+    const bool mtp_overlap = (spec != nullptr && async_mtp && common_speculative_can_overlap_target(spec));
+
     const double load_ms = ms_since(t_load0);
     std::printf(
-        "{\"ok\":true,\"event\":\"READY\",\"load_ms\":%.1f,\"n_ctx\":%d,\"swa_full\":%s,\"n_swa\":%d,\"mtp_n_max\":%d,\"img_max_tok\":%d}\n",
+        "{\"ok\":true,\"event\":\"READY\",\"load_ms\":%.1f,\"n_ctx\":%d,\"swa_full\":%s,\"n_swa\":%d,\"mtp_n_max\":%d,\"async_mtp\":%s,\"mtp_overlap\":%s,\"img_max_tok\":%d}\n",
         load_ms,
         n_ctx,
         params.swa_full ? "true" : "false",
         llama_model_n_swa(model),
         spec_n_max,
+        async_mtp ? "true" : "false",
+        mtp_overlap ? "true" : "false",
         params.image_max_tokens
     );
     std::fflush(stdout);
@@ -311,6 +352,23 @@ int main(int argc, char ** argv) {
             std::printf("{\"ok\":true,\"cmd\":\"QUIT\"}\n");
             std::fflush(stdout);
             break;
+        }
+
+        if (std::strcmp(cmd, "PING") == 0) {
+            std::printf(
+                "{\"ok\":true,\"cmd\":\"PING\",\"n_past\":%d,\"zone_a_pos\":%d,\"n_ctx\":%d,"
+                "\"swa_full\":%s,\"mtp_n_max\":%d,\"async_mtp\":%s,\"mtp_overlap\":%s,\"img_max_tok\":%d}\n",
+                n_past,
+                zone_a_pos,
+                n_ctx,
+                params.swa_full ? "true" : "false",
+                spec_n_max,
+                async_mtp ? "true" : "false",
+                mtp_overlap ? "true" : "false",
+                params.image_max_tokens
+            );
+            std::fflush(stdout);
+            continue;
         }
 
         if (std::strcmp(cmd, "INIT") == 0) {
@@ -474,13 +532,9 @@ int main(int argc, char ** argv) {
                     batch.add(draft_tokens[i], n_past + 1 + static_cast<llama_pos>(i), 0, true);
                 }
 
-                if (llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0) {
+                if (!decode_batch_with_spec(ctx, spec, batch, async_mtp, true)) {
                     ok = false;
                     break;
-                }
-                llama_synchronize(ctx);
-                if (spec) {
-                    common_speculative_process(spec, batch);
                 }
 
                 const size_t n_draft = draft_tokens.size();
@@ -520,6 +574,10 @@ int main(int argc, char ** argv) {
 
                 if (matched_all) {
                     next_tok = argmax_logits(llama_get_logits_ith(ctx, static_cast<int32_t>(n_draft)), n_vocab);
+                }
+
+                if (spec && async_mtp) {
+                    common_speculative_sync(spec);
                 }
 
                 draft_acc_total += static_cast<int32_t>(n_accepted);

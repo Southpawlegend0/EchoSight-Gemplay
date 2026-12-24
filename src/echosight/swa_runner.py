@@ -9,9 +9,11 @@ hardwired L0 empty-thought prefill.
 from __future__ import annotations
 
 import json
+import os
 import struct
 import subprocess
 import tempfile
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -75,6 +77,7 @@ class SWARunnerConfig:
     image_max_tokens: int = 192
     mtp_enabled: bool = True
     mtp_n_max: int = 6
+    async_mtp: bool = True
     swa_full: bool = False
 
     def resolve_paths(self) -> tuple[str, str, str, str]:
@@ -148,6 +151,7 @@ class EchoSightSWARunner:
                 ]
             )
 
+        self._lock = threading.Lock()
         self._stderr_file = tempfile.NamedTemporaryFile(
             mode="wb",
             prefix="echosight_swa_runner_",
@@ -155,12 +159,20 @@ class EchoSightSWARunner:
             delete=False,
         )
         self._stderr_path = Path(self._stderr_file.name)
+        env = os.environ.copy()
+        if cfg.mtp_enabled and cfg.async_mtp:
+            env["ECHOSIGHT_ASYNC_MTP"] = "1"
+            env["LLAMA_MTP_OVERLAP_TARGET"] = "1"
+        else:
+            env["ECHOSIGHT_ASYNC_MTP"] = "0"
+            env["LLAMA_MTP_OVERLAP_TARGET"] = "0"
         creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         self.proc = subprocess.Popen(  # noqa: S603
             cmd,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=self._stderr_file,
+            env=env,
             bufsize=0,
             creationflags=creationflags,
         )
@@ -201,18 +213,31 @@ class EchoSightSWARunner:
             raise RuntimeError(f"SWA runner exited unexpectedly:\n{self._read_stderr_tail()}")
         return json.loads(line)
 
+    @property
+    def is_running(self) -> bool:
+        return hasattr(self, "proc") and self.proc.poll() is None
+
+    def ping(self) -> dict[str, Any]:
+        with self._lock:
+            stdin = self._stdin()
+            stdin.write(b"PING")
+            stdin.flush()
+            return self._read_json()
+
     def init_zone_a(self, system_prompt: str) -> dict[str, Any]:
-        stdin = self._stdin()
-        stdin.write(b"INIT")
-        self._send_str(system_prompt)
-        stdin.flush()
-        return self._read_json()
+        with self._lock:
+            stdin = self._stdin()
+            stdin.write(b"INIT")
+            self._send_str(system_prompt)
+            stdin.flush()
+            return self._read_json()
 
     def reset_zone_b(self) -> dict[str, Any]:
-        stdin = self._stdin()
-        stdin.write(b"RSTB")
-        stdin.flush()
-        return self._read_json()
+        with self._lock:
+            stdin = self._stdin()
+            stdin.write(b"RSTB")
+            stdin.flush()
+            return self._read_json()
 
     def tick(
         self,
@@ -225,45 +250,47 @@ class EchoSightSWARunner:
         reset_first: bool = False,
         stop_str: str = "<|action_end|>",
     ) -> dict[str, Any]:
-        stdin = self._stdin()
-        flags = (1 if l0_prefill else 0) | (2 if reset_first else 0)
-        stdin.write(b"TICK")
-        stdin.write(struct.pack("<III", flags, int(max_tokens), len(images_rgb)))
-        for img in images_rgb:
-            if img.ndim != 3 or img.shape[2] != 3:
-                raise ValueError(f"Expected HxWx3 RGB array, got {img.shape}")
-            c_img = np.ascontiguousarray(img, dtype=np.uint8)
-            h, w, _ = c_img.shape
-            stdin.write(struct.pack("<II", w, h))
-            stdin.write(c_img.tobytes())
-        if audio_f32 is not None and audio_f32.size > 0:
-            c_aud = np.ascontiguousarray(audio_f32.reshape(-1), dtype=np.float32)
-            stdin.write(struct.pack("<I", c_aud.size))
-            stdin.write(c_aud.tobytes())
-        else:
-            stdin.write(struct.pack("<I", 0))
-        self._send_str(user_text)
-        self._send_str(stop_str)
-        stdin.flush()
-        return self._read_json()
+        with self._lock:
+            stdin = self._stdin()
+            flags = (1 if l0_prefill else 0) | (2 if reset_first else 0)
+            stdin.write(b"TICK")
+            stdin.write(struct.pack("<III", flags, int(max_tokens), len(images_rgb)))
+            for img in images_rgb:
+                if img.ndim != 3 or img.shape[2] != 3:
+                    raise ValueError(f"Expected HxWx3 RGB array, got {img.shape}")
+                c_img = np.ascontiguousarray(img, dtype=np.uint8)
+                h, w, _ = c_img.shape
+                stdin.write(struct.pack("<II", w, h))
+                stdin.write(c_img.tobytes())
+            if audio_f32 is not None and audio_f32.size > 0:
+                c_aud = np.ascontiguousarray(audio_f32.reshape(-1), dtype=np.float32)
+                stdin.write(struct.pack("<I", c_aud.size))
+                stdin.write(c_aud.tobytes())
+            else:
+                stdin.write(struct.pack("<I", 0))
+            self._send_str(user_text)
+            self._send_str(stop_str)
+            stdin.flush()
+            return self._read_json()
 
     def close(self) -> None:
-        if hasattr(self, "proc") and self.proc.poll() is None:
+        with self._lock:
+            if hasattr(self, "proc") and self.proc.poll() is None:
+                try:
+                    if self.proc.stdin is not None:
+                        self.proc.stdin.write(b"QUIT")
+                        self.proc.stdin.flush()
+                    self.proc.wait(timeout=4)
+                except Exception:
+                    self.proc.kill()
             try:
-                if self.proc.stdin is not None:
-                    self.proc.stdin.write(b"QUIT")
-                    self.proc.stdin.flush()
-                self.proc.wait(timeout=4)
+                self._stderr_file.close()
             except Exception:
-                self.proc.kill()
-        try:
-            self._stderr_file.close()
-        except Exception:
-            pass
-        try:
-            self._stderr_path.unlink(missing_ok=True)
-        except OSError:
-            pass
+                pass
+            try:
+                self._stderr_path.unlink(missing_ok=True)
+            except OSError:
+                pass
 
     def __enter__(self) -> EchoSightSWARunner:
         return self

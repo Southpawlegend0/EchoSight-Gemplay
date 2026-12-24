@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import atexit
 import os
 import threading
 import time
@@ -16,6 +17,7 @@ from echosight.services.telemetry import TelemetrySnapshot
 from echosight.swa_runner import (
     DEFAULT_SWA_RUNNER_EXE,
     SWA_IMAGE_TOKEN_PRESETS,
+    EchoSightSWARunner,
     SWARunnerConfig,
     run_swa_smoke_check,
 )
@@ -45,7 +47,12 @@ class AgentTab(ctk.CTkFrame):
         self.swa_model_var = tk.StringVar(value=s.swa_runner_model_path)
         self.swa_device_var = tk.StringVar(value=s.swa_runner_device or "ROCm1")
         self.swa_img_tok_var = tk.StringVar(value=str(s.swa_runner_image_max_tokens))
+        self.swa_async_mtp_var = tk.BooleanVar(value=s.swa_runner_async_mtp)
         self.swa_full_var = tk.BooleanVar(value=s.swa_runner_swa_full)
+        self._swa_runner: EchoSightSWARunner | None = None
+        self._swa_lock = threading.Lock()
+        self._swa_busy = False
+        atexit.register(self._stop_swa_runner_sync)
         self.api_url_var = tk.StringVar(value=s.api_base_url)
         self.api_model_var = tk.StringVar(value=s.api_model_name)
         self.api_key_var = tk.StringVar(value=s.api_key)
@@ -181,6 +188,15 @@ class AgentTab(ctk.CTkFrame):
             command=self._save,
         )
         self.btn_save.pack(side="left", padx=(0, 10))
+        self.btn_swa_toggle = ctk.CTkButton(
+            bar,
+            text="▶ Launch SWA Server",
+            width=165,
+            fg_color=t.success,
+            hover_color="#059669",
+            text_color="#06131f",
+            command=self._toggle_swa_server,
+        )
         self.btn_ping = ctk.CTkButton(
             bar,
             text="Health Check (/v1/models)",
@@ -207,9 +223,17 @@ class AgentTab(ctk.CTkFrame):
         inner.pack(fill="x", padx=14, pady=12)
 
         mode = self._mode_key()
+        if hasattr(self, "btn_swa_toggle") and self.btn_swa_toggle.winfo_exists():
+            if mode == "echosight_runner":
+                if not self.btn_swa_toggle.winfo_ismapped():
+                    self.btn_swa_toggle.pack(side="left", before=self.btn_ping, padx=(0, 10))
+                self._refresh_swa_launch_btn()
+            else:
+                if self.btn_swa_toggle.winfo_ismapped():
+                    self.btn_swa_toggle.pack_forget()
         if hasattr(self, "btn_ping") and self.btn_ping.winfo_exists():
             self.btn_ping.configure(
-                text="Test SWA Runner (ROCm)" if mode == "echosight_runner" else "Health Check (/v1/models)"
+                text="Health Check (SWA)" if mode == "echosight_runner" else "Health Check (/v1/models)"
             )
 
         if mode == "local":
@@ -275,8 +299,15 @@ class AgentTab(ctk.CTkFrame):
             ).pack(side="left", padx=(0, 14))
             ctk.CTkSwitch(
                 opts_row,
-                text="--swa-full (OFF = 1024-tok ring buffer)",
+                text="Async MTP Overlap",
+                variable=self.swa_async_mtp_var,
+                command=self._save,
+            ).pack(side="left", padx=(0, 14))
+            ctk.CTkSwitch(
+                opts_row,
+                text="--swa-full (OFF = 1024-tok ring)",
                 variable=self.swa_full_var,
+                command=self._save,
             ).pack(side="left")
         else:
             ctk.CTkLabel(inner, text="API Base URL:", width=195, anchor="w").grid(
@@ -325,12 +356,20 @@ class AgentTab(ctk.CTkFrame):
     def _update_reflex_badge(self) -> None:
         t = self.ctx.theme
         think = "true" if self.thinking_var.get() else "false"
-        mtp = "ON" if self.mtp_var.get() else "OFF"
+        if not self.mtp_var.get():
+            mtp = "OFF"
+        elif self._mode_key() == "echosight_runner":
+            mtp = "Async" if self.swa_async_mtp_var.get() else "Sync"
+        else:
+            mtp = "ON"
         clr = t.accent if not self.thinking_var.get() else t.warn
         self.reflex_badge.configure(text=f"Reflex: enable_thinking={think} • MTP {mtp}", text_color=clr)
 
     def update_telemetry(self, snap: TelemetrySnapshot) -> None:
         """Reset GemPlay stub switch if F10 or Safety Guard returned state to IDLE/SAFETY GUARD (P1-8)."""
+        if snap.state == "SAFETY GUARD":
+            self._stop_swa_runner_sync()
+            self._refresh_swa_launch_btn()
         if self.gemplay_active_var.get() and snap.state not in ("AGENT_LIVE",):
             self.gemplay_active_var.set(False)
             self.gemplay_switch.configure(text="GemPlay Mode (Stub — M5 not active yet)")
@@ -397,6 +436,7 @@ class AgentTab(ctk.CTkFrame):
         self.swa_model_var.set(s.swa_runner_model_path)
         self.swa_device_var.set(s.swa_runner_device or "ROCm1")
         self.swa_img_tok_var.set(str(s.swa_runner_image_max_tokens))
+        self.swa_async_mtp_var.set(s.swa_runner_async_mtp)
         self.swa_full_var.set(s.swa_runner_swa_full)
         self.api_url_var.set(s.api_base_url)
         self.api_model_var.set(s.api_model_name)
@@ -435,6 +475,7 @@ class AgentTab(ctk.CTkFrame):
             s.swa_runner_image_max_tokens = int(self.swa_img_tok_var.get().strip())
         except ValueError:
             s.swa_runner_image_max_tokens = 192
+        s.swa_runner_async_mtp = bool(self.swa_async_mtp_var.get())
         s.swa_runner_swa_full = bool(self.swa_full_var.get())
         s.api_base_url = safe_api_url
         s.api_model_name = self.api_model_var.get().strip() or s.api_model_name
@@ -524,14 +565,13 @@ class AgentTab(ctk.CTkFrame):
 
         threading.Thread(target=_worker, name="EchoSightAgentPing", daemon=True).start()
 
-    def _ping_swa_runner(self) -> None:
-        t = self.ctx.theme
+    def _build_swa_config(self) -> SWARunnerConfig:
         s = self.ctx.settings
         try:
             img_tok = int(self.swa_img_tok_var.get().strip())
         except ValueError:
             img_tok = 192
-        cfg = SWARunnerConfig(
+        return SWARunnerConfig(
             runner_exe=self.swa_exe_var.get().strip() or DEFAULT_SWA_RUNNER_EXE,
             model_path=self.swa_model_var.get().strip(),
             mmproj_path=s.swa_runner_mmproj_path,
@@ -540,10 +580,164 @@ class AgentTab(ctk.CTkFrame):
             image_max_tokens=img_tok,
             mtp_enabled=bool(self.mtp_var.get()),
             mtp_n_max=s.swa_runner_mtp_n_max,
+            async_mtp=bool(self.swa_async_mtp_var.get()),
             swa_full=bool(self.swa_full_var.get()),
         )
+
+    def _is_swa_running(self) -> bool:
+        with self._swa_lock:
+            return self._swa_runner is not None and self._swa_runner.is_running
+
+    def _stop_swa_runner_sync(self) -> bool:
+        with self._swa_lock:
+            runner = self._swa_runner
+            self._swa_runner = None
+        if runner is not None:
+            runner.close()
+            return True
+        return False
+
+    def destroy(self) -> None:
+        self._stop_swa_runner_sync()
+        super().destroy()
+
+    def _refresh_swa_launch_btn(self) -> None:
+        if not (hasattr(self, "btn_swa_toggle") and self.btn_swa_toggle.winfo_exists()):
+            return
+        t = self.ctx.theme
+        if self._swa_busy:
+            self.btn_swa_toggle.configure(state="disabled")
+            return
+        self.btn_swa_toggle.configure(state="normal")
+        if self._is_swa_running():
+            self.btn_swa_toggle.configure(
+                text="■ Stop SWA Server",
+                fg_color=t.danger_bg,
+                hover_color="#7f1d1d",
+                text_color=t.danger_soft_text,
+            )
+        else:
+            self.btn_swa_toggle.configure(
+                text="▶ Launch SWA Server",
+                fg_color=t.success,
+                hover_color="#059669",
+                text_color="#06131f",
+            )
+
+    def _toggle_swa_server(self) -> None:
+        if self._swa_busy:
+            return
+        t = self.ctx.theme
+        if self._is_swa_running():
+            self._swa_busy = True
+            self._refresh_swa_launch_btn()
+            self.ping_lbl.configure(text="Stopping SWA server...", text_color=t.warn)
+
+            def _stop_worker() -> None:
+                self._stop_swa_runner_sync()
+                self._swa_busy = False
+                self.ctx.log("[GEMPLAY] Stopped EchoSight C++ SWA Runner.")
+                self.ctx.post_ui(
+                    lambda: (
+                        self._refresh_swa_launch_btn(),
+                        self._set_ping_ui("SWA Server Stopped", "muted", "SWA Tick: — ms (stopped)"),
+                    )
+                    if self.winfo_exists()
+                    else None
+                )
+
+            threading.Thread(target=_stop_worker, name="EchoSightSWAStop", daemon=True).start()
+            return
+
+        if not self.ctx.check_online_safety(None):
+            return
+
+        cfg = self._build_swa_config()
+        self._swa_busy = True
+        self._refresh_swa_launch_btn()
         self.btn_ping.configure(state="disabled")
-        self.ping_lbl.configure(text=f"Running SWA smoke check on {cfg.device}...", text_color=t.warn)
+        mtp_mode = "Async MTP" if (cfg.mtp_enabled and cfg.async_mtp) else ("Sync MTP" if cfg.mtp_enabled else "No MTP")
+        self.ping_lbl.configure(
+            text=f"Launching SWA server ({cfg.device} • img={cfg.image_max_tokens} • {mtp_mode})...",
+            text_color=t.warn,
+        )
+
+        def _start_worker() -> None:
+            try:
+                runner = EchoSightSWARunner(cfg)
+                sys_prompt = (
+                    "<|think|>\n"
+                    "You are EchoSight, an autonomous single-player game agent. "
+                    "Output: T0 <|action_start|> dX dY dZ ; k1 ; k2 ; k3 ; k4 ; k5 ; k6 <|action_end|>"
+                )
+                runner.init_zone_a(sys_prompt)
+                with self._swa_lock:
+                    self._swa_runner = runner
+                info = runner.ready_info
+                load_s = float(info.get("load_ms", 0.0)) / 1000.0
+                txt = f"SWA Running ({cfg.device} • {mtp_mode} • loaded {load_s:.1f}s)"
+                lat_txt = f"SWA Ready ({cfg.device})"
+                status_key = "ok"
+            except Exception as exc:
+                txt = f"Launch Error: {str(exc)[:68]}"
+                lat_txt = "SWA Tick: — ms (error)"
+                status_key = "muted"
+
+            self._swa_busy = False
+            self.ctx.log(f"[GEMPLAY] {txt}")
+            self.ctx.post_ui(
+                lambda a=txt, b=status_key, c=lat_txt: (
+                    self._refresh_swa_launch_btn(),
+                    self._set_ping_ui(a, b, c),
+                )
+                if self.winfo_exists()
+                else None
+            )
+
+        threading.Thread(target=_start_worker, name="EchoSightSWAStart", daemon=True).start()
+
+    def _ping_swa_runner(self) -> None:
+        t = self.ctx.theme
+        self.btn_ping.configure(state="disabled")
+
+        with self._swa_lock:
+            live_runner = self._swa_runner if (self._swa_runner and self._swa_runner.is_running) else None
+
+        if live_runner is not None:
+            self.ping_lbl.configure(text="Pinging running SWA server...", text_color=t.warn)
+
+            def _ping_live() -> None:
+                t0 = time.perf_counter()
+                try:
+                    pg = live_runner.ping()
+                    rtt = (time.perf_counter() - t0) * 1000.0
+                    mtp_tag = "Async MTP" if pg.get("async_mtp") else f"Sync MTP({pg.get('mtp_n_max', 0)})"
+                    txt = (
+                        f"Healthy • {mtp_tag} • img={pg.get('img_max_tok')} • "
+                        f"n_past={pg.get('n_past')}/{pg.get('n_ctx')}"
+                    )
+                    lat_txt = f"SWA Ping: {rtt:4.1f} ms"
+                    status_key = "ok"
+                except Exception as exc:
+                    txt = f"SWA Ping Error: {str(exc)[:68]}"
+                    lat_txt = "SWA Ping: — ms (error)"
+                    status_key = "muted"
+
+                self.ctx.log(f"[GEMPLAY] SWA health check -> {txt}")
+                self.ctx.post_ui(
+                    lambda a=txt, b=status_key, c=lat_txt: (
+                        self._refresh_swa_launch_btn(),
+                        self._set_ping_ui(a, b, c),
+                    )
+                    if self.winfo_exists()
+                    else None
+                )
+
+            threading.Thread(target=_ping_live, name="EchoSightSWAPing", daemon=True).start()
+            return
+
+        cfg = self._build_swa_config()
+        self.ping_lbl.configure(text=f"Running one-shot SWA check on {cfg.device}...", text_color=t.warn)
 
         def _worker() -> None:
             try:
@@ -552,7 +746,7 @@ class AgentTab(ctk.CTkFrame):
                 ttft = float(tk_res.get("ttft_ms", 0.0))
                 e2e = float(tk_res.get("e2e_ms", 0.0))
                 tps = float(tk_res.get("tok_s", 0.0))
-                txt = f"SWA Ready • TTFT {ttft:.0f} ms • E2E {e2e:.0f} ms ({tps:.0f} t/s)"
+                txt = f"SWA OK • TTFT {ttft:.0f} ms • E2E {e2e:.0f} ms ({tps:.0f} t/s)"
                 lat_txt = f"SWA Tick: {e2e:5.1f} ms"
                 status_key = "ok"
             except Exception as exc:
@@ -560,7 +754,7 @@ class AgentTab(ctk.CTkFrame):
                 lat_txt = "SWA Tick: — ms (error)"
                 status_key = "muted"
 
-            self.ctx.log(f"[GEMPLAY] SWA runner check -> {txt}")
+            self.ctx.log(f"[GEMPLAY] SWA smoke check -> {txt}")
             self.ctx.post_ui(
                 lambda a=txt, b=status_key, c=lat_txt: (
                     self._set_ping_ui(a, b, c) if self.winfo_exists() else None

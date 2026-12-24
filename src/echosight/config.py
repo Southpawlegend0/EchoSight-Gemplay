@@ -382,6 +382,7 @@ class HubSettings:
     swa_runner_device: str = "ROCm1"
     swa_runner_image_max_tokens: int = 192
     swa_runner_mtp_n_max: int = 6
+    swa_runner_async_mtp: bool = True
     swa_runner_swa_full: bool = False
     api_base_url: str = "https://api.openai.com/v1"
     api_model_name: str = "gpt-4o-mini"
@@ -588,6 +589,7 @@ def _clamp_settings(settings: HubSettings) -> HubSettings:
         "store_api_key_in_config",
         "enable_thinking",
         "mtp_speculative_enabled",
+        "swa_runner_async_mtp",
         "swa_runner_swa_full",
         "mic_thinkaloud_enabled",
         "include_mic_narration_in_distill",
