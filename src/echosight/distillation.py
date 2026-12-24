@@ -193,6 +193,13 @@ class TargetAnnotation(BaseModel):
             "(movement_*, combat_*, stealth_hide, world_*, puzzle_solve, audio_react, state_*, or none)."
         )
     )
+    threat_level: str = Field(
+        default="T?",
+        description=(
+            "Canonical threat level: T0 (safe/calm), T1 (alert/possible threat), T2 (recent threat), "
+            "T3 (active combat), T4 (actively taking damage / imminent lethal danger), or T? (ambiguous)."
+        ),
+    )
     audio_cue: bool = Field(
         default=False,
         description=(
@@ -244,6 +251,15 @@ class TargetAnnotation(BaseModel):
         return normalized
 
 
+    @field_validator("threat_level")
+    @classmethod
+    def _validate_threat_level(cls, v: str) -> str:
+        normalized = (v or "T?").strip().upper()
+        if normalized not in ("T0", "T1", "T2", "T3", "T4", "T?"):
+            raise ValueError(f"Invalid threat_level {v!r}; must be one of T0, T1, T2, T3, T4, T?")
+        return normalized
+
+
 class ChunkAnnotationResponse(BaseModel):
     """Top-level flat structured JSON returned per chunk."""
 
@@ -265,11 +281,20 @@ RESPONSE_JSON_SCHEMA: dict[str, Any] = {
                     "window_idx": {"type": "integer"},
                     "ui_mode": {"type": "string", "enum": list(UI_MODE_TAGS)},
                     "event_type": {"type": "string", "enum": list(EVENT_TYPE_TAGS)},
+                    "threat_level": {"type": "string", "enum": ["T0", "T1", "T2", "T3", "T4", "T?"]},
                     "audio_cue": {"type": "boolean"},
                     "needs_thought": {"type": "boolean"},
                     "thought": {"type": "string"},
                 },
-                "required": ["window_idx", "ui_mode", "event_type", "audio_cue", "needs_thought", "thought"],
+                "required": [
+                    "window_idx",
+                    "ui_mode",
+                    "event_type",
+                    "threat_level",
+                    "audio_cue",
+                    "needs_thought",
+                    "thought",
+                ],
                 "additionalProperties": False,
             },
         },
@@ -1793,6 +1818,8 @@ def build_teacher_system_instruction(
         "management, `audio_react` when reacting primarily to an off-screen or directional sound cue, "
         "`state_menu` for pause/menus/map/loading screens, and `none` for idle/waiting/ambient look.\n"
         f"   Classify `ui_mode` using ONLY one of: {ui_modes_str}.\n"
+        "   Classify `threat_level` as T0 (safe), T1 (alert/possible threat), T2 (recent threat), "
+        "T3 (active combat), T4 (actively taking damage / imminent lethal danger), or T? (ambiguous).\n"
         "   Set `needs_thought: false` for routine steady-state reflex windows (`movement_std` or `none` "
         "with no decision/transition), and `needs_thought: true` for combat, transitions, UI, building, "
         "audio cues, hazards, or recovery.\n"
@@ -2780,6 +2807,7 @@ def collect_batch(
                         "ui_mode": ann.ui_mode.strip(),
                         "event_type": event_type,
                         "event_category": event_category,
+                        "threat_level": ann.threat_level.strip().upper(),
                         "audio_cue": bool(ann.audio_cue),
                         "needs_thought": bool(ann.needs_thought),
                         "teacher_model": teacher_model,

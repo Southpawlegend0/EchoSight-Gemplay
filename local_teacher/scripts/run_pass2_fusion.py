@@ -135,6 +135,8 @@ def _build_fusion_system_prompt(strict_tags: bool, *, has_mic_narration: bool = 
         "- `ui_mode` must be one of the 10 canonical screen modes: "
         + ", ".join(UI_MODE_TAGS)
         + ".\n"
+        "- `threat_level` must be one of: T0 (safe), T1 (alert), T2 (recent threat), "
+        "T3 (active combat), T4 (actively taking damage / imminent danger), or T? (ambiguous).\n"
         "- `thought` must be 1-2 short first-person agent sentences (<=35 words, Observation -> Intent) "
         "grounded in visuals/audio at or before `t`.\n"
         "- Set `hero` to true ONLY if the clip satisfies one or more of the provided `hero_criteria`.\n"
@@ -192,9 +194,10 @@ def build_fusion_response_schema(strict_tags: bool = False) -> dict[str, Any]:
                                 "a": action_schema,
                                 "src": {"type": "string", "enum": sorted(VALID_SRC_VALUES)},
                                 "ui_mode": {"type": "string", "enum": list(UI_MODE_TAGS)},
+                                "threat_level": {"type": "string", "enum": ["T0", "T1", "T2", "T3", "T4", "T?"]},
                                 "thought": {"type": "string"},
                             },
-                            "required": ["t", "a", "src", "ui_mode", "thought"],
+                            "required": ["t", "a", "src", "ui_mode", "threat_level", "thought"],
                             "additionalProperties": False,
                         },
                     },
@@ -398,8 +401,16 @@ def parse_and_validate_fusion_output(
         src = _normalize_src(str(item["src"]))
         raw_ui = str(item.get("ui_mode") or "gameplay").strip().lower()
         ui_mode = raw_ui if raw_ui in UI_MODE_SET else "gameplay"
+        raw_th = str(item.get("threat_level") or "T?").strip().upper()
+        threat_level = raw_th if raw_th in ("T0", "T1", "T2", "T3", "T4", "T?") else "T?"
         thought = str(item.get("thought") or "").strip()
-        step_entry: dict[str, Any] = {"t": t_val, "a": action, "src": src, "_ui_mode": ui_mode}
+        step_entry: dict[str, Any] = {
+            "t": t_val,
+            "a": action,
+            "src": src,
+            "_ui_mode": ui_mode,
+            "_threat_level": threat_level,
+        }
         if thought:
             step_entry["_thought"] = thought
         clean_seq.append(step_entry)
@@ -638,6 +649,7 @@ def export_gemma4_sft_rows(
                         "ui_mode": ui_mode,
                         "event_type": event_type,
                         "event_category": _event_category(event_type),
+                        "threat_level": str(step.get("_threat_level") or "T?"),
                         "audio_cue": "a" in modalities.split("+"),
                         "needs_thought": True,
                         "teacher_model": teacher_model,

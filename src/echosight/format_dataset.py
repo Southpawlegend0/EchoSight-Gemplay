@@ -14,6 +14,7 @@ import hashlib
 import json
 import logging
 import os
+import random
 import re
 import shutil
 import sys
@@ -28,6 +29,16 @@ from typing import Any, TextIO
 import cv2
 import numpy as np
 
+from echosight.action_format import parse_action_token
+from echosight.arbiter import (
+    EMPTY_THOUGHT_PREFILL,
+    ArbiterConfig,
+    DeterministicArbiter,
+    TickObservation,
+    downsample_gray,
+    map_teacher_to_threat,
+    paint_high_contrast_cursor,
+)
 from echosight.capture_audio import fold_to_stereo_int16
 from echosight.config import CaptureConfig, is_non_game_fg_window, sanitize_slug
 from echosight.wav_utils import _SegmentedWavReader, read_wav_int16, read_wav_slice_int16  # noqa: F401
@@ -314,6 +325,7 @@ def load_distill_annotations(
                 "ui_mode": str(meta.get("ui_mode", "")).strip(),
                 "event_type": event_type,
                 "event_category": event_category,
+                "threat_level": str(meta.get("threat_level", "")).strip().upper(),
                 "audio_cue": meta.get("audio_cue") if isinstance(meta.get("audio_cue"), bool) else None,
                 "needs_thought": meta.get("needs_thought") if isinstance(meta.get("needs_thought"), bool) else None,
                 "teacher_model": str(meta.get("teacher_model", "")).strip(),
@@ -926,6 +938,369 @@ def format_dataset(
     return manifest_path
 
 
+def _build_stateful_zone_a_prompt(game: str) -> str:
+    return (
+        "<|think|>\n"
+        f"You are EchoSight, an autonomous single-player {game} agent.\n"
+        "Respond with threat level and one 30 Hz action chunk: "
+        "T0 <|action_start|> dX dY dZ ; k1 ; k2 ; k3 ; k4 ; k5 ; k6 <|action_end|>"
+    )
+
+
+def format_stateful_session(
+    session_dir: Path,
+    out_root: Path,
+    *,
+    gameplay_width: int = 864,
+    gameplay_height: int = 480,
+    hires_width: int = 1056,
+    hires_height: int = 576,
+    jpeg_quality: int = 90,
+    target_audio_sr: int = 16000,
+    audio_window_ms: int = 200,
+    pack_ticks: int = 20,
+    min_pack_ticks: int = 8,
+    telemetry_dropout: float = 0.25,
+    action_dropout: float = 0.35,
+    hi_res_menus: bool = True,
+    skip_stale_dxgi: bool = True,
+    annotations_by_window: dict[int, dict[str, Any]] | None = None,
+    manifest_fp: TextIO | None = None,
+    used_session_ids: set[str] | None = None,
+    staging_root: Path | None = None,
+    seed: int = 1337,
+) -> list[dict]:
+    """Format one raw session into packed 16-24 tick multi-turn SWA trajectories.
+
+    Uses `DeterministicArbiter` for 5-slot plain-text headers, single-pass `864x480`
+    (`img=192`) gameplay frames + `1056x576` (`img=266`) safe-menu frames, high-contrast
+    cursor painting when `CUR:FREE`, empty `<|channel>thought\\n<channel|>` L0 parity,
+    20-30% random telemetry dropout, and 30-50% action-history dropout flags.
+    """
+    meta_path = session_dir / "meta.json"
+    meta: dict = {}
+    if meta_path.exists():
+        try:
+            loaded = json.loads(meta_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                meta = loaded
+        except Exception as exc:
+            logger.warning("Failed reading meta.json in %s: %s", session_dir, exc)
+
+    display_game, tag = _infer_session_game_and_tag(session_dir, meta)
+    session_id, _game_slug = _build_safe_session_id(session_dir, meta, used_session_ids=used_session_ids)
+
+    resolved_out_root = out_root.resolve()
+    write_root = staging_root.resolve() if staging_root is not None else resolved_out_root
+    out_session_dir = (write_root / session_id).resolve()
+    if not out_session_dir.is_relative_to(write_root) or out_session_dir == write_root:
+        raise ValueError(f"Refusing to write formatted output outside out_root: {out_session_dir}")
+
+    out_frames_dir = out_session_dir / "frames"
+    out_audio_dir = out_session_dir / "audio"
+    out_frames_dir.mkdir(parents=True, exist_ok=True)
+    out_audio_dir.mkdir(parents=True, exist_ok=True)
+
+    encode_params = [int(cv2.IMWRITE_JPEG_QUALITY), max(1, min(100, int(jpeg_quality)))]
+    arb = DeterministicArbiter(ArbiterConfig())
+    rng = random.Random(f"{seed}:{session_id}")  # noqa: S311
+    audio_reader = _SegmentedWavReader(session_dir, meta)
+    resolved_session_dir = session_dir.resolve()
+    zone_a = _build_stateful_zone_a_prompt(display_game)
+
+    trajectories: list[dict] = []
+    cur_turns: list[dict] = []
+    prev_dxgi_ts: float | None = None
+    traj_idx = 0
+
+    def _flush_trajectory() -> None:
+        nonlocal traj_idx, cur_turns
+        if len(cur_turns) < max(1, min_pack_ticks):
+            cur_turns = []
+            return
+        # Mark 30-50% of non-final turns with action_history_masked=True for BC inertia dropout
+        n_turns = len(cur_turns)
+        for i in range(n_turns - 1):
+            cur_turns[i]["action_history_masked"] = bool(action_dropout > 0.0 and rng.random() < action_dropout)
+        cur_turns[-1]["action_history_masked"] = False
+
+        traj_rec = {
+            "session_id": session_id,
+            "trajectory_idx": traj_idx,
+            "game": display_game,
+            "tag": tag,
+            "system": zone_a,
+            "num_ticks": n_turns,
+            "turns": cur_turns,
+        }
+        traj_idx += 1
+        if manifest_fp is not None:
+            manifest_fp.write(json.dumps(traj_rec, ensure_ascii=False) + "\n")
+        else:
+            trajectories.append(traj_rec)
+        cur_turns = []
+
+    try:
+        with (session_dir / "ticks.jsonl").open("r", encoding="utf-8") as fp:
+            for line in fp:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    row = json.loads(line)
+                    if not isinstance(row, dict):
+                        continue
+                except json.JSONDecodeError:
+                    continue
+
+                if "window_idx" not in row or "action_token" not in row:
+                    continue
+                try:
+                    win_idx = int(row["window_idx"])
+                except (TypeError, ValueError):
+                    continue
+                if win_idx < 0:
+                    continue
+
+                raw_dxgi = row.get("dxgi_frame_ts")
+                dxgi_ts = float(raw_dxgi) if raw_dxgi is not None else None
+                is_stale = dxgi_ts is not None and prev_dxgi_ts is not None and dxgi_ts == prev_dxgi_ts
+                if dxgi_ts is not None:
+                    prev_dxgi_ts = dxgi_ts
+
+                if is_non_game_fg_window(row.get("fg_window"), display_game):
+                    _flush_trajectory()
+                    arb.reset()
+                    continue
+                if skip_stale_dxgi and is_stale:
+                    continue
+
+                frame_rel = row.get("frame_rel")
+                if not frame_rel:
+                    continue
+                src_frame_path = (resolved_session_dir / str(frame_rel)).resolve()
+                if not src_frame_path.is_relative_to(resolved_session_dir) or not src_frame_path.exists():
+                    continue
+                img_bgr = _imread_unicode(src_frame_path)
+                if img_bgr is None:
+                    continue
+                src_h, src_w = img_bgr.shape[:2]
+
+                a_start = max(0, int(row.get("audio_sample_start", 0) or 0))
+                a_end = max(a_start, int(row.get("audio_sample_end", a_start) or a_start))
+                window_frames = int(round(audio_reader.sample_rate * (audio_window_ms / 1000.0)))
+                if window_frames > 0 and (a_end - a_start) > window_frames:
+                    a_start = a_end - window_frames
+
+                raw_stereo = audio_reader.read_slice(a_start, a_end) if a_end > a_start else None
+
+                action_token = str(row["action_token"])
+                dx = dy = 0
+                keys: tuple[str, ...] = ()
+                try:
+                    parsed = parse_action_token(action_token)
+                    dx, dy = parsed.dx, parsed.dy
+                    seen_k: list[str] = []
+                    for sl in parsed.slices:
+                        for k in sl:
+                            if k not in seen_k:
+                                seen_k.append(k)
+                    keys = tuple(seen_k)
+                except ValueError:
+                    pass
+
+                ann = annotations_by_window.get(win_idx) if annotations_by_window is not None else None
+                if ann is not None:
+                    exp_tok = ann.get("expected_action_token", "")
+                    if exp_tok and exp_tok != action_token:
+                        ann = None
+                teacher_threat = (
+                    map_teacher_to_threat(
+                        event_type=ann.get("event_type"),
+                        threat_level=ann.get("threat_level"),
+                    )
+                    if ann is not None
+                    else None
+                )
+
+                obs = TickObservation(
+                    t_s=float(row.get("t_start", win_idx * 0.2)),
+                    frame_gray_small=downsample_gray(img_bgr),
+                    audio_stereo=raw_stereo,
+                    cursor_visible=row.get("cursor_visible"),
+                    cursor_x=row.get("cursor_x"),
+                    cursor_y=row.get("cursor_y"),
+                    fg_window=row.get("fg_window"),
+                    target_game=display_game,
+                    stale_dxgi=is_stale,
+                    last_dx=dx,
+                    last_dy=dy,
+                    last_keys=keys,
+                    last_action_sig=action_token,
+                    model_threat=teacher_threat,
+                )
+                dec = arb.step(obs)
+
+                if dec.ctrl == "LOADING":
+                    _flush_trajectory()
+                    continue
+
+                # Single-pass INTER_AREA downscale (864x480 gameplay or 1056x576 safe menu)
+                use_hires = bool(hi_res_menus and dec.allow_inspect_hi_res)
+                tw, th = (hires_width, hires_height) if use_hires else (gameplay_width, gameplay_height)
+                img_rgb = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2RGB)
+                if src_w != tw or src_h != th:
+                    img_rgb = cv2.resize(img_rgb, (tw, th), interpolation=cv2.INTER_AREA)
+                if dec.paint_cursor:
+                    img_rgb = paint_high_contrast_cursor(
+                        img_rgb,
+                        row.get("cursor_x"),
+                        row.get("cursor_y"),
+                        src_width=src_w,
+                        src_height=src_h,
+                    )
+
+                dst_frame_path = out_frames_dir / f"{win_idx:06d}.jpg"
+                if not _imwrite_unicode(dst_frame_path, cv2.cvtColor(img_rgb, cv2.COLOR_RGB2BGR), encode_params):
+                    continue
+
+                # Write 200 ms 16 kHz mono WAV slice
+                fir_pad = (
+                    _fir_tap_count(audio_reader.sample_rate, target_audio_sr) // 2
+                    if audio_reader.sample_rate > target_audio_sr
+                    else 0
+                )
+                read_start = max(0, a_start - fir_pad)
+                read_end = a_end + fir_pad
+                audio_slice = audio_reader.read_slice(read_start, read_end)
+                left_avail = min(len(audio_slice), a_start - read_start)
+                core_expected = a_end - a_start
+                right_avail = max(0, len(audio_slice) - left_avail - core_expected)
+                mono_16k = stereo_to_mono_16khz(
+                    audio_slice,
+                    src_sample_rate=audio_reader.sample_rate,
+                    target_sample_rate=target_audio_sr,
+                    target_duration_ms=audio_window_ms,
+                    left_context=left_avail,
+                    right_context=right_avail,
+                )
+                dst_audio_path = out_audio_dir / f"{win_idx:06d}.wav"
+                write_mono_wav_int16(dst_audio_path, mono_16k, sample_rate=target_audio_sr)
+
+                header = dec.format_header_with_dropout(rng, dropout_prob=telemetry_dropout)
+                threat_out = dec.threat_base if dec.threat_base in ("T0", "T1", "T2", "T3", "T4") else "T?"
+                action_with_threat = f"{threat_out} {action_token}"
+
+                if ann is not None and ann.get("thought") and dec.threat_base != "T4":
+                    assistant_target = f"<|channel>thought\n{ann['thought']}\n<channel|>{action_with_threat}"
+                    has_thought = True
+                else:
+                    assistant_target = f"{EMPTY_THOUGHT_PREFILL}{action_with_threat}"
+                    has_thought = False
+
+                cur_turns.append(
+                    {
+                        "window_idx": win_idx,
+                        "image": str(dst_frame_path.relative_to(write_root).as_posix()),
+                        "audio": str(dst_audio_path.relative_to(write_root).as_posix()),
+                        "header": header,
+                        "assistant": assistant_target,
+                        "has_thought": has_thought,
+                        "threat": dec.threat_base,
+                        "ctrl": dec.ctrl,
+                        "cur": dec.cur,
+                        "aud": dec.aud,
+                        "think": dec.think,
+                        "hi_res": use_hires,
+                    }
+                )
+                if len(cur_turns) >= max(1, pack_ticks):
+                    _flush_trajectory()
+
+        _flush_trajectory()
+    finally:
+        audio_reader.close()
+
+    return trajectories
+
+
+def format_stateful_dataset(
+    raw_dir: Path,
+    out_dir: Path,
+    *,
+    gameplay_width: int = 864,
+    gameplay_height: int = 480,
+    hires_width: int = 1056,
+    hires_height: int = 576,
+    jpeg_quality: int = 90,
+    pack_ticks: int = 20,
+    min_pack_ticks: int = 8,
+    telemetry_dropout: float = 0.25,
+    action_dropout: float = 0.35,
+    hi_res_menus: bool = True,
+    skip_stale_dxgi: bool = True,
+    distill_dir: Path | None = None,
+) -> Path:
+    """Format all raw sessions under `raw_dir` into packed stateful SWA trajectories (`stateful_trajectories.jsonl`)."""
+    sessions = discover_sessions(raw_dir)
+    if not sessions:
+        raise FileNotFoundError(f"No raw sessions containing ticks.jsonl found under {raw_dir}")
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    manifest_path = out_dir / "stateful_trajectories.jsonl"
+    manifest_tmp = out_dir / f".stateful_trajectories.{os.getpid()}.tmp"
+    staging_root = Path(tempfile.mkdtemp(prefix=".staging_", dir=str(out_dir)))
+
+    by_exact: dict[Path, Path] = {}
+    by_name: dict[str, list[Path]] = {}
+    if distill_dir is not None:
+        by_exact, by_name = index_distill_outputs(distill_dir)
+
+    used_session_ids: set[str] = set()
+    completed = False
+    try:
+        with manifest_tmp.open("w", encoding="utf-8") as mf:
+            for sdir in sessions:
+                annotations: dict[int, dict[str, Any]] | None = None
+                if distill_dir is not None:
+                    train_path = _resolve_distill_train_path(sdir, by_exact, by_name, single_work_dir=distill_dir)
+                    annotations = load_distill_annotations(train_path, session_dir=sdir) if train_path else {}
+                format_stateful_session(
+                    session_dir=sdir,
+                    out_root=out_dir,
+                    gameplay_width=gameplay_width,
+                    gameplay_height=gameplay_height,
+                    hires_width=hires_width,
+                    hires_height=hires_height,
+                    jpeg_quality=jpeg_quality,
+                    pack_ticks=pack_ticks,
+                    min_pack_ticks=min_pack_ticks,
+                    telemetry_dropout=telemetry_dropout,
+                    action_dropout=action_dropout,
+                    hi_res_menus=hi_res_menus,
+                    skip_stale_dxgi=skip_stale_dxgi,
+                    annotations_by_window=annotations,
+                    manifest_fp=mf,
+                    used_session_ids=used_session_ids,
+                    staging_root=staging_root,
+                )
+            mf.flush()
+            os.fsync(mf.fileno())
+            completed = True
+        if completed:
+            _commit_staged_sessions(staging_root, out_dir)
+            _replace_with_retry(manifest_tmp, manifest_path)
+    finally:
+        if staging_root.exists():
+            shutil.rmtree(staging_root, ignore_errors=True)
+        if not completed and manifest_tmp.exists():
+            try:
+                manifest_tmp.unlink()
+            except OSError:
+                pass
+    return manifest_path
+
+
 def main(argv: list[str] | None = None) -> int:
     cfg = CaptureConfig()
     parser = argparse.ArgumentParser(
@@ -962,7 +1337,42 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="When --distill-dir is provided, export only annotated windows (plus their 4-frame 720p history).",
     )
+    parser.add_argument(
+        "--stateful",
+        action="store_true",
+        help="Export packed 16-24 tick multi-turn SWA trajectories (864x480 img=192 + Arbiter headers + L0 parity).",
+    )
+    parser.add_argument("--pack-ticks", type=int, default=20, help="Ticks per stateful trajectory (default: 20).")
+    parser.add_argument(
+        "--telemetry-dropout",
+        type=float,
+        default=0.25,
+        help="Random dropout probability for THREAT/CUR/AUD sentinels in --stateful mode (default: 0.25).",
+    )
+    parser.add_argument(
+        "--action-dropout",
+        type=float,
+        default=0.35,
+        help="Action-history dropout probability on non-final turns in --stateful mode (default: 0.35).",
+    )
     args = parser.parse_args(argv)
+
+    if args.stateful:
+        gw = 864 if args.width == cfg.model_width else args.width
+        gh = 480 if args.height == cfg.model_height else args.height
+        format_stateful_dataset(
+            raw_dir=args.raw_dir,
+            out_dir=args.out_dir,
+            gameplay_width=gw,
+            gameplay_height=gh,
+            jpeg_quality=args.jpeg_quality,
+            pack_ticks=args.pack_ticks,
+            telemetry_dropout=args.telemetry_dropout,
+            action_dropout=args.action_dropout,
+            skip_stale_dxgi=not args.include_stale_dxgi,
+            distill_dir=args.distill_dir,
+        )
+        return 0
 
     format_dataset(
         raw_dir=args.raw_dir,
