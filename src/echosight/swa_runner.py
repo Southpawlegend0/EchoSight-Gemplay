@@ -78,7 +78,7 @@ class SWARunnerConfig:
     mmproj_path: str = ""
     mtp_path: str = ""
     device: str = "ROCm1"
-    ctx_size: int = 4096
+    ctx_size: int = 16384
     image_max_tokens: int = 266
     mtp_enabled: bool = True
     mtp_n_max: int = 6

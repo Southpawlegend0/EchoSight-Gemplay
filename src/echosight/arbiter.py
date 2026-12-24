@@ -113,7 +113,7 @@ class TickObservation:
 
     # Optional KV cache telemetry from Layer 3 (echosight_runner.exe)
     n_past: int = 0
-    n_ctx: int = 4096
+    n_ctx: int = 16384
     zone_a_dirty: bool = False
 
 

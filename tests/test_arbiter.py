@@ -284,6 +284,8 @@ def test_kv_lifecycle_directives_and_safe_step():
     arb = DeterministicArbiter()
     f = _textured_frame(5)
 
+    assert TickObservation(t_s=0.0).n_ctx == 16384
+
     d1 = arb.step(
         TickObservation(t_s=0.0, frame_gray_small=f, cursor_visible=False, model_threat="T0", n_past=500, n_ctx=4096)
     )

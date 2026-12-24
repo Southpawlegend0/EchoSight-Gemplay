@@ -13,6 +13,7 @@ A reproducible, evidence-first record of measured hardware benchmarks, multimoda
 | **[RF-001](#rf-001-gemma-4-12b-audio-token-rate--horizon-cost)** | 2026-12-22 | `VERIFIED` | Gemma 4 12B audio token rate &amp; horizon latency (RX 9070 vs R9700) | Exact **`25 tok/s + 2`** wrapper tokens; `200 → 800 ms` costs only **`+15` tok** (`+8.8 ms` on RX 9070 / `+25.3 ms` on R9700). |
 | **[RF-003](#rf-003-http-baseline--tuning-progression-rf-003--rf-003e)** | 2026-12-22 | `VERIFIED` | R9700 HTTP agent sim: Unsloth `:8888` &rarr; tuned `llama-server` + MTP + PL + ASPM | MTP doubles decode (`82.7 → 244.9 tok/s`); tuned flags cut HTTP E2E **`2.0–3.8×`**; `-30%` PL has **`±1–3%`** impact; BIOS **ASPM OFF** saves **`5–40 ms`**. |
 | **[RF-007](#rf-007-isolated-thin-c-swa-runner-echosight_runnerexe)** | 2026-12-24 | `VERIFIED` | Isolated Thin C++ SWA Runner (`swa_full=false`, binary RGB24/PCM IPC, `draft-mtp n6`) | **`2.25×–3.79×` faster stateful TTFT!** `img=80`: **`140.1 ms` TTFT (`3.82 Hz`)**; **`img=192` single-pass `864×480`**: **`135.2 ms` image-only TTFT** with 100% HUD legibility; `img=266`: **`217.7 ms` (`2.91 Hz`)**. |
+| **[RF-008](#rf-008-context-horizon-kv-cache-type--flashattention-sweep)** | 2026-12-24 | `VERIFIED` | Context horizon (`4K→256K`), `q8_0` vs `f16` KV, FA on/off, `img`/`audio` budgets (`ROCm1`) | **`-c 16384`** is the V1 sweet spot (**`208 / 335 ms`, `2.98 Hz`, `~22 s`** before `15.5 ms` `RSTB`). Slope is pure $O(Q \times N)$ attention (**`+4.63 ms` TTFT + `+0.83 ms` dec / `1K`** at `img=192`); `f16` vs `q8_0` ties; `64K+` unpruned drops below `1.6 Hz`. |
 | **[RF-002](#pending-experiments-queue)** | — | `PENDING` | Gemini `3.8-flash` blind stereo AAC L/C/R preservation | Blind stereo vs mono test pack ready (`scripts/audio_calibration_pack.py`). |
 | **[RF-004](#pending-experiments-queue)** | — | `PENDING` | Corpus 7.1 fold-down headroom &amp; HRTF phase correlation (`lr_corr`) | Quantify 7.1 fold-down attenuation and mono cancellation risk. |
 | **[RF-005](#pending-experiments-queue)** | — | `PENDING` | CLAP2 zero-shot acoustic prompt &amp; threshold calibration (5 games) | Target precision `≥ 0.80` on real in-game mixes. |
@@ -90,6 +91,64 @@ A reproducible, evidence-first record of measured hardware benchmarks, multimoda
 ```powershell
 .\.venv\Scripts\python.exe scripts\bench_echosight_runner.py --image-max-tokens 192 --audio-ms 200 --ticks 10 --warmup 2 --max-tokens 22
 ```
+
+---
+
+## RF-008: Context Horizon, KV Cache Type &amp; FlashAttention Sweep
+
+**Question:** How far can `n_ctx` (`-c`) scale on the dedicated R9700 (`swa_full=false`) before global-layer attention latency breaks real-time play, and does `q8_0` vs `f16` KV cache or FlashAttention change the slope?  
+**Setup:** `echosight_runner.exe` on `ROCm1` R9700 (`draft-mtp n6`, `swa_full=false`, `-ub 1024`, `max_tokens=22`, `l0_prefill=true`, single-pass `prepare_frame_rgb`, `zone_a=116 tok`, test stride **`243 tok/tick`** at `img=192` + `200 ms` audio: `219` ptok + `22` gen + `2` `<turn|>\n`).
+
+### A. KV Buffer Allocation (`q8_0`, `fa=on`, `swa_full=false`)
+
+| `-c` (`n_ctx`) | `kv_swa` (40 layers, `2048` cells) | `kv_base` (8 global layers)* | Target compute | MTP compute | `RSTB` ms |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| `4,096` | `340.00 MiB` | `34.00 MiB` | `1,096 MiB` | `146 MiB` | `0.09 ms` *(pre-evict)* |
+| `16,384` | `340.00 MiB` | `136.00 MiB` | `1,120 MiB` | `194 MiB` | `15.54 ms` |
+| `32,768` | `340.00 MiB` | `272.00 MiB` | `1,152 MiB` | `258 MiB` | `16.68 ms` |
+| `65,536` | `340.00 MiB` | `544.00 MiB` | `1,216 MiB` | `386 MiB` | `18.67 ms` |
+| `131,072` | `340.00 MiB` | `1,088.00 MiB` | `1,344 MiB` | `642 MiB` | `22.20 ms` |
+| `262,144` | `340.00 MiB` | `2,176.00 MiB` | `1,600 MiB` | `1,154 MiB` | *(allocated OK)* |
+
+*\*`llama.cpp` allocates separate `K` and `V` buffers (`8.5 KiB/tok` total, not deduplicated `K=V`). MTP drafter shares K/V pointers with target layers 46 &amp; 47. Even full `-c 262144` allocates cleanly inside 32 GB.*
+
+### B. Real Multimodal Fill Latency (`img=192`, `200 ms` audio, `q8_0` KV)
+
+| `-c` | `n_past` range (ticks) | `TTFT p50` (tail) | `DEC p50` (`tok/s`) | `E2E p50` (tail) | Effective Hz (median → tail) | Real wall-clock horizon |
+| ---: | :--- | :--- | :--- | :--- | :--- | :--- |
+| **`4,096`** | `359 → 4,004` (`16` ticks) | `184.4` (`190.2`) ms | `123.9 ms` (`169.5`) | `308.3` (`314.8`) ms | `3.24 → 3.18 Hz` | **`~4.9 s`** *(auto-reset @ T016)* |
+| **`16,384`** | `359 → 14,210` (`58` ticks) | `208.1` (`239.8`) ms | `128.0 ms` (`164.0`) | `335.3` (`373.1`) ms | `2.98 → 2.68 Hz` | **`~22 s`** *(~65 ticks usable)* |
+| **`32,768`** | `359 → 29,276` (`120` ticks) | `243.5` (`308.9`) ms | `134.4 ms` (`156.3`) | `378.2` (`455.4`) ms | `2.64 → 2.20 Hz` | **`~50 s`** *(~132 ticks usable)* |
+
+### C. Deep-KV Probe Slope (`-c 65536` / `131072`, `img=192`, `200 ms` audio, `q8_0` KV)
+
+| Actual `n_past` | `TTFT p50` | `DEC p50` (`tok/s`) | `E2E p50` | Effective Hz |
+| ---: | ---: | ---: | ---: | ---: |
+| `1,697` | `175.2 ms` | `121.8 ms` (`172.4`) | `299.7 ms` | `3.34 Hz` |
+| `8,950` | `213.9 ms` | `129.0 ms` (`162.8`) | `344.0 ms` | `2.91 Hz` |
+| `17,121` | `250.0 ms` | `136.1 ms` (`154.3`) | `387.9 ms` | `2.58 Hz` |
+| `33,525` | `327.7 ms` | `148.8 ms` (`141.1`) | `478.3 ms` | `2.09 Hz` |
+| `49,886` | `405.2 ms` | `164.1 ms` (`128.0`) | `568.6 ms` | `1.76 Hz` |
+| `66,271` | `477.8 ms` | `177.7 ms` (`118.2`) | `655.4 ms` | `1.53 Hz` |
+| `99,052` | `630.8 ms` | `202.6 ms` (`103.7`) | `833.7 ms` | `1.20 Hz` |
+| `125,778` | `749.6 ms` | `225.2 ms` (`93.2`) | `976.8 ms` | `1.02 Hz` |
+
+### D. `f16` vs `q8_0` KV, FlashAttention, `img` &amp; `audio` A/B
+
+| Config (`ROCm1`) | `~2.6–3.1K` (`TTFT / E2E / Hz`) | `~8.7–9.3K` | `~14.5–17.1K` | `~30.7K` |
+| :--- | :--- | :--- | :--- | :--- |
+| **`q8_0` KV, `fa=on`, `img=192`, `200ms`** | `184.1 / 306.1 / 3.27` *(2.3K)* | `213.9 / 344.0 / 2.91` | `250.0 / 387.9 / 2.58` | `308.9 / 455.4 / 2.20` *(29.3K)* |
+| **`f16` KV, `fa=on`, `img=192`, `200ms`** | `184.5 / 308.7 / 3.24` | `212.5 / 342.9 / 2.92` | `250.2 / 385.6 / 2.59` | `313.2 / 457.0 / 2.19` |
+| **`f16` KV, `fa=off`, `img=192`, `200ms`** | `217.9 / 348.7 / 2.87` | — | `283.5 / 438.8 / 2.28` | `354.1 / 537.9 / 1.86` |
+| **`q8_0` KV, `img=128`, `200ms`** (`159` ptok) | `159.8 / 284.8 / 3.51` | `180.9 / 309.4 / 3.23` | `201.2 / 338.0 / 2.96` | — |
+| **`q8_0` KV, `img=266`, `200ms`** (`303` ptok) | `218.6 / 347.1 / 2.88` | `258.5 / 392.0 / 2.55` | `296.4 / 431.1 / 2.32` | — |
+| **`q8_0` KV, `img=192`, `800ms`** (`234` ptok) | `212.1 / 337.7 / 2.96` | `243.0 / 373.0 / 2.68` | `270.4 / 404.1 / 2.47` | — |
+
+**Key Conclusions &amp; `v0.6.1+` Defaults:**
+1. **Pure $O(\text{query\_tok} \times N)$ Attention Slope (Not `q8_0` Dequant Overhead):** Across `img=128` (`+3.33 ms/1K`), `img=192` (`+4.63 ms/1K`), and `img=266` (`+6.25 ms/1K`), normalized TTFT growth is constant at **`~21 µs` per `(query_tok × 1K_ctx)`**. `f16` vs `q8_0` KV ties within `~2–4 ms` (`q8_0` requires `fa=on` and stays default; `f16` with `fa=off` blows up global `V` cache to `1,024 MiB` and slows `30.7K` E2E to `537.9 ms`).
+2. **Default Context Bumped `4,096 → 16,384`:** Updated `SWARunnerConfig.ctx_size` ([`src/echosight/swa_runner.py`](src/echosight/swa_runner.py)) and `TickObservation.n_ctx` ([`src/echosight/arbiter.py`](src/echosight/arbiter.py)) to **`16384`** (`~22 s` real-time horizon at `~2.98 Hz` median / `2.68 Hz` tail before a **`15.5 ms` `RSTB`**). `-c 32768` (`~50 s`, `2.20 Hz` tail) remains viable for slower titles; unpruned `64K+` (`655–977 ms` E2E) drops out of real time.
+3. **Global-Layer Visual Pruning Is Primarily a Latency Win:** Evicting old image tokens past 1–2 ticks from the 8 global layers (`~243 → ~40 tok/tick`) keeps **~1 full minute** inside **`~8K` global tokens (`~214 ms` TTFT / `~344 ms` E2E, `~2.9 Hz`)** instead of `~50K` tokens (`~569 ms` E2E, `1.76 Hz`).
+4. **Audio &amp; Reset Tradeoffs:** Incremental `200 ms` slices avoid the **`+28–30 ms` E2E** audio-encoder cost of rolling `800 ms` slices (consistent with `RF-001`'s `+25.3 ms`). `RSTB` re-evaluates Zone A in `15.5–22.2 ms` once `pos_min != 0`, with a brief 1-tick cold/MTP miss (`~20–30 ms`, `mtp=17/22` vs `18/18` steady-state).
 
 ---
 

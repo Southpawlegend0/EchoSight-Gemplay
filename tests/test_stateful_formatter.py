@@ -274,6 +274,7 @@ def test_stateful_formatter_no_leakage_think_parity_native_cursor_and_legacy_tag
 def test_swa_runner_config_defaults_and_prepare_frame_validation():
     from echosight.swa_runner import SWARunnerConfig, prepare_frame_rgb
 
+    assert SWARunnerConfig().ctx_size == 16384
     assert SWARunnerConfig().image_max_tokens == 266
     rgb = np.zeros((720, 1280, 3), dtype=np.uint8)
     out = prepare_frame_rgb(rgb, image_max_tokens=192)
