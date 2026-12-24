@@ -21,6 +21,7 @@ import base64
 import json
 import re
 import sys
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -225,8 +226,11 @@ def _call_vision_with_fallback(
     model: str,
     messages: list[dict[str, Any]],
     max_tokens: int,
+    repeat_penalty: float | None = None,
 ) -> str:
-    extra_body = {"chat_template_kwargs": {"enable_thinking": False}}
+    extra_body: dict[str, Any] = {"chat_template_kwargs": {"enable_thinking": False}}
+    if repeat_penalty is not None and repeat_penalty > 0:
+        extra_body["repeat_penalty"] = float(repeat_penalty)
     try:
         return client.chat_completions(
             model=model,
@@ -252,7 +256,7 @@ def _call_vision_with_fallback(
         except NonRetryableAPIError as exc2:
             if exc2.status_code != 400:
                 raise
-            # Second HTTP 400 fallback: server rejected chat_template_kwargs
+            # Second HTTP 400 fallback: server rejected chat_template_kwargs / repeat_penalty
             return client.chat_completions(
                 model=model,
                 messages=messages,
@@ -272,6 +276,8 @@ def process_vision_clip(
     window_frames: int = 4,
     window_stride: int | None = None,
     max_width: int = 1280,
+    repeat_penalty: float | None = None,
+    window_retries: int = 1,
     skip_existing: bool = True,
     frame_extractor: FrameExtractor = extract_mp4_frames,
 ) -> Path:
@@ -301,18 +307,34 @@ def process_vision_clip(
 
     # Deduplicate overlapping timestamps by preferring the window where each timestamp is most centered
     best_by_t: dict[float, tuple[float, dict[str, Any]]] = {}
+    max_attempts = max(1, 1 + int(window_retries))
     for start_idx in starts:
         win_frames = frames[start_idx : start_idx + win_size]
         messages = build_vision_messages(clip, win_frames, duration_s)
-        max_tok = max(1024, min(4096, len(win_frames) * 220))
-        raw = _call_vision_with_fallback(
-            client,
-            model=model,
-            messages=messages,
-            max_tokens=max_tok,
-        )
+        max_tok = max(512, min(1536, len(win_frames) * 200))
+        parsed_win: list[dict[str, Any]] | None = None
+        last_exc: Exception | None = None
+        for attempt in range(max_attempts):
+            try:
+                raw = _call_vision_with_fallback(
+                    client,
+                    model=model,
+                    messages=messages,
+                    max_tokens=max_tok,
+                    repeat_penalty=repeat_penalty,
+                )
+                parsed_win = parse_vision_response(raw, clip_id=clip.clip_id, game=clip.game, duration_s=duration_s)
+                break
+            except NonRetryableAPIError:
+                raise
+            except Exception as exc:
+                last_exc = exc
+                if attempt + 1 < max_attempts:
+                    time.sleep(1.0)
+        if parsed_win is None:
+            raise last_exc if last_exc is not None else RuntimeError(f"Vision window failed for '{clip.clip_id}'")
         win_center_t = (win_frames[0].t + win_frames[-1].t) / 2.0
-        for rec in parse_vision_response(raw, clip_id=clip.clip_id, game=clip.game, duration_s=duration_s):
+        for rec in parsed_win:
             t_key = round(float(rec["t"]), 2)
             dist = abs(t_key - win_center_t)
             prev = best_by_t.get(t_key)
@@ -346,6 +368,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="Sliding-window stride in frames (default: window_frames - 1 for 1-frame overlap)",
     )
     parser.add_argument("--max-width", type=int, default=1280, help="Max frame width for model input (720p = 1280)")
+    parser.add_argument("--timeout", type=float, default=420.0, help="Per-request HTTP timeout in seconds (default: 420)")
+    parser.add_argument(
+        "--repeat-penalty",
+        type=float,
+        default=None,
+        help="Optional llama.cpp/Unsloth repeat_penalty (e.g. 1.1) to prevent repetition loops",
+    )
     parser.add_argument("--force", action="store_true", help="Re-process clips even if .visual.jsonl exists")
     parser.add_argument("--skip-model-check", action="store_true", help="Bypass /v1/models loaded check")
     parser.add_argument(
@@ -404,7 +433,7 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 0
 
-    client = UnslothOpenAIClient(base_url=args.base_url)
+    client = UnslothOpenAIClient(base_url=args.base_url, timeout_s=args.timeout)
     resolved_model = requested_model
     if not args.skip_model_check:
         found = client.resolve_model_id(requested_model)
@@ -444,6 +473,7 @@ def main(argv: list[str] | None = None) -> int:
                     window_frames=args.window_frames,
                     window_stride=args.window_stride,
                     max_width=args.max_width,
+                    repeat_penalty=args.repeat_penalty,
                     skip_existing=not args.force,
                 ),
                 workspace=workspace,

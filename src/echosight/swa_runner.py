@@ -1,0 +1,293 @@
+"""Persistent binary-IPC client for the isolated EchoSight C++ SWA Runner.
+
+Drives `C:\\EchoSight\\runtime\\bin\\echosight_runner.exe` (linked against isolated
+prebuilt ROCm 7 DLLs) with zero HTTP/JPEG/base64 overhead, Pinned Zone A,
+true 1,024-token SWA ring buffer (`swa_full=False`), native `draft-mtp`, and
+hardwired L0 empty-thought prefill.
+"""
+
+from __future__ import annotations
+
+import json
+import struct
+import subprocess
+import tempfile
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import cv2
+import numpy as np
+
+DEFAULT_SWA_RUNNER_EXE = r"C:\EchoSight\runtime\bin\echosight_runner.exe"
+SWA_IMAGE_TOKEN_PRESETS: tuple[int, ...] = (80, 128, 192, 266)
+
+# Patch-aligned single-pass resize targets (48x48 effective Gemma 4 patch stride)
+_TOKEN_TO_RES: dict[int, tuple[int, int]] = {
+    80: (576, 288),
+    128: (720, 384),
+    192: (864, 480),
+    266: (1056, 576),
+}
+
+
+def target_resolution_for_tokens(image_max_tokens: int) -> tuple[int, int]:
+    """Return the patch-aligned (width, height) for single-pass INTER_AREA downscaling."""
+    if image_max_tokens in _TOKEN_TO_RES:
+        return _TOKEN_TO_RES[image_max_tokens]
+    nearest = min(_TOKEN_TO_RES, key=lambda k: abs(k - image_max_tokens))
+    return _TOKEN_TO_RES[nearest]
+
+
+def prepare_frame_rgb(frame_rgb: np.ndarray, *, image_max_tokens: int = 192) -> np.ndarray:
+    """Single-pass INTER_AREA resize directly to the exact patch-aligned target dimensions."""
+    tw, th = target_resolution_for_tokens(image_max_tokens)
+    h, w = frame_rgb.shape[:2]
+    if w == tw and h == th:
+        return np.ascontiguousarray(frame_rgb, dtype=np.uint8)
+    resized = cv2.resize(frame_rgb, (tw, th), interpolation=cv2.INTER_AREA)
+    return np.ascontiguousarray(resized, dtype=np.uint8)
+
+
+def autodetect_gemma4_ggufs() -> tuple[str, str, str]:
+    """Locate cached Gemma 4 12B QAT GGUF, mmproj-BF16, and MTP drafter if present."""
+    hub_dir = Path.home() / ".cache" / "huggingface" / "hub" / "models--unsloth--gemma-4-12B-it-qat-GGUF" / "snapshots"
+    if not hub_dir.exists():
+        return "", "", ""
+    snaps = sorted([p for p in hub_dir.iterdir() if p.is_dir()], reverse=True)
+    for snap in snaps:
+        model = next(snap.glob("*gemma-4-12B*Q4*gguf"), None) or next(snap.glob("*gemma-4-12B*.gguf"), None)
+        mmproj = next(snap.glob("*mmproj*.gguf"), None)
+        mtp = next(snap.glob("*mtp*.gguf"), None)
+        if model is not None:
+            return str(model), str(mmproj) if mmproj else "", str(mtp) if mtp else ""
+    return "", "", ""
+
+
+@dataclass(frozen=True)
+class SWARunnerConfig:
+    runner_exe: str = DEFAULT_SWA_RUNNER_EXE
+    model_path: str = ""
+    mmproj_path: str = ""
+    mtp_path: str = ""
+    device: str = "ROCm1"
+    ctx_size: int = 4096
+    image_max_tokens: int = 192
+    mtp_enabled: bool = True
+    mtp_n_max: int = 6
+    swa_full: bool = False
+
+    def resolve_paths(self) -> tuple[str, str, str, str]:
+        auto_model, auto_mmproj, auto_mtp = autodetect_gemma4_ggufs()
+        exe = (self.runner_exe or DEFAULT_SWA_RUNNER_EXE).strip()
+        model = (self.model_path or "").strip() or auto_model
+        mmproj = (self.mmproj_path or "").strip() or auto_mmproj
+        mtp = (self.mtp_path or "").strip() or auto_mtp
+        return exe, model, mmproj, mtp
+
+
+class EchoSightSWARunner:
+    """Persistent binary-IPC client for `echosight_runner.exe`."""
+
+    def __init__(self, cfg: SWARunnerConfig) -> None:
+        self.cfg = cfg
+        exe, model, mmproj, mtp = cfg.resolve_paths()
+        if not Path(exe).is_file():
+            raise FileNotFoundError(f"SWA runner executable not found: {exe}")
+        if not model or not Path(model).is_file():
+            raise FileNotFoundError(
+                f"Gemma 4 12B GGUF not found ({model or 'none'}). Set Model GGUF path in GemPlay settings."
+            )
+
+        cmd = [
+            exe,
+            "-m",
+            model,
+            "--device",
+            cfg.device or "ROCm1",
+            "-sm",
+            "none",
+            "-ngl",
+            "99",
+            "-fa",
+            "on",
+            "-c",
+            str(max(1024, int(cfg.ctx_size))),
+            "-np",
+            "1",
+            "--fit",
+            "off",
+            "-rea",
+            "off",
+            "-b",
+            "2048",
+            "-ub",
+            "1024",
+            "-ctk",
+            "q8_0",
+            "-ctv",
+            "q8_0",
+            "--image-max-tokens",
+            str(max(64, int(cfg.image_max_tokens))),
+        ]
+        if mmproj and Path(mmproj).is_file():
+            cmd.extend(["--mmproj", mmproj])
+        if cfg.swa_full:
+            cmd.append("--swa-full")
+        if cfg.mtp_enabled and mtp and Path(mtp).is_file() and cfg.mtp_n_max > 0:
+            cmd.extend(
+                [
+                    "--spec-type",
+                    "draft-mtp",
+                    "-md",
+                    mtp,
+                    "-ngld",
+                    "99",
+                    "--spec-draft-n-max",
+                    str(int(cfg.mtp_n_max)),
+                ]
+            )
+
+        self._stderr_file = tempfile.NamedTemporaryFile(
+            mode="wb",
+            prefix="echosight_swa_runner_",
+            suffix=".log",
+            delete=False,
+        )
+        self._stderr_path = Path(self._stderr_file.name)
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        self.proc = subprocess.Popen(  # noqa: S603
+            cmd,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=self._stderr_file,
+            bufsize=0,
+            creationflags=creationflags,
+        )
+        ready_line = self._stdout().readline().decode("utf-8", errors="replace").strip()
+        if not ready_line:
+            err = self._read_stderr_tail()
+            self.close()
+            raise RuntimeError(f"SWA runner failed to start:\n{err}")
+        self.ready_info: dict[str, Any] = json.loads(ready_line)
+
+    def _stdin(self) -> Any:
+        if self.proc.stdin is None:
+            raise RuntimeError("SWA runner stdin pipe is unavailable.")
+        return self.proc.stdin
+
+    def _stdout(self) -> Any:
+        if self.proc.stdout is None:
+            raise RuntimeError("SWA runner stdout pipe is unavailable.")
+        return self.proc.stdout
+
+    def _read_stderr_tail(self, max_chars: int = 1200) -> str:
+        try:
+            self._stderr_file.flush()
+            return self._stderr_path.read_text(encoding="utf-8", errors="replace")[-max_chars:]
+        except OSError:
+            return ""
+
+    def _send_str(self, text: str) -> None:
+        stdin = self._stdin()
+        raw = text.encode("utf-8")
+        stdin.write(struct.pack("<I", len(raw)))
+        if raw:
+            stdin.write(raw)
+
+    def _read_json(self) -> dict[str, Any]:
+        line = self._stdout().readline().decode("utf-8", errors="replace").strip()
+        if not line:
+            raise RuntimeError(f"SWA runner exited unexpectedly:\n{self._read_stderr_tail()}")
+        return json.loads(line)
+
+    def init_zone_a(self, system_prompt: str) -> dict[str, Any]:
+        stdin = self._stdin()
+        stdin.write(b"INIT")
+        self._send_str(system_prompt)
+        stdin.flush()
+        return self._read_json()
+
+    def reset_zone_b(self) -> dict[str, Any]:
+        stdin = self._stdin()
+        stdin.write(b"RSTB")
+        stdin.flush()
+        return self._read_json()
+
+    def tick(
+        self,
+        images_rgb: list[np.ndarray],
+        audio_f32: np.ndarray | None,
+        user_text: str,
+        *,
+        max_tokens: int = 24,
+        l0_prefill: bool = True,
+        reset_first: bool = False,
+        stop_str: str = "<|action_end|>",
+    ) -> dict[str, Any]:
+        stdin = self._stdin()
+        flags = (1 if l0_prefill else 0) | (2 if reset_first else 0)
+        stdin.write(b"TICK")
+        stdin.write(struct.pack("<III", flags, int(max_tokens), len(images_rgb)))
+        for img in images_rgb:
+            if img.ndim != 3 or img.shape[2] != 3:
+                raise ValueError(f"Expected HxWx3 RGB array, got {img.shape}")
+            c_img = np.ascontiguousarray(img, dtype=np.uint8)
+            h, w, _ = c_img.shape
+            stdin.write(struct.pack("<II", w, h))
+            stdin.write(c_img.tobytes())
+        if audio_f32 is not None and audio_f32.size > 0:
+            c_aud = np.ascontiguousarray(audio_f32.reshape(-1), dtype=np.float32)
+            stdin.write(struct.pack("<I", c_aud.size))
+            stdin.write(c_aud.tobytes())
+        else:
+            stdin.write(struct.pack("<I", 0))
+        self._send_str(user_text)
+        self._send_str(stop_str)
+        stdin.flush()
+        return self._read_json()
+
+    def close(self) -> None:
+        if hasattr(self, "proc") and self.proc.poll() is None:
+            try:
+                if self.proc.stdin is not None:
+                    self.proc.stdin.write(b"QUIT")
+                    self.proc.stdin.flush()
+                self.proc.wait(timeout=4)
+            except Exception:
+                self.proc.kill()
+        try:
+            self._stderr_file.close()
+        except Exception:
+            pass
+        try:
+            self._stderr_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    def __enter__(self) -> EchoSightSWARunner:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
+
+
+def run_swa_smoke_check(cfg: SWARunnerConfig) -> dict[str, Any]:
+    """Start the isolated SWA runner, run 1 warmup + 1 timed stateful tick, and shut down."""
+    tw, th = target_resolution_for_tokens(cfg.image_max_tokens)
+    frame = np.full((th, tw, 3), (28, 34, 42), dtype=np.uint8)
+    audio = np.zeros(3200, dtype=np.float32)
+    sys_prompt = (
+        "<|think|>\n"
+        "You are EchoSight, an autonomous single-player game agent. "
+        "Output: T0 <|action_start|> dX dY dZ ; k1 ; k2 ; k3 ; k4 ; k5 ; k6 <|action_end|>"
+    )
+    with EchoSightSWARunner(cfg) as runner:
+        init_res = runner.init_zone_a(sys_prompt)
+        runner.tick([frame], audio, "[T0_5m OK LOCK AUD:N L0]", max_tokens=18, l0_prefill=True)
+        timed = runner.tick([frame], audio, "[T0_5m OK LOCK AUD:N L0]", max_tokens=18, l0_prefill=True)
+        return {
+            "ready": runner.ready_info,
+            "init": init_res,
+            "tick": timed,
+        }

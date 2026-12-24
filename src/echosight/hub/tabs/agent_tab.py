@@ -13,10 +13,17 @@ from echosight.config import redact_url, validate_endpoint_url
 from echosight.hub.tabs.base import HubContext
 from echosight.hub.theme import ThemePalette
 from echosight.services.telemetry import TelemetrySnapshot
+from echosight.swa_runner import (
+    DEFAULT_SWA_RUNNER_EXE,
+    SWA_IMAGE_TOKEN_PRESETS,
+    SWARunnerConfig,
+    run_swa_smoke_check,
+)
 from echosight.win32_input import release_all_active_injectors
 
 _MODE_KEY_TO_LABEL = {
     "local": "Local Server",
+    "echosight_runner": "EchoSight C++ SWA",
     "openai_compatible": "OpenAI-Compatible API",
 }
 _MODE_LABEL_TO_KEY = {v: k for k, v in _MODE_KEY_TO_LABEL.items()}
@@ -34,6 +41,11 @@ class AgentTab(ctk.CTkFrame):
         self.local_url_var = tk.StringVar(value=s.local_endpoint_url)
         self.local_model_var = tk.StringVar(value=s.local_model_name)
         self.local_key_var = tk.StringVar(value=s.local_api_key)
+        self.swa_exe_var = tk.StringVar(value=s.swa_runner_exe or DEFAULT_SWA_RUNNER_EXE)
+        self.swa_model_var = tk.StringVar(value=s.swa_runner_model_path)
+        self.swa_device_var = tk.StringVar(value=s.swa_runner_device or "ROCm1")
+        self.swa_img_tok_var = tk.StringVar(value=str(s.swa_runner_image_max_tokens))
+        self.swa_full_var = tk.BooleanVar(value=s.swa_runner_swa_full)
         self.api_url_var = tk.StringVar(value=s.api_base_url)
         self.api_model_var = tk.StringVar(value=s.api_model_name)
         self.api_key_var = tk.StringVar(value=s.api_key)
@@ -129,7 +141,7 @@ class AgentTab(ctk.CTkFrame):
 
         self.mode_seg = ctk.CTkSegmentedButton(
             hdr,
-            values=["Local Server", "OpenAI-Compatible API"],
+            values=["Local Server", "EchoSight C++ SWA", "OpenAI-Compatible API"],
             variable=self.mode_var,
             selected_color=t.tab_selected,
             selected_hover_color=t.accent_hover,
@@ -194,7 +206,13 @@ class AgentTab(ctk.CTkFrame):
         inner = ctk.CTkFrame(self.fields_box, fg_color="transparent")
         inner.pack(fill="x", padx=14, pady=12)
 
-        if self._mode_key() == "local":
+        mode = self._mode_key()
+        if hasattr(self, "btn_ping") and self.btn_ping.winfo_exists():
+            self.btn_ping.configure(
+                text="Test SWA Runner (ROCm)" if mode == "echosight_runner" else "Health Check (/v1/models)"
+            )
+
+        if mode == "local":
             ctk.CTkLabel(inner, text="Local Server URL (R9700):", width=195, anchor="w").grid(
                 row=0, column=0, pady=4, sticky="w"
             )
@@ -226,6 +244,40 @@ class AgentTab(ctk.CTkFrame):
                 text="Persist token/key in local user config (unchecked = session / ECHOSIGHT_LOCAL_API_KEY env var only)",
                 variable=self.store_key_var,
             ).grid(row=3, column=0, columnspan=3, pady=(6, 0), sticky="w")
+        elif mode == "echosight_runner":
+            ctk.CTkLabel(inner, text="SWA Runner Binary:", width=195, anchor="w").grid(
+                row=0, column=0, pady=4, sticky="w"
+            )
+            ctk.CTkEntry(inner, textvariable=self.swa_exe_var, width=420).grid(
+                row=0, column=1, columnspan=2, pady=4, sticky="ew"
+            )
+            ctk.CTkLabel(inner, text="Model GGUF (blank=auto):", width=195, anchor="w").grid(
+                row=1, column=0, pady=4, sticky="w"
+            )
+            ctk.CTkEntry(
+                inner,
+                textvariable=self.swa_model_var,
+                placeholder_text="Auto-detects cached Gemma 4 12B QAT + mmproj + MTP",
+                width=420,
+            ).grid(row=1, column=1, columnspan=2, pady=4, sticky="ew")
+            ctk.CTkLabel(inner, text="ROCm Device & Vision Budget:", width=195, anchor="w").grid(
+                row=2, column=0, pady=4, sticky="w"
+            )
+            opts_row = ctk.CTkFrame(inner, fg_color="transparent")
+            opts_row.grid(row=2, column=1, columnspan=2, pady=4, sticky="ew")
+            ctk.CTkEntry(opts_row, textvariable=self.swa_device_var, width=85).pack(side="left", padx=(0, 10))
+            ctk.CTkLabel(opts_row, text="Vision Tokens:").pack(side="left", padx=(0, 6))
+            ctk.CTkOptionMenu(
+                opts_row,
+                variable=self.swa_img_tok_var,
+                values=[str(v) for v in SWA_IMAGE_TOKEN_PRESETS],
+                width=85,
+            ).pack(side="left", padx=(0, 14))
+            ctk.CTkSwitch(
+                opts_row,
+                text="--swa-full (OFF = 1024-tok ring buffer)",
+                variable=self.swa_full_var,
+            ).pack(side="left")
         else:
             ctk.CTkLabel(inner, text="API Base URL:", width=195, anchor="w").grid(
                 row=0, column=0, pady=4, sticky="w"
@@ -341,6 +393,11 @@ class AgentTab(ctk.CTkFrame):
         self.local_url_var.set(s.local_endpoint_url)
         self.local_model_var.set(s.local_model_name)
         self.local_key_var.set(s.local_api_key)
+        self.swa_exe_var.set(s.swa_runner_exe or DEFAULT_SWA_RUNNER_EXE)
+        self.swa_model_var.set(s.swa_runner_model_path)
+        self.swa_device_var.set(s.swa_runner_device or "ROCm1")
+        self.swa_img_tok_var.set(str(s.swa_runner_image_max_tokens))
+        self.swa_full_var.set(s.swa_runner_swa_full)
         self.api_url_var.set(s.api_base_url)
         self.api_model_var.set(s.api_model_name)
         self.api_key_var.set(s.api_key)
@@ -371,6 +428,14 @@ class AgentTab(ctk.CTkFrame):
         s.local_endpoint_url = safe_local_url
         s.local_model_name = self.local_model_var.get().strip() or s.local_model_name
         s.local_api_key = self.local_key_var.get().strip()
+        s.swa_runner_exe = self.swa_exe_var.get().strip() or DEFAULT_SWA_RUNNER_EXE
+        s.swa_runner_model_path = self.swa_model_var.get().strip()
+        s.swa_runner_device = self.swa_device_var.get().strip() or "ROCm1"
+        try:
+            s.swa_runner_image_max_tokens = int(self.swa_img_tok_var.get().strip())
+        except ValueError:
+            s.swa_runner_image_max_tokens = 192
+        s.swa_runner_swa_full = bool(self.swa_full_var.get())
         s.api_base_url = safe_api_url
         s.api_model_name = self.api_model_var.get().strip() or s.api_model_name
         s.api_key = self.api_key_var.get().strip()
@@ -407,6 +472,9 @@ class AgentTab(ctk.CTkFrame):
 
     def _ping(self) -> None:
         t = self.ctx.theme
+        if self._mode_key() == "echosight_runner":
+            self._ping_swa_runner()
+            return
         raw_url, api_key = self._resolve_draft_endpoint()
         try:
             base_url, insecure_remote_http = validate_endpoint_url(raw_url)
@@ -455,6 +523,51 @@ class AgentTab(ctk.CTkFrame):
             )
 
         threading.Thread(target=_worker, name="EchoSightAgentPing", daemon=True).start()
+
+    def _ping_swa_runner(self) -> None:
+        t = self.ctx.theme
+        s = self.ctx.settings
+        try:
+            img_tok = int(self.swa_img_tok_var.get().strip())
+        except ValueError:
+            img_tok = 192
+        cfg = SWARunnerConfig(
+            runner_exe=self.swa_exe_var.get().strip() or DEFAULT_SWA_RUNNER_EXE,
+            model_path=self.swa_model_var.get().strip(),
+            mmproj_path=s.swa_runner_mmproj_path,
+            mtp_path=s.swa_runner_mtp_path,
+            device=self.swa_device_var.get().strip() or "ROCm1",
+            image_max_tokens=img_tok,
+            mtp_enabled=bool(self.mtp_var.get()),
+            mtp_n_max=s.swa_runner_mtp_n_max,
+            swa_full=bool(self.swa_full_var.get()),
+        )
+        self.btn_ping.configure(state="disabled")
+        self.ping_lbl.configure(text=f"Running SWA smoke check on {cfg.device}...", text_color=t.warn)
+
+        def _worker() -> None:
+            try:
+                res = run_swa_smoke_check(cfg)
+                tk_res = res["tick"]
+                ttft = float(tk_res.get("ttft_ms", 0.0))
+                e2e = float(tk_res.get("e2e_ms", 0.0))
+                tps = float(tk_res.get("tok_s", 0.0))
+                txt = f"SWA Ready • TTFT {ttft:.0f} ms • E2E {e2e:.0f} ms ({tps:.0f} t/s)"
+                lat_txt = f"SWA Tick: {e2e:5.1f} ms"
+                status_key = "ok"
+            except Exception as exc:
+                txt = f"SWA Error: {str(exc)[:68]}"
+                lat_txt = "SWA Tick: — ms (error)"
+                status_key = "muted"
+
+            self.ctx.log(f"[GEMPLAY] SWA runner check -> {txt}")
+            self.ctx.post_ui(
+                lambda a=txt, b=status_key, c=lat_txt: (
+                    self._set_ping_ui(a, b, c) if self.winfo_exists() else None
+                )
+            )
+
+        threading.Thread(target=_worker, name="EchoSightSWAPing", daemon=True).start()
 
     def _set_ping_ui(self, txt: str, status_key: str, lat_txt: str) -> None:
         t = self.ctx.theme

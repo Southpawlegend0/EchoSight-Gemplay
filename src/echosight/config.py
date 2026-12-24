@@ -370,11 +370,19 @@ class HubSettings:
     overlay_custom_y: int | None = None
     overlay_click_through: bool = True
 
-    # Model / Inference Provider (Local Server OR OpenAI-Compatible API)
-    provider_mode: str = "local"  # "local" | "openai_compatible"
+    # Model / Inference Provider (Local Server, Isolated EchoSight C++ SWA Runner, OR OpenAI-Compatible API)
+    provider_mode: str = "local"  # "local" | "echosight_runner" | "openai_compatible"
     local_endpoint_url: str = "http://127.0.0.1:8080/v1"
     local_model_name: str = "gemma-4-12b-unified"
     local_api_key: str = ""
+    swa_runner_exe: str = r"C:\EchoSight\runtime\bin\echosight_runner.exe"
+    swa_runner_model_path: str = ""
+    swa_runner_mmproj_path: str = ""
+    swa_runner_mtp_path: str = ""
+    swa_runner_device: str = "ROCm1"
+    swa_runner_image_max_tokens: int = 192
+    swa_runner_mtp_n_max: int = 6
+    swa_runner_swa_full: bool = False
     api_base_url: str = "https://api.openai.com/v1"
     api_model_name: str = "gpt-4o-mini"
     api_key: str = ""
@@ -511,6 +519,11 @@ def _clamp_settings(settings: HubSettings) -> HubSettings:
         "local_endpoint_url",
         "local_model_name",
         "local_api_key",
+        "swa_runner_exe",
+        "swa_runner_model_path",
+        "swa_runner_mmproj_path",
+        "swa_runner_mtp_path",
+        "swa_runner_device",
         "api_base_url",
         "api_model_name",
         "api_key",
@@ -539,6 +552,12 @@ def _clamp_settings(settings: HubSettings) -> HubSettings:
     settings.monitor_idx = _coerce_bounded_int(settings.monitor_idx, 0, 0, 16)
     settings.local_hopper_batch_size = _coerce_bounded_int(
         settings.local_hopper_batch_size, defaults.local_hopper_batch_size, 0, 500
+    )
+    settings.swa_runner_image_max_tokens = _coerce_bounded_int(
+        settings.swa_runner_image_max_tokens, defaults.swa_runner_image_max_tokens, 64, 512
+    )
+    settings.swa_runner_mtp_n_max = _coerce_bounded_int(
+        settings.swa_runner_mtp_n_max, defaults.swa_runner_mtp_n_max, 0, 12
     )
     settings.overlay_custom_x = _coerce_optional_int(settings.overlay_custom_x)
     settings.overlay_custom_y = _coerce_optional_int(settings.overlay_custom_y)
@@ -569,6 +588,7 @@ def _clamp_settings(settings: HubSettings) -> HubSettings:
         "store_api_key_in_config",
         "enable_thinking",
         "mtp_speculative_enabled",
+        "swa_runner_swa_full",
         "mic_thinkaloud_enabled",
         "include_mic_narration_in_distill",
         "distill_local_auto_collect",
@@ -602,7 +622,7 @@ def _clamp_settings(settings: HubSettings) -> HubSettings:
         settings.online_safety_ignored_entries = []
     if settings.audio_channel_mode not in ("stereo", "raw"):
         settings.audio_channel_mode = "stereo"
-    if settings.provider_mode not in ("local", "openai_compatible"):
+    if settings.provider_mode not in ("local", "echosight_runner", "openai_compatible"):
         settings.provider_mode = "local"
     return settings
 
