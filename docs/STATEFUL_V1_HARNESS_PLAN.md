@@ -2,7 +2,7 @@
 
 **Status:** V1 & Layer 2 Arbiter Spec LOCKED (Ready for Implementation / Validation)  
 **Target Model:** Gemma 4 12B Unified (`UD-Q4_K_XL` + `mmproj-BF16` + `mtp-gemma-4-12B-it`) on dedicated AMD Radeon AI PRO R9700 (32 GB, `ROCm1`, `-30%` PL, ASPM OFF)  
-**Primary Guardrails:** [GEMINI.md](../GEMINI.md) · **Empirical Baseline:** [RESEARCH_FINDINGS.md](../RESEARCH_FINDINGS.md) (`RF-001`, `RF-003c`–`RF-003e`)
+**Primary Guardrails:** [SECURITY.md](../SECURITY.md) · **Empirical Baseline:** [RESEARCH_FINDINGS.md](../RESEARCH_FINDINGS.md) (`RF-001`, `RF-003c`–`RF-007`)
 
 ---
 
@@ -123,7 +123,7 @@ Strips out HTTP/base64/JSON/chat-template overhead and targets four specific cac
 ---
 
 ## 5. Non-Negotiable Safety & Anti-Cheat Guardrails
-Per [GEMINI.md](../GEMINI.md):
+Per [SECURITY.md](../SECURITY.md):
 - **Single-player offline titles only.** Terminate all harness processes before launching any online or anti-cheat-protected title.
 - **100% Windows user-mode only** (`dxcam`, `PyAudioWPatch`, `WM_INPUT`, `SendInput`).
 - **Zero game memory hooks, DLL injection, or kernel input drivers**—never target commercial game memory or binaries. Any future internal telemetry hooks are restricted strictly to **owned sandboxes / eval gyms** (e.g., GrowSim via benign local UDP/HTTP).

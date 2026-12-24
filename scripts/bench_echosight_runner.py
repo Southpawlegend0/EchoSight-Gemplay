@@ -23,14 +23,13 @@ from typing import Any
 import cv2
 import numpy as np
 
+from echosight.swa_runner import autodetect_gemma4_ggufs
+
 DEFAULT_RUNNER = r"C:\EchoSight\runtime\bin\echosight_runner.exe"
-DEFAULT_SNAP = (
-    r"C:\Users\south\.cache\huggingface\hub\models--unsloth--gemma-4-12B-it-qat-GGUF"
-    r"\snapshots\980b060c40a8539ac159e0501a3e0f66a6365af3"
-)
-DEFAULT_MODEL = rf"{DEFAULT_SNAP}\gemma-4-12B-it-qat-UD-Q4_K_XL.gguf"
-DEFAULT_MMPROJ = rf"{DEFAULT_SNAP}\mmproj-BF16.gguf"
-DEFAULT_MTP = rf"{DEFAULT_SNAP}\mtp-gemma-4-12B-it.gguf"
+_AUTO_MODEL, _AUTO_MMPROJ, _AUTO_MTP = autodetect_gemma4_ggufs()
+DEFAULT_MODEL = _AUTO_MODEL
+DEFAULT_MMPROJ = _AUTO_MMPROJ
+DEFAULT_MTP = _AUTO_MTP
 
 SYSTEM_PROMPT = (
     "<|think|>\n"

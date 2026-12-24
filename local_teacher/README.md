@@ -16,7 +16,7 @@ Local two-pass teacher distillation pipeline for EchoSight (single-player offlin
 6. **Pass 2 — Final Fusion Executor (R9700 32 GB):**
    - `Qwen4-35B-A3B` (`UD-Q4_K_XL`, `c=16384`, `q8_0` KV, `mtp+ngram`) fuses visual drafts + audio tracks + 30 Hz input logs into minified `prefix_action.jsonl` + `hero_clips.txt` + capped `gemini_graduation.jsonl` (`--max-graduation-ratio 0.20`) + `receipts/pass2_done.json`.
    - Command: `python scripts/run_pass2_fusion.py --model unsloth/Qwen4-35B-A3B-GGUF --station all --export-gemma4`
-   - Optional flags: `--strict-tags` (constrain `a` to the 27 canonical tags from `Teacher_systemprompt.md`), `--export-gemma4` (emit `train_gemma4_local.jsonl` with 10-mode `ui_mode`, first-person `thought`, and segment-aware `audio_slice`), `--max-graduation-ratio 0.20`.
+   - Optional flags: `--strict-tags` (constrain `a` to the 27 canonical tags from `docs/Teacher_systemprompt.md`), `--export-gemma4` (emit `train_gemma4_local.jsonl` with 10-mode `ui_mode`, first-person `thought`, and segment-aware `audio_slice`), `--max-graduation-ratio 0.20`.
 
 ## Deploy to `C:\EchoSight`
 ```powershell
