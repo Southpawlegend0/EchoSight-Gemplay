@@ -310,3 +310,168 @@ def test_kv_lifecycle_directives_and_safe_step():
     bad_obs = TickObservation(t_s=0.8, frame_gray_small="not-an-array")  # type: ignore[arg-type]
     d_safe = arb.safe_step(bad_obs)
     assert d_safe.format_header() == "[T? OK ? AUD:? L0]"
+
+
+def test_parse_threat_and_action_token_with_thought_blocks():
+    th, win = parse_threat_and_action_token(
+        "<|channel>thought\nEnemy flanking right, strafe left.\n<channel|>T3 <|action_start|> -20 0 0 ; A ; A ; A ; None ; None ; None <|action_end|>",
+        strict=True,
+    )
+    assert th == "T3"
+    assert win.dx == -20
+
+    th_l0, win_l0 = parse_threat_and_action_token(
+        f"{EMPTY_THOUGHT_PREFILL}T4 <|action_start|> 0 0 0 ; Space ; None ; None ; None ; None ; None <|action_end|>",
+        strict=True,
+    )
+    assert th_l0 == "T4"
+    assert win_l0.slices[0] == ("Space",)
+
+    th_relaxed, _ = parse_threat_and_action_token(
+        "<thought>legacy</thought>T?<|action_start|> 0 0 0 ; None ; None ; None ; None ; None ; None <|action_end|>",
+        strict=False,
+    )
+    assert th_relaxed == "T?"
+
+
+def test_threat_refresh_unknown_no_stepdown_and_backward_clock():
+    arb = DeterministicArbiter(ArbiterConfig(t2_hold_s=15.0, t1_to_t0_calm_s=120.0))
+    f = _textured_frame(11)
+
+    # Enter T4; T? must NOT step down T4
+    arb.step(TickObservation(t_s=100.0, frame_gray_small=f, model_threat="T4"))
+    for i in range(1, 5):
+        d = arb.step(TickObservation(t_s=100.0 + i * 0.2, frame_gray_small=f, model_threat="T?"))
+        assert d.threat_base == "T4"
+
+    # Step down T4 -> T3 -> T2
+    for i in range(5, 9):
+        d = arb.step(TickObservation(t_s=100.0 + i * 0.2, frame_gray_small=f, model_threat="T0"))
+    assert d.threat_base == "T2"
+
+    # Continuous T2 refreshes hold timer (no oscillation at 15s)
+    d = arb.step(TickObservation(t_s=112.0, frame_gray_small=f, model_threat="T2"))
+    assert d.threat == "T2_15s"
+    d = arb.step(TickObservation(t_s=122.0, frame_gray_small=f, model_threat="T0"))
+    assert d.threat_base == "T2"
+
+    # Backward clock jump (122.0 -> 1.0) must never produce >15s or lock out thinking
+    d_back = arb.step(TickObservation(t_s=1.0, frame_gray_small=f, model_threat="T0"))
+    assert d_back.threat_base == "T2"
+    rem = int(d_back.threat.split("_")[1].rstrip("s"))
+    assert 1 <= rem <= 15
+
+
+def test_dark_interior_motion_and_static_menu_never_false_loading():
+    arb = DeterministicArbiter()
+    rng = np.random.default_rng(123)
+    for i in range(6):
+        # Dark cave: mean ~7.0, std > 12, moving between frames
+        dark = np.zeros((90, 160), dtype=np.uint8)
+        dark[20:40, (i * 10) % 120 : (i * 10) % 120 + 30] = rng.integers(80, 140, size=(20, 30), dtype=np.uint8)
+        assert float(dark.mean()) <= 8.0
+        assert float(dark.std()) > 10.0
+        d = arb.step(TickObservation(t_s=i * 0.2, frame_gray_small=dark, cursor_visible=False))
+        assert d.ctrl != "LOADING"
+
+    # Static menu with stale_dxgi=True must stay OK (not LOADING)
+    menu = _textured_frame(88)
+    for i in range(6, 12):
+        d = arb.step(TickObservation(t_s=i * 0.2, frame_gray_small=menu, cursor_visible=True, stale_dxgi=True))
+        assert d.ctrl == "OK"
+
+
+def test_mining_suppresses_stall_jitter_loops_and_menu_stuck_requires_input():
+    arb = DeterministicArbiter()
+    wall = _textured_frame(55)
+
+    # Mining (W + LMB) must not trigger STALL / LOOP_WARN / RECOVERY_1
+    for i in range(8):
+        d = arb.step(
+            TickObservation(
+                t_s=i * 0.2,
+                frame_gray_small=wall,
+                cursor_visible=False,
+                last_keys=("W", "LMB"),
+                last_action_sig="0 0 0 ; W LMB ; W LMB ; W LMB ; W LMB ; W LMB ; W LMB",
+                model_threat="T0",
+            )
+        )
+        assert d.ctrl == "OK"
+
+    # Wall push with ±1 px mouse jitter still buckets to LOOP_WARN -> RECOVERY_1 with L2 think!
+    arb.reset()
+    ctrls = []
+    rec_think = None
+    for i in range(8):
+        dx = 1 if i % 2 == 0 else -1
+        d = arb.step(
+            TickObservation(
+                t_s=i * 0.2,
+                frame_gray_small=wall,
+                cursor_visible=False,
+                last_dx=dx,
+                last_keys=("W",),
+                last_action_sig=f"{dx} 0 0 ; W ; W ; W ; W ; W ; W",
+                model_threat="T0",
+            )
+        )
+        ctrls.append(d.ctrl)
+        if d.ctrl == "RECOVERY_1" and rec_think is None:
+            rec_think = d.think
+    assert "LOOP_WARN" in ctrls
+    assert "RECOVERY_1" in ctrls
+    assert rec_think == "L2"
+
+    # Idle CUR:FREE reading (zero input) must NOT trigger MENU_STUCK
+    arb.reset()
+    for i in range(100):
+        d = arb.step(TickObservation(t_s=i * 0.2, frame_gray_small=wall, cursor_visible=True, model_threat="T0"))
+        assert d.ctrl == "OK"
+
+    # Repeated failed menu clicks DO trigger MENU_STUCK at 15s
+    for i in range(100, 180):
+        d = arb.step(
+            TickObservation(
+                t_s=i * 0.2,
+                frame_gray_small=wall,
+                cursor_visible=True,
+                last_keys=("LMB",),
+                model_threat="T0",
+            )
+        )
+    assert d.ctrl == "MENU_STUCK"
+
+
+def test_safe_step_rollback_and_nan_inf_audio_and_canonical_tags():
+    arb = DeterministicArbiter()
+    f = _textured_frame(21)
+
+    # NaN / Inf audio must never raise or poison baseline_db
+    nan_aud = np.full((3200, 2), np.nan, dtype=np.float32)
+    inf_aud = np.full((3200, 2), np.inf, dtype=np.float32)
+    d1 = arb.step(TickObservation(t_s=0.0, frame_gray_small=f, audio_stereo=nan_aud, model_threat="T0"))
+    assert d1.aud == "AUD:N"
+    d2 = arb.step(TickObservation(t_s=0.2, frame_gray_small=f, audio_stereo=inf_aud, model_threat="T0"))
+    assert d2.aud == "AUD:N"
+    assert np.isfinite(arb._audio_baseline_db)
+
+    # safe_step rollback on mid-step exception (n_ctx=None) must preserve state & honor non_game_fg
+    prev_clock = arb._clock_s
+    bad = TickObservation(
+        t_s=50.0,
+        frame_gray_small=f,
+        fg_window={"exe": "chrome.exe", "title": "Chrome"},
+        target_game="palworld",
+        n_ctx=None,  # type: ignore[arg-type]
+    )
+    d_err = arb.safe_step(bad)
+    assert arb._clock_s == prev_clock
+    assert d_err.non_game_fg is True
+    assert d_err.flush_action_chunk is True
+
+    # Canonical v0.6.0 event_type mapping
+    assert map_teacher_to_threat(event_type="state_hazard") == "T4"
+    assert map_teacher_to_threat(event_type="state_recover") == "T2"
+    assert map_teacher_to_threat(event_type="state_menu") == "T0"
+    assert map_teacher_to_threat(event_type="audio_react") == "T1"

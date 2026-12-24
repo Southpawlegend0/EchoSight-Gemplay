@@ -43,11 +43,16 @@ def target_resolution_for_tokens(image_max_tokens: int) -> tuple[int, int]:
 
 def prepare_frame_rgb(frame_rgb: np.ndarray, *, image_max_tokens: int = 192) -> np.ndarray:
     """Single-pass INTER_AREA resize directly to the exact patch-aligned target dimensions."""
+    arr = np.asarray(frame_rgb)
+    if arr.ndim != 3 or arr.shape[2] != 3:
+        raise ValueError(f"Expected HxWx3 RGB array, got shape {arr.shape}")
+    if arr.dtype != np.uint8:
+        arr = np.clip(arr, 0, 255).astype(np.uint8)
     tw, th = target_resolution_for_tokens(image_max_tokens)
-    h, w = frame_rgb.shape[:2]
+    h, w = arr.shape[:2]
     if w == tw and h == th:
-        return np.ascontiguousarray(frame_rgb, dtype=np.uint8)
-    resized = cv2.resize(frame_rgb, (tw, th), interpolation=cv2.INTER_AREA)
+        return np.ascontiguousarray(arr, dtype=np.uint8)
+    resized = cv2.resize(arr, (tw, th), interpolation=cv2.INTER_AREA)
     return np.ascontiguousarray(resized, dtype=np.uint8)
 
 
@@ -74,7 +79,7 @@ class SWARunnerConfig:
     mtp_path: str = ""
     device: str = "ROCm1"
     ctx_size: int = 4096
-    image_max_tokens: int = 192
+    image_max_tokens: int = 266
     mtp_enabled: bool = True
     mtp_n_max: int = 6
     async_mtp: bool = True
@@ -167,21 +172,38 @@ class EchoSightSWARunner:
             env["ECHOSIGHT_ASYNC_MTP"] = "0"
             env["LLAMA_MTP_OVERLAP_TARGET"] = "0"
         creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-        self.proc = subprocess.Popen(  # noqa: S603
-            cmd,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=self._stderr_file,
-            env=env,
-            bufsize=0,
-            creationflags=creationflags,
-        )
-        ready_line = self._stdout().readline().decode("utf-8", errors="replace").strip()
-        if not ready_line:
-            err = self._read_stderr_tail()
+        try:
+            self.proc = subprocess.Popen(  # noqa: S603
+                cmd,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=self._stderr_file,
+                env=env,
+                bufsize=0,
+                creationflags=creationflags,
+            )
+        except Exception:
+            try:
+                self._stderr_file.close()
+            except Exception:
+                pass
+            try:
+                self._stderr_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+
+        try:
+            ready_line = self._stdout().readline().decode("utf-8", errors="replace").strip()
+            if not ready_line:
+                err = self._read_stderr_tail()
+                raise RuntimeError(f"SWA runner failed to start:\n{err}")
+            self.ready_info: dict[str, Any] = json.loads(ready_line)
+            if not isinstance(self.ready_info, dict) or not self.ready_info.get("ok"):
+                raise RuntimeError(f"SWA runner returned non-ok READY payload: {ready_line[:200]}")
+        except Exception:
             self.close()
-            raise RuntimeError(f"SWA runner failed to start:\n{err}")
-        self.ready_info: dict[str, Any] = json.loads(ready_line)
+            raise
 
     def _stdin(self) -> Any:
         if self.proc.stdin is None:
@@ -215,7 +237,8 @@ class EchoSightSWARunner:
 
     @property
     def is_running(self) -> bool:
-        return hasattr(self, "proc") and self.proc.poll() is None
+        proc = getattr(self, "proc", None)
+        return proc is not None and proc.poll() is None
 
     def ping(self) -> dict[str, Any]:
         with self._lock:
@@ -250,20 +273,32 @@ class EchoSightSWARunner:
         reset_first: bool = False,
         stop_str: str = "<|action_end|>",
     ) -> dict[str, Any]:
+        # Validate all images and prepare contiguous buffers BEFORE writing to stdin
+        # so ValueError never desynchronizes the binary IPC stream.
+        prepared_images: list[tuple[int, int, bytes]] = []
+        for img in images_rgb:
+            arr = np.asarray(img)
+            if arr.ndim != 3 or arr.shape[2] != 3:
+                raise ValueError(f"Expected HxWx3 RGB array, got {arr.shape}")
+            c_img = np.ascontiguousarray(arr, dtype=np.uint8)
+            h, w, _ = c_img.shape
+            if w <= 0 or h <= 0:
+                raise ValueError(f"Expected non-empty HxWx3 RGB array, got {arr.shape}")
+            prepared_images.append((w, h, c_img.tobytes()))
+
+        c_aud: np.ndarray | None = None
+        if audio_f32 is not None and audio_f32.size > 0:
+            c_aud = np.ascontiguousarray(audio_f32.reshape(-1), dtype=np.float32)
+
         with self._lock:
             stdin = self._stdin()
             flags = (1 if l0_prefill else 0) | (2 if reset_first else 0)
             stdin.write(b"TICK")
-            stdin.write(struct.pack("<III", flags, int(max_tokens), len(images_rgb)))
-            for img in images_rgb:
-                if img.ndim != 3 or img.shape[2] != 3:
-                    raise ValueError(f"Expected HxWx3 RGB array, got {img.shape}")
-                c_img = np.ascontiguousarray(img, dtype=np.uint8)
-                h, w, _ = c_img.shape
+            stdin.write(struct.pack("<III", flags, int(max_tokens), len(prepared_images)))
+            for w, h, raw_bytes in prepared_images:
                 stdin.write(struct.pack("<II", w, h))
-                stdin.write(c_img.tobytes())
-            if audio_f32 is not None and audio_f32.size > 0:
-                c_aud = np.ascontiguousarray(audio_f32.reshape(-1), dtype=np.float32)
+                stdin.write(raw_bytes)
+            if c_aud is not None:
                 stdin.write(struct.pack("<I", c_aud.size))
                 stdin.write(c_aud.tobytes())
             else:
@@ -274,15 +309,36 @@ class EchoSightSWARunner:
             return self._read_json()
 
     def close(self) -> None:
-        with self._lock:
-            if hasattr(self, "proc") and self.proc.poll() is None:
-                try:
-                    if self.proc.stdin is not None:
-                        self.proc.stdin.write(b"QUIT")
-                        self.proc.stdin.flush()
-                    self.proc.wait(timeout=4)
-                except Exception:
-                    self.proc.kill()
+        proc = getattr(self, "proc", None)
+        acquired = self._lock.acquire(timeout=0.3)
+        try:
+            if proc is not None and proc.poll() is None:
+                if acquired:
+                    try:
+                        if proc.stdin is not None:
+                            proc.stdin.write(b"QUIT")
+                            proc.stdin.flush()
+                        proc.wait(timeout=3.0)
+                    except Exception:
+                        proc.kill()
+                        try:
+                            proc.wait(timeout=2.0)
+                        except Exception:
+                            pass
+                else:
+                    # Another thread is blocked in readline(); force-kill directly to unblock without deadlocking.
+                    try:
+                        proc.kill()
+                        proc.wait(timeout=2.0)
+                    except Exception:
+                        pass
+            if proc is not None:
+                for pipe in (proc.stdin, proc.stdout):
+                    if pipe is not None:
+                        try:
+                            pipe.close()
+                        except Exception:
+                            pass
             try:
                 self._stderr_file.close()
             except Exception:
@@ -291,6 +347,9 @@ class EchoSightSWARunner:
                 self._stderr_path.unlink(missing_ok=True)
             except OSError:
                 pass
+        finally:
+            if acquired:
+                self._lock.release()
 
     def __enter__(self) -> EchoSightSWARunner:
         return self
@@ -311,6 +370,8 @@ def run_swa_smoke_check(cfg: SWARunnerConfig) -> dict[str, Any]:
     )
     with EchoSightSWARunner(cfg) as runner:
         init_res = runner.init_zone_a(sys_prompt)
+        if not init_res.get("ok"):
+            raise RuntimeError(f"SWA runner INIT failed: {init_res}")
         runner.tick([frame], audio, "[T0_5m OK LOCK AUD:N L0]", max_tokens=18, l0_prefill=True)
         timed = runner.tick([frame], audio, "[T0_5m OK LOCK AUD:N L0]", max_tokens=18, l0_prefill=True)
         return {

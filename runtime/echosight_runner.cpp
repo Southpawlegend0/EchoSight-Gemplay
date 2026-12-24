@@ -49,9 +49,19 @@ static bool read_u32(uint32_t & out) {
     return read_exact(&out, sizeof(uint32_t));
 }
 
+static constexpr uint32_t MAX_STR_LEN       = 1u << 20;      // 1 MiB
+static constexpr uint32_t MAX_IMAGES        = 8u;
+static constexpr uint32_t MAX_IMAGE_DIM     = 4096u;
+static constexpr uint32_t MAX_AUDIO_SAMPLES = 16000u * 60u;  // 60 s @ 16 kHz
+static constexpr uint32_t MAX_GEN_TOKENS    = 2048u;
+
 static bool read_str(std::string & out) {
     uint32_t len = 0;
     if (!read_u32(len)) return false;
+    if (len > MAX_STR_LEN) {
+        std::fprintf(stderr, "[echosight_runner] IPC string length %u exceeds limit %u\n", len, MAX_STR_LEN);
+        return false;
+    }
     out.resize(len);
     if (len == 0) return true;
     return read_exact(out.data(), len);
@@ -187,7 +197,8 @@ static bool eval_mtmd_chunks(
     llama_pos & n_past,
     int32_t n_batch,
     bool logits_last,
-    int32_t & total_tokens_out
+    int32_t & total_tokens_out,
+    bool async_mtp = false
 ) {
     const size_t n_chunks = mtmd_input_chunks_size(chunks);
     total_tokens_out = 0;
@@ -198,7 +209,7 @@ static bool eval_mtmd_chunks(
         if (ctype == MTMD_INPUT_CHUNK_TYPE_TEXT) {
             size_t n_tok = 0;
             const llama_token * toks = mtmd_input_chunk_get_tokens_text(ch, &n_tok);
-            if (!eval_tokens(ctx, spec, toks, n_tok, n_past, n_batch, logits_last && is_last_chunk)) {
+            if (!eval_tokens(ctx, spec, toks, n_tok, n_past, n_batch, logits_last && is_last_chunk, async_mtp)) {
                 return false;
             }
             total_tokens_out += static_cast<int32_t>(n_tok);
@@ -242,6 +253,7 @@ int main(int argc, char ** argv) {
 
     llama_log_set(log_to_stderr, nullptr);
     mtmd_helper_log_set(log_to_stderr, nullptr);
+    common_log_set_stdo(common_log_main(), false);
 
     common_params params;
     // Sensible defaults for EchoSight stateful SWA runner
@@ -342,8 +354,54 @@ int main(int argc, char ** argv) {
 
     llama_pos zone_a_pos = 0;
     llama_pos n_past = 0;
+    llama_tokens zone_a_toks;
     llama_tokens turn_close_toks = common_tokenize(vocab, "<turn|>\n", false, true);
+    llama_tokens thought_close_toks = common_tokenize(vocab, "\n<channel|>", false, true);
 
+    auto rollback_kv = [&](llama_pos target_pos) {
+        llama_memory_t mem = llama_get_memory(ctx);
+        if (spec && async_mtp) {
+            common_speculative_sync(spec);
+        }
+        llama_memory_seq_rm(mem, 0, target_pos, -1);
+        if (spec_init && spec_init->context()) {
+            llama_memory_seq_rm(llama_get_memory(spec_init->context()), 0, target_pos, -1);
+        }
+        n_past = target_pos;
+    };
+
+    auto reset_zone_b = [&]() -> bool {
+        llama_memory_t mem = llama_get_memory(ctx);
+        if (spec && async_mtp) {
+            common_speculative_sync(spec);
+        }
+        // Under swa_full=false, kv_swa ring-buffer evicts [0..zone_a_pos-1] once n_past > size_swa (2048).
+        // llama_memory_seq_pos_min delegates to kv_swa; if != 0, clear and re-eval cached Zone A tokens.
+        const llama_pos pos_min = llama_memory_seq_pos_min(mem, 0);
+        if (!zone_a_toks.empty() && (pos_min != 0 || zone_a_pos == 0)) {
+            llama_memory_clear(mem, false);
+            if (spec_init && spec_init->context()) {
+                llama_memory_clear(llama_get_memory(spec_init->context()), false);
+            }
+            n_past = 0;
+            if (!eval_tokens(ctx, spec, zone_a_toks.data(), zone_a_toks.size(), n_past, n_batch, false, async_mtp)) {
+                llama_memory_clear(mem, false);
+                n_past = 0;
+                zone_a_pos = 0;
+                return false;
+            }
+            zone_a_pos = n_past;
+            return true;
+        }
+        llama_memory_seq_rm(mem, 0, zone_a_pos, -1);
+        if (spec_init && spec_init->context()) {
+            llama_memory_seq_rm(llama_get_memory(spec_init->context()), 0, zone_a_pos, -1);
+        }
+        n_past = zone_a_pos;
+        return true;
+    };
+
+    int exit_code = 0;
     char cmd[5] = {0};
     while (read_exact(cmd, 4)) {
         cmd[4] = '\0';
@@ -373,21 +431,32 @@ int main(int argc, char ** argv) {
 
         if (std::strcmp(cmd, "INIT") == 0) {
             std::string sys_text;
-            if (!read_str(sys_text)) break;
+            if (!read_str(sys_text)) { exit_code = 1; break; }
             const auto t0 = Clock::now();
 
             llama_memory_t mem = llama_get_memory(ctx);
+            if (spec && async_mtp) {
+                common_speculative_sync(spec);
+            }
             llama_memory_clear(mem, false);
+            if (spec_init && spec_init->context()) {
+                llama_memory_clear(llama_get_memory(spec_init->context()), false);
+            }
             n_past = 0;
             zone_a_pos = 0;
+            zone_a_toks.clear();
 
             std::string prompt = "<|turn>system\n" + sys_text + "<turn|>\n";
             llama_tokens toks = common_tokenize(vocab, prompt, true, true);
-            if (!eval_tokens(ctx, spec, toks.data(), toks.size(), n_past, n_batch, false)) {
+            if (!eval_tokens(ctx, spec, toks.data(), toks.size(), n_past, n_batch, false, async_mtp)) {
+                llama_memory_clear(mem, false);
+                n_past = 0;
+                zone_a_pos = 0;
                 std::printf("{\"ok\":false,\"cmd\":\"INIT\",\"error\":\"eval_failed\"}\n");
                 std::fflush(stdout);
                 continue;
             }
+            zone_a_toks = std::move(toks);
             zone_a_pos = n_past;
             std::printf("{\"ok\":true,\"cmd\":\"INIT\",\"zone_a_pos\":%d,\"ms\":%.2f}\n", zone_a_pos, ms_since(t0));
             std::fflush(stdout);
@@ -396,9 +465,11 @@ int main(int argc, char ** argv) {
 
         if (std::strcmp(cmd, "RSTB") == 0) {
             const auto t0 = Clock::now();
-            llama_memory_t mem = llama_get_memory(ctx);
-            llama_memory_seq_rm(mem, 0, zone_a_pos, -1);
-            n_past = zone_a_pos;
+            if (!reset_zone_b()) {
+                std::printf("{\"ok\":false,\"cmd\":\"RSTB\",\"error\":\"zone_a_reinit_failed\"}\n");
+                std::fflush(stdout);
+                continue;
+            }
             std::printf("{\"ok\":true,\"cmd\":\"RSTB\",\"n_past\":%d,\"ms\":%.2f}\n", n_past, ms_since(t0));
             std::fflush(stdout);
             continue;
@@ -406,7 +477,13 @@ int main(int argc, char ** argv) {
 
         if (std::strcmp(cmd, "TICK") == 0) {
             uint32_t flags = 0, max_tokens = 28, n_images = 0, n_audio_samples = 0;
-            if (!read_u32(flags) || !read_u32(max_tokens) || !read_u32(n_images)) break;
+            if (!read_u32(flags) || !read_u32(max_tokens) || !read_u32(n_images)) { exit_code = 1; break; }
+            if (n_images > MAX_IMAGES) {
+                std::fprintf(stderr, "[echosight_runner] n_images %u exceeds limit %u\n", n_images, MAX_IMAGES);
+                exit_code = 1;
+                break;
+            }
+            max_tokens = std::min(max_tokens, MAX_GEN_TOKENS);
 
             std::vector<mtmd_bitmap *> bitmaps;
             bitmaps.reserve(n_images + 1);
@@ -414,37 +491,58 @@ int main(int argc, char ** argv) {
             for (uint32_t i = 0; i < n_images; ++i) {
                 uint32_t w = 0, h = 0;
                 if (!read_u32(w) || !read_u32(h)) { io_ok = false; break; }
-                std::vector<uint8_t> rgb(static_cast<size_t>(w) * h * 3);
-                if (!rgb.empty() && !read_exact(rgb.data(), rgb.size())) { io_ok = false; break; }
-                bitmaps.push_back(mtmd_bitmap_init(w, h, rgb.data()));
+                if (w == 0 || h == 0 || w > MAX_IMAGE_DIM || h > MAX_IMAGE_DIM) {
+                    std::fprintf(stderr, "[echosight_runner] invalid image dims %ux%u\n", w, h);
+                    io_ok = false;
+                    break;
+                }
+                std::vector<uint8_t> rgb(static_cast<size_t>(w) * static_cast<size_t>(h) * 3u);
+                if (!read_exact(rgb.data(), rgb.size())) { io_ok = false; break; }
+                mtmd_bitmap * bmp = mtmd_bitmap_init(w, h, rgb.data());
+                if (!bmp) {
+                    std::fprintf(stderr, "[echosight_runner] mtmd_bitmap_init returned null\n");
+                    io_ok = false;
+                    break;
+                }
+                bitmaps.push_back(bmp);
             }
             if (!io_ok || !read_u32(n_audio_samples)) {
                 for (auto * b : bitmaps) mtmd_bitmap_free(b);
+                exit_code = 1;
+                break;
+            }
+            if (n_audio_samples > MAX_AUDIO_SAMPLES) {
+                std::fprintf(stderr, "[echosight_runner] n_audio_samples %u exceeds limit %u\n", n_audio_samples, MAX_AUDIO_SAMPLES);
+                for (auto * b : bitmaps) mtmd_bitmap_free(b);
+                exit_code = 1;
                 break;
             }
             if (n_audio_samples > 0) {
                 std::vector<float> pcm(n_audio_samples);
                 if (!read_exact(pcm.data(), pcm.size() * sizeof(float))) {
                     for (auto * b : bitmaps) mtmd_bitmap_free(b);
+                    exit_code = 1;
                     break;
                 }
-                bitmaps.push_back(mtmd_bitmap_init_from_audio(pcm.size(), pcm.data()));
+                mtmd_bitmap * abmp = mtmd_bitmap_init_from_audio(pcm.size(), pcm.data());
+                if (!abmp) {
+                    std::fprintf(stderr, "[echosight_runner] mtmd_bitmap_init_from_audio returned null\n");
+                    for (auto * b : bitmaps) mtmd_bitmap_free(b);
+                    exit_code = 1;
+                    break;
+                }
+                bitmaps.push_back(abmp);
             }
             std::string user_text, stop_str;
             if (!read_str(user_text) || !read_str(stop_str)) {
                 for (auto * b : bitmaps) mtmd_bitmap_free(b);
+                exit_code = 1;
                 break;
             }
 
             const auto t_start = Clock::now();
             const bool l0_prefill = (flags & 1u) != 0;
             const bool reset_first = (flags & 2u) != 0;
-
-            if (reset_first || n_past + 512 >= n_ctx) {
-                llama_memory_t mem = llama_get_memory(ctx);
-                llama_memory_seq_rm(mem, 0, zone_a_pos, -1);
-                n_past = zone_a_pos;
-            }
 
             std::string turn_prompt = "<|turn>user\n";
             const char * marker = mctx ? mtmd_default_marker() : "<__media__>";
@@ -457,28 +555,60 @@ int main(int argc, char ** argv) {
                 turn_prompt += "<|channel>thought\n<channel|>";
             }
 
-            int32_t prompt_tok = 0;
-            bool ok = true;
+            // Tokenize BEFORE checking n_ctx margin so exact prompt_tok + max_tokens fits cleanly.
+            mtmd_input_chunks * chunks = nullptr;
+            llama_tokens text_toks;
+            int32_t est_prompt_tok = 0;
+            bool tok_ok = true;
             if (mctx && !bitmaps.empty()) {
-                mtmd_input_chunks * chunks = mtmd_input_chunks_init();
+                chunks = mtmd_input_chunks_init();
                 mtmd_input_text inp = { turn_prompt.c_str(), turn_prompt.size(), false, true };
                 int32_t tok_res = mtmd_tokenize(mctx, chunks, &inp, bitmaps.data(), bitmaps.size());
                 if (tok_res != 0) {
                     std::fprintf(stderr, "[echosight_runner] mtmd_tokenize failed: %d\n", tok_res);
-                    ok = false;
+                    tok_ok = false;
                 } else {
-                    ok = eval_mtmd_chunks(mctx, ctx, spec, chunks, n_past, n_batch, true, prompt_tok);
+                    const size_t nc = mtmd_input_chunks_size(chunks);
+                    for (size_t ci = 0; ci < nc; ++ci) {
+                        est_prompt_tok += static_cast<int32_t>(mtmd_input_chunk_get_n_tokens(mtmd_input_chunks_get(chunks, ci)));
+                    }
                 }
-                mtmd_input_chunks_free(chunks);
             } else {
-                llama_tokens toks = common_tokenize(vocab, turn_prompt, false, true);
-                prompt_tok = static_cast<int32_t>(toks.size());
-                ok = eval_tokens(ctx, spec, toks.data(), toks.size(), n_past, n_batch, true);
+                text_toks = common_tokenize(vocab, turn_prompt, false, true);
+                est_prompt_tok = static_cast<int32_t>(text_toks.size());
             }
 
             for (auto * b : bitmaps) mtmd_bitmap_free(b);
 
+            if (!tok_ok) {
+                if (chunks) mtmd_input_chunks_free(chunks);
+                std::printf("{\"ok\":false,\"cmd\":\"TICK\",\"error\":\"tokenize_failed\"}\n");
+                std::fflush(stdout);
+                continue;
+            }
+
+            if (reset_first || n_past + est_prompt_tok + static_cast<llama_pos>(max_tokens) + 16 >= n_ctx) {
+                if (!reset_zone_b()) {
+                    if (chunks) mtmd_input_chunks_free(chunks);
+                    std::printf("{\"ok\":false,\"cmd\":\"TICK\",\"error\":\"zone_a_reinit_failed\"}\n");
+                    std::fflush(stdout);
+                    continue;
+                }
+            }
+
+            const llama_pos saved_n_past = n_past;
+            int32_t prompt_tok = 0;
+            bool ok = true;
+            if (chunks) {
+                ok = eval_mtmd_chunks(mctx, ctx, spec, chunks, n_past, n_batch, true, prompt_tok, async_mtp);
+                mtmd_input_chunks_free(chunks);
+            } else {
+                prompt_tok = static_cast<int32_t>(text_toks.size());
+                ok = eval_tokens(ctx, spec, text_toks.data(), text_toks.size(), n_past, n_batch, true, async_mtp);
+            }
+
             if (!ok) {
+                rollback_kv(saved_n_past);
                 std::printf("{\"ok\":false,\"cmd\":\"TICK\",\"error\":\"prefill_failed\"}\n");
                 std::fflush(stdout);
                 continue;
@@ -492,6 +622,7 @@ int main(int argc, char ** argv) {
             int32_t draft_tot_total = 0;
 
             llama_token cur_tok = argmax_logits(llama_get_logits_ith(ctx, -1), n_vocab);
+            bool cur_tok_in_kv = false;
             const double ttft_ms = ms_since(t_start);
             const auto t_dec0 = Clock::now();
 
@@ -536,6 +667,7 @@ int main(int argc, char ** argv) {
                     ok = false;
                     break;
                 }
+                cur_tok_in_kv = true;
 
                 const size_t n_draft = draft_tokens.size();
                 draft_tot_total += static_cast<int32_t>(n_draft);
@@ -547,12 +679,12 @@ int main(int argc, char ** argv) {
                 for (size_t i = 0; i < n_draft; ++i) {
                     llama_token tgt = argmax_logits(llama_get_logits_ith(ctx, static_cast<int32_t>(i)), n_vocab);
                     if (tgt == draft_tokens[i]) {
-                        n_accepted++;
                         if (llama_vocab_is_eog(vocab, tgt)) {
                             hit_stop = true;
                             matched_all = false;
                             break;
                         }
+                        n_accepted++;
                         gen_toks.push_back(tgt);
                         generated += common_token_to_piece(vocab, tgt, true);
                         if (!stop_str.empty() && generated.find(stop_str) != std::string::npos) {
@@ -585,7 +717,7 @@ int main(int argc, char ** argv) {
                     common_speculative_accept(spec, 0, static_cast<uint16_t>(n_accepted));
                 }
 
-                // Trim rejected draft tokens from KV cache
+                // Trim rejected draft tokens (and any unaccepted EOG) from KV cache
                 const llama_pos valid_end = n_past + 1 + static_cast<llama_pos>(n_accepted);
                 if (n_draft > n_accepted) {
                     llama_memory_seq_rm(mem, 0, valid_end, -1);
@@ -599,6 +731,7 @@ int main(int argc, char ** argv) {
                 gen_toks.push_back(next_tok);
                 generated += common_token_to_piece(vocab, next_tok, true);
                 cur_tok = next_tok;
+                cur_tok_in_kv = false;
 
                 if (!stop_str.empty() && generated.find(stop_str) != std::string::npos) {
                     hit_stop = true;
@@ -609,12 +742,24 @@ int main(int argc, char ** argv) {
             const double decode_ms = ms_since(t_dec0);
             const double e2e_ms    = ms_since(t_start);
 
-            // Commit last token (if not yet in KV) + close model turn so next TICK appends cleanly
-            if (ok && !gen_toks.empty() && !llama_vocab_is_eog(vocab, cur_tok)) {
-                eval_tokens(ctx, spec, &cur_tok, 1, n_past, n_batch, false);
-            }
-            if (ok && !turn_close_toks.empty()) {
-                eval_tokens(ctx, spec, turn_close_toks.data(), turn_close_toks.size(), n_past, n_batch, false);
+            if (!ok) {
+                rollback_kv(saved_n_past);
+            } else {
+                // Commit last token ONLY if it is not already in KV
+                if (!gen_toks.empty() && !cur_tok_in_kv && !llama_vocab_is_eog(vocab, cur_tok)) {
+                    eval_tokens(ctx, spec, &cur_tok, 1, n_past, n_batch, false, async_mtp);
+                }
+                // Close an unclosed thought block if L1/L2 hit max_tokens mid-thought
+                if (!l0_prefill
+                    && generated.find("<|channel>thought") != std::string::npos
+                    && generated.find("<channel|>") == std::string::npos
+                    && !thought_close_toks.empty()) {
+                    eval_tokens(ctx, spec, thought_close_toks.data(), thought_close_toks.size(), n_past, n_batch, false, async_mtp);
+                }
+                // Close model turn so next TICK appends cleanly
+                if (!turn_close_toks.empty()) {
+                    eval_tokens(ctx, spec, turn_close_toks.data(), turn_close_toks.size(), n_past, n_batch, false, async_mtp);
+                }
             }
 
             const double tok_s = (decode_ms > 0.01 && gen_toks.size() > 1)
@@ -647,5 +792,5 @@ int main(int argc, char ** argv) {
     if (mctx) mtmd_free(mctx);
     if (spec) common_speculative_free(spec);
     llama_backend_free();
-    return 0;
+    return exit_code;
 }

@@ -29,6 +29,7 @@ _THREAT_RANK: dict[str, int] = {"T0": 0, "T1": 1, "T2": 2, "T3": 3, "T4": 4}
 
 _MOVEMENT_KEYS = frozenset({"W", "A", "S", "D", "Up", "Down", "Left", "Right"})
 _COMBAT_KEYS = frozenset({"LMB", "RMB", "LB", "RB", "Q", "E", "R", "F", "G", "Space", "Shift", "Ctrl", "C"})
+_INTERACT_SUPPRESS_KEYS = frozenset({"LMB", "RMB", "E", "F", "Ctrl", "C"})
 _MENU_TOGGLE_KEYS = frozenset({"Tab", "I", "M", "Esc", "B", "J", "K", "O", "P"})
 
 EMPTY_THOUGHT_PREFILL = "<|channel>thought\n<channel|>"
@@ -146,21 +147,34 @@ class ArbiterDecision:
         threat_override: str | None = None,
         cur_override: str | None = None,
         aud_override: str | None = None,
+        think_override: str | None = None,
     ) -> str:
         """Serialize the locked 5-slot plain-text header: `[THREAT CTRL CUR AUD THINK]`."""
         th = threat_override if threat_override is not None else self.threat
         cu = cur_override if cur_override is not None else self.cur
         au = aud_override if aud_override is not None else self.aud
-        return f"[{th} {self.ctrl} {cu} {au} {self.think}]"
+        tk = think_override if think_override is not None else self.think
+        return f"[{th} {self.ctrl} {cu} {au} {tk}]"
 
-    def format_header_with_dropout(self, rng: random.Random, *, dropout_prob: float = 0.25) -> str:
+    def format_header_with_dropout(
+        self,
+        rng: random.Random,
+        *,
+        dropout_prob: float = 0.25,
+        think_override: str | None = None,
+    ) -> str:
         """Apply independent 20-30% random telemetry dropout to neutral sentinels for SFT parity."""
         if dropout_prob <= 0.0:
-            return self.format_header()
+            return self.format_header(think_override=think_override)
         th = "T?" if rng.random() < dropout_prob else self.threat
         cu = "?" if rng.random() < dropout_prob else self.cur
         au = "AUD:?" if rng.random() < dropout_prob else self.aud
-        return self.format_header(threat_override=th, cur_override=cu, aud_override=au)
+        return self.format_header(
+            threat_override=th,
+            cur_override=cu,
+            aud_override=au,
+            think_override=think_override,
+        )
 
 
 def downsample_gray(frame: np.ndarray, width: int = 160, height: int = 90) -> np.ndarray:
@@ -179,8 +193,8 @@ def paint_high_contrast_cursor(
     cursor_x: int | None,
     cursor_y: int | None,
     *,
-    src_width: int = 1920,
-    src_height: int = 1080,
+    src_width: int = 2560,
+    src_height: int = 1440,
 ) -> np.ndarray:
     """Paint a crisp high-contrast sonar-cyan/magenta ring + aim-dot onto an RGB frame (copy).
 
@@ -211,13 +225,15 @@ def map_teacher_to_threat(
     if not event_type:
         return None
     et = event_type.strip().lower()
-    if et in ("state_damage", "state_death", "combat_damage_taken", "combat_critical"):
+    if et in ("state_death", "state_hazard", "state_damage", "combat_damage_taken", "combat_critical"):
         return "T4"
     if et.startswith("combat_"):
         return "T3"
-    if et in ("stealth_hide", "audio_react", "state_alert"):
+    if et == "state_recover":
+        return "T2"
+    if et in ("stealth_hide", "state_alert") or et.startswith("audio_react"):
         return "T1"
-    if et.startswith(("movement_", "world_", "puzzle_", "ui_")) or et == "none":
+    if et.startswith(("movement_", "world_", "puzzle_", "ui_")) or et in ("state_menu", "none"):
         return "T0"
     return None
 
@@ -245,6 +261,8 @@ def compute_spatial_audio_tag(
     allow_spike: bool = True,
 ) -> tuple[str, float]:
     """Compute perceptual L/R tag (`AUD:N`, `AUD:L2/R7`, `AUD:SPK_L7`, `AUD:?`) and updated baseline dBFS."""
+    if not math.isfinite(baseline_db):
+        baseline_db = cfg.audio_floor_dbfs
     if audio_stereo is None or audio_stereo.size == 0:
         return "AUD:?", baseline_db
 
@@ -253,12 +271,18 @@ def compute_spatial_audio_tag(
         f = arr.astype(np.float32) / 32768.0
     else:
         f = arr.astype(np.float32)
+    f = np.nan_to_num(f, nan=0.0, posinf=0.0, neginf=0.0)
 
     if f.ndim == 1:
         rms_l = rms_r = float(np.sqrt(np.mean(f * f)))
-    elif f.shape[1] >= 2:
+    elif f.shape[1] == 2:
         rms_l = float(np.sqrt(np.mean(f[:, 0] * f[:, 0])))
         rms_r = float(np.sqrt(np.mean(f[:, 1] * f[:, 1])))
+    elif f.shape[1] > 2:
+        left_ch = f[:, 0::2].mean(axis=1)
+        right_ch = f[:, 1::2].mean(axis=1)
+        rms_l = float(np.sqrt(np.mean(left_ch * left_ch)))
+        rms_r = float(np.sqrt(np.mean(right_ch * right_ch)))
     else:
         rms_l = rms_r = float(np.sqrt(np.mean(f * f)))
 
@@ -301,6 +325,7 @@ class DeterministicArbiter:
     def reset(self) -> None:
         self._prev_gray: np.ndarray | None = None
         self._last_t: float | None = None
+        self._clock_s: float = 0.0
 
         # Threat state machine
         self._threat_base: str = "T?"
@@ -326,8 +351,30 @@ class DeterministicArbiter:
 
         # Thinking & safe-pause timers
         self._last_think_t: float = -999.0
+        self._last_think_level: str = "L0"
         self._menu_ticks_since_think: int = 0
         self._calm_idle_s: float = 0.0
+
+    def _bucket_action_sig(self, sig: str, dx: int, dy: int) -> str:
+        """Normalize raw action signature with coarse dx/dy buckets so ±1 px jitter doesn't defeat loop detection."""
+        s = sig.strip()
+        if not s:
+            return ""
+        step = max(1, int(self.cfg.stall_pan_min))
+        bx = int(round(dx / float(step)))
+        by = int(round(dy / float(step)))
+        parts = s.split(";", 1)
+        tail = parts[1].strip() if len(parts) > 1 else s
+        return f"{bx},{by};{tail}"
+
+    def _snapshot_state(self) -> dict:
+        snap = dict(self.__dict__)
+        snap["_recent_actions"] = deque(self._recent_actions, maxlen=self._recent_actions.maxlen)
+        return snap
+
+    def _restore_state(self, snap: dict) -> None:
+        self.__dict__.clear()
+        self.__dict__.update(snap)
 
     def _normalize_threat_input(self, raw: str | None) -> str | None:
         if not raw:
@@ -361,9 +408,10 @@ class DeterministicArbiter:
 
         cur_rank = _THREAT_RANK[self._threat_base]
 
-        # Fast-ramp escalation (1 tick)
-        if obs in _THREAT_RANK and _THREAT_RANK[obs] > cur_rank:
-            self._threat_base = obs
+        # Fast-ramp escalation (1 tick) and same-tier hold-timer refresh
+        if obs in _THREAT_RANK and _THREAT_RANK[obs] >= cur_rank:
+            if _THREAT_RANK[obs] > cur_rank:
+                self._threat_base = obs
             self._step_down_streak = 0
             if obs == "T2":
                 self._t2_entered_t = t_s
@@ -371,9 +419,10 @@ class DeterministicArbiter:
                 self._t1_entered_t = t_s
             return self._format_threat(t_s), self._threat_base
 
-        # Slow-decay rules
+        # Slow-decay rules (only explicit lower-rank T0..T3 counts as calm evidence; T? and None do not)
+        is_lower_calm = obs in _THREAT_RANK and _THREAT_RANK[obs] < cur_rank
         if self._threat_base == "T4":
-            if obs is not None and obs != "T4":
+            if is_lower_calm:
                 self._step_down_streak += 1
                 if self._step_down_streak >= self.cfg.threat_step_down_ticks:
                     self._threat_base = "T3"
@@ -381,7 +430,7 @@ class DeterministicArbiter:
             else:
                 self._step_down_streak = 0
         elif self._threat_base == "T3":
-            if obs is not None and obs not in ("T3", "T4"):
+            if is_lower_calm:
                 self._step_down_streak += 1
                 if self._step_down_streak >= self.cfg.threat_step_down_ticks:
                     self._threat_base = "T2"
@@ -404,10 +453,12 @@ class DeterministicArbiter:
 
     def _format_threat(self, t_s: float) -> str:
         if self._threat_base == "T2":
-            rem = max(1, int(math.ceil(self.cfg.t2_hold_s - (t_s - self._t2_entered_t))))
+            elapsed = max(0.0, t_s - self._t2_entered_t)
+            rem = max(1, min(int(math.ceil(self.cfg.t2_hold_s)), int(math.ceil(self.cfg.t2_hold_s - elapsed))))
             return f"T2_{rem}s"
         if self._threat_base == "T0":
-            mins = int((t_s - self._t0_entered_t) // 60.0)
+            elapsed = max(0.0, t_s - self._t0_entered_t)
+            mins = int(elapsed // 60.0)
             if mins >= 1:
                 return f"T0_{min(mins, 99)}m"
             return "T0"
@@ -415,11 +466,32 @@ class DeterministicArbiter:
 
     def step(self, obs: TickObservation) -> ArbiterDecision:
         """Advance the Arbiter by one tick and return the deterministic decision."""
-        dt = self.cfg.tick_period_s if self._last_t is None else max(0.0, min(2.0, obs.t_s - self._last_t))
-        self._last_t = obs.t_s
+        t_valid = isinstance(obs.t_s, (int, float)) and math.isfinite(obs.t_s)
+        if self._last_t is None:
+            dt = self.cfg.tick_period_s
+            self._clock_s = float(obs.t_s) if t_valid else 0.0
+            if t_valid:
+                self._last_t = float(obs.t_s)
+        else:
+            if t_valid:
+                raw_dt = max(0.0, float(obs.t_s) - self._last_t)
+                dt = min(2.0, raw_dt)
+                self._clock_s += raw_dt
+                self._last_t = float(obs.t_s)
+            else:
+                dt = self.cfg.tick_period_s
+                self._clock_s += dt
+        now_s = self._clock_s
 
         # 1. Foreground window safety check
         non_game_fg = is_non_game_fg_window(obs.fg_window, obs.target_game)
+
+        # Pre-compute key intent before loading & cursor checks
+        keys_set = set(obs.last_keys)
+        has_move_key = bool(keys_set & _MOVEMENT_KEYS)
+        has_menu_key_held = bool(keys_set & _MENU_TOGGLE_KEYS)
+        has_interact_suppress = bool(keys_set & _INTERACT_SUPPRESS_KEYS)
+        has_movement_intent = has_move_key and not has_menu_key_held and not has_interact_suppress
 
         # 2. Frame-delta (MAD) & blackout/loading detection
         frame_mad = 0.0
@@ -428,25 +500,29 @@ class DeterministicArbiter:
             cur_gray = obs.frame_gray_small
             mean_val = float(cur_gray.mean())
             std_val = float(cur_gray.std())
-            is_black_or_flat = (mean_val <= self.cfg.loading_black_mean) or (std_val <= self.cfg.loading_flat_std)
             if self._prev_gray is not None and self._prev_gray.shape == cur_gray.shape:
                 diff = np.abs(cur_gray.astype(np.int16) - self._prev_gray.astype(np.int16))
                 frame_mad = float(diff.mean())
             else:
                 frame_mad = 10.0  # first frame assumed non-stalled
             self._prev_gray = cur_gray
+            is_solid_flat = std_val <= 1.5
+            is_dark_static = (
+                mean_val <= self.cfg.loading_black_mean
+                and std_val <= 10.0
+                and frame_mad < self.cfg.stall_mad_thresh
+                and not has_movement_intent
+            )
+            is_flat_static = (
+                std_val <= self.cfg.loading_flat_std
+                and frame_mad < self.cfg.stall_mad_thresh
+                and not has_movement_intent
+            )
+            is_black_or_flat = is_solid_flat or is_dark_static or is_flat_static
         else:
             frame_mad = 10.0
 
-        # 3. Loading debounce (black/flat screen OR stale DXGI with zero movement)
-        if is_black_or_flat or (obs.stale_dxgi and not obs.last_keys and obs.last_dx == 0 and obs.last_dy == 0):
-            self._loading_streak += 1
-        else:
-            self._loading_streak = 0
-        is_loading = self._loading_streak >= self.cfg.loading_debounce_ticks
-
-        # 4. 3-state resilient cursor detection (FREE / LOCK / ?)
-        keys_set = set(obs.last_keys)
+        # 3. 3-state resilient cursor detection (FREE / LOCK / ?)
         if keys_set & _MENU_TOGGLE_KEYS:
             self._menu_key_cooldown_ticks = self.cfg.soft_cursor_menu_window_ticks
         elif self._menu_key_cooldown_ticks > 0:
@@ -468,6 +544,20 @@ class DeterministicArbiter:
                 cur = "LOCK"
             paint_cursor = False
 
+        # 4. Loading debounce (black/flat screen OR stale DXGI with zero input outside FREE menus)
+        stale_loading = (
+            obs.stale_dxgi
+            and cur != "FREE"
+            and not obs.last_keys
+            and obs.last_dx == 0
+            and obs.last_dy == 0
+        )
+        if is_black_or_flat or stale_loading:
+            self._loading_streak += 1
+        else:
+            self._loading_streak = 0
+        is_loading = self._loading_streak >= self.cfg.loading_debounce_ticks
+
         # 5. Spatial stereo audio (seed ambient baseline on first valid slice so tick 0 never false-spikes)
         has_aud = obs.audio_stereo is not None and obs.audio_stereo.size > 0
         aud_tag, self._audio_baseline_db = compute_spatial_audio_tag(
@@ -479,23 +569,17 @@ class DeterministicArbiter:
         if has_aud:
             self._audio_initialized = True
 
-        # 6. Threat hysteresis & time-since-threat decay
-        threat_tag, threat_base = self._update_threat(obs.model_threat, obs.t_s)
+        # 6. Threat hysteresis & time-since-threat decay (driven by monotonic clock)
+        threat_tag, threat_base = self._update_threat(obs.model_threat, now_s)
 
         # 7. Motion-coupled STALL, LOOP_WARN -> RECOVERY_1, and MENU_STUCK
-        # Require active movement keys (W/A/S/D) with no menu/scanner key held (e.g. Cyberpunk Tab scanner)
-        # — bare mouse movement or menu-key scrolling must never trigger a gameplay wall-stall.
-        has_move_key = bool(keys_set & _MOVEMENT_KEYS)
-        has_menu_key_held = bool(keys_set & _MENU_TOGGLE_KEYS)
-        has_movement_intent = has_move_key and not has_menu_key_held
-
         if not is_loading and cur != "FREE" and has_movement_intent and frame_mad < self.cfg.stall_mad_thresh:
             self._stall_streak += 1
         else:
             self._stall_streak = 0
 
         # Loop detection: ONLY increments when visual progress is ALSO flat!
-        sig = obs.last_action_sig.strip()
+        sig = self._bucket_action_sig(obs.last_action_sig, obs.last_dx, obs.last_dy)
         if not is_loading and cur != "FREE" and sig and has_movement_intent and frame_mad < self.cfg.loop_mad_thresh:
             is_repeat = len(self._recent_actions) >= 1 and (
                 self._recent_actions[-1] == sig
@@ -511,18 +595,20 @@ class DeterministicArbiter:
             if sig:
                 self._recent_actions.append(sig)
 
-        # Menu stuck timer
-        if cur == "FREE" and not is_loading and frame_mad < self.cfg.stall_mad_thresh:
-            self._menu_static_s += dt
+        # Menu stuck timer: only advances when menu input was attempted without visual progress
+        has_menu_input = bool(obs.last_keys) or abs(obs.last_dx) >= 3 or abs(obs.last_dy) >= 3
+        if cur in ("FREE", "?") and not is_loading and frame_mad < self.cfg.stall_mad_thresh:
+            if has_menu_input:
+                self._menu_static_s += dt
         else:
             self._menu_static_s = 0.0
 
-        # Strict priority order for CTRL
+        # Strict priority order for CTRL (sustained STALL also escalates to RECOVERY_1)
         if is_loading:
             ctrl = "LOADING"
         elif self._menu_static_s >= self.cfg.menu_stuck_s:
             ctrl = "MENU_STUCK"
-        elif self._loop_streak >= self.cfg.recovery_ticks:
+        elif self._loop_streak >= self.cfg.recovery_ticks or self._stall_streak >= self.cfg.recovery_ticks + 2:
             ctrl = "RECOVERY_1"
         elif self._loop_streak >= self.cfg.loop_warn_ticks:
             ctrl = "LOOP_WARN"
@@ -538,7 +624,7 @@ class DeterministicArbiter:
             and abs(obs.last_dx) < 5
             and abs(obs.last_dy) < 5
         )
-        if threat_base == "T0" and is_idle_input and not is_loading:
+        if threat_base in ("T0", "T?") and is_idle_input and not is_loading:
             self._calm_idle_s += dt
         else:
             self._calm_idle_s = 0.0
@@ -548,7 +634,7 @@ class DeterministicArbiter:
             is_loading
             or non_game_fg
             or (cur == "FREE" and safe_threat)
-            or (threat_base == "T0" and self._calm_idle_s >= self.cfg.safe_pause_calm_idle_s)
+            or (threat_base in ("T0", "T?") and self._calm_idle_s >= self.cfg.safe_pause_calm_idle_s)
         )
 
         # 9. KV-safe Thinking Gating (T4 hard reflex lockout has highest priority!)
@@ -560,27 +646,30 @@ class DeterministicArbiter:
 
         think = "L0"
         thought_max_tokens = 0
-        since_think = obs.t_s - self._last_think_t
+        since_think = now_s - self._last_think_t
 
         if threat_base == "T4":
             # Hard reflex lockout: NEVER stall for thought when actively taking damage!
             think = "L0"
             thought_max_tokens = 0
         elif ctrl in ("RECOVERY_1", "MENU_STUCK"):
-            if since_think >= self.cfg.think_gameplay_cooldown_s:
+            if since_think >= self.cfg.think_gameplay_cooldown_s or self._last_think_level != "L2":
                 think = "L2"
                 thought_max_tokens = self.cfg.think_l2_max_tokens
-                self._last_think_t = obs.t_s
+                self._last_think_t = now_s
+                self._last_think_level = "L2"
         elif ctrl in ("STALL", "LOOP_WARN"):
             if since_think >= self.cfg.think_gameplay_cooldown_s:
                 think = "L1"
                 thought_max_tokens = self.cfg.think_l1_max_tokens
-                self._last_think_t = obs.t_s
+                self._last_think_t = now_s
+                self._last_think_level = "L1"
         elif cur == "FREE" and not is_loading:
             if entered_menu:
                 think = "L2"
                 thought_max_tokens = self.cfg.think_l2_max_tokens
-                self._last_think_t = obs.t_s
+                self._last_think_t = now_s
+                self._last_think_level = "L2"
                 self._menu_ticks_since_think = 0
             elif (
                 self._menu_ticks_since_think >= self.cfg.think_menu_periodic_ticks
@@ -588,7 +677,8 @@ class DeterministicArbiter:
             ):
                 think = "L1"
                 thought_max_tokens = self.cfg.think_l1_max_tokens
-                self._last_think_t = obs.t_s
+                self._last_think_t = now_s
+                self._last_think_level = "L1"
                 self._menu_ticks_since_think = 0
 
         thought_prefill = EMPTY_THOUGHT_PREFILL if think == "L0" else OPEN_THOUGHT_PREFILL
@@ -627,10 +717,16 @@ class DeterministicArbiter:
         )
 
     def safe_step(self, obs: TickObservation) -> ArbiterDecision:
-        """Isolated exception guard: falls back to neutral sentinels if a sensor tick is malformed."""
+        """Isolated exception guard: rolls back partial state and falls back to neutral sentinels."""
+        snap = self._snapshot_state()
         try:
             return self.step(obs)
         except Exception:
+            self._restore_state(snap)
+            try:
+                non_game_fg = is_non_game_fg_window(obs.fg_window, obs.target_game)
+            except Exception:
+                non_game_fg = False
             return ArbiterDecision(
                 threat="T?",
                 threat_base="T?",
@@ -640,11 +736,11 @@ class DeterministicArbiter:
                 think="L0",
                 thought_prefill=EMPTY_THOUGHT_PREFILL,
                 thought_max_tokens=0,
-                flush_action_chunk=False,
-                is_safe_pause=False,
+                flush_action_chunk=non_game_fg,
+                is_safe_pause=non_game_fg,
                 allow_inspect_hi_res=False,
                 paint_cursor=False,
                 kv_action="APPEND",
                 frame_mad=0.0,
-                non_game_fg=False,
+                non_game_fg=non_game_fg,
             )

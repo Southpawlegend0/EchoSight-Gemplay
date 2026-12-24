@@ -325,7 +325,7 @@ def load_distill_annotations(
                 "ui_mode": str(meta.get("ui_mode", "")).strip(),
                 "event_type": event_type,
                 "event_category": event_category,
-                "threat_level": str(meta.get("threat_level", "")).strip().upper(),
+                "threat_level": str(meta.get("threat_level") or "").strip().upper(),
                 "audio_cue": meta.get("audio_cue") if isinstance(meta.get("audio_cue"), bool) else None,
                 "needs_thought": meta.get("needs_thought") if isinstance(meta.get("needs_thought"), bool) else None,
                 "teacher_model": str(meta.get("teacher_model", "")).strip(),
@@ -1008,14 +1008,35 @@ def format_stateful_session(
     resolved_session_dir = session_dir.resolve()
     zone_a = _build_stateful_zone_a_prompt(display_game)
 
+    native_shape = meta.get("native_frame_shape")
+    native_cursor_w: int | None = None
+    native_cursor_h: int | None = None
+    if isinstance(native_shape, (list, tuple)) and len(native_shape) == 2:
+        try:
+            nw, nh = int(native_shape[0]), int(native_shape[1])
+            if nw > 0 and nh > 0:
+                native_cursor_w, native_cursor_h = nw, nh
+        except (TypeError, ValueError):
+            pass
+
     trajectories: list[dict] = []
     cur_turns: list[dict] = []
     prev_dxgi_ts: float | None = None
+    prev_target_threat: str | None = None
+    ticks_since_teacher_threat: int = 0
     traj_idx = 0
 
     def _flush_trajectory() -> None:
         nonlocal traj_idx, cur_turns
         if len(cur_turns) < max(1, min_pack_ticks):
+            for dropped in cur_turns:
+                for key in ("image", "audio"):
+                    rel = dropped.get(key)
+                    if rel:
+                        try:
+                            (write_root / rel).unlink(missing_ok=True)
+                        except OSError:
+                            pass
             cur_turns = []
             return
         # Mark 30-50% of non-final turns with action_history_masked=True for BC inertia dropout
@@ -1063,7 +1084,12 @@ def format_stateful_session(
                     continue
 
                 raw_dxgi = row.get("dxgi_frame_ts")
-                dxgi_ts = float(raw_dxgi) if raw_dxgi is not None else None
+                dxgi_ts: float | None = None
+                if raw_dxgi is not None:
+                    try:
+                        dxgi_ts = float(raw_dxgi)
+                    except (TypeError, ValueError):
+                        dxgi_ts = None
                 is_stale = dxgi_ts is not None and prev_dxgi_ts is not None and dxgi_ts == prev_dxgi_ts
                 if dxgi_ts is not None:
                     prev_dxgi_ts = dxgi_ts
@@ -1071,6 +1097,8 @@ def format_stateful_session(
                 if is_non_game_fg_window(row.get("fg_window"), display_game):
                     _flush_trajectory()
                     arb.reset()
+                    prev_target_threat = None
+                    ticks_since_teacher_threat = 0
                     continue
                 if skip_stale_dxgi and is_stale:
                     continue
@@ -1123,8 +1151,14 @@ def format_stateful_session(
                     else None
                 )
 
+                try:
+                    t_start_val = float(row.get("t_start")) if row.get("t_start") is not None else win_idx * 0.2
+                except (TypeError, ValueError):
+                    t_start_val = win_idx * 0.2
+
+                # Feed previous tick's target threat (t-1) into Arbiter for exact live inference parity (no leakage).
                 obs = TickObservation(
-                    t_s=float(row.get("t_start", win_idx * 0.2)),
+                    t_s=t_start_val,
                     frame_gray_small=downsample_gray(img_bgr),
                     audio_stereo=raw_stereo,
                     cursor_visible=row.get("cursor_visible"),
@@ -1137,13 +1171,36 @@ def format_stateful_session(
                     last_dy=dy,
                     last_keys=keys,
                     last_action_sig=action_token,
-                    model_threat=teacher_threat,
+                    model_threat=prev_target_threat,
                 )
                 dec = arb.step(obs)
 
                 if dec.ctrl == "LOADING":
                     _flush_trajectory()
+                    arb.reset()
+                    prev_target_threat = None
+                    ticks_since_teacher_threat = 0
                     continue
+
+                # Compute current tick's target threat without freezing T4/T3 across unannotated gaps.
+                if teacher_threat is not None:
+                    current_target_threat = teacher_threat
+                    ticks_since_teacher_threat = 0
+                else:
+                    ticks_since_teacher_threat += 1
+                    if prev_target_threat == "T4" and ticks_since_teacher_threat >= arb.cfg.threat_step_down_ticks:
+                        current_target_threat = "T3"
+                    elif prev_target_threat == "T3" and ticks_since_teacher_threat >= arb.cfg.threat_step_down_ticks * 2:
+                        current_target_threat = "T2"
+                    elif prev_target_threat == "T2" and ticks_since_teacher_threat >= int(round(arb.cfg.t2_hold_s / arb.cfg.tick_period_s)):
+                        current_target_threat = "T1"
+                    elif prev_target_threat in ("T0", "T1", "T2", "T3", "T4"):
+                        current_target_threat = prev_target_threat
+                    elif dec.threat_base in ("T0", "T1", "T2", "T3", "T4"):
+                        current_target_threat = dec.threat_base
+                    else:
+                        current_target_threat = "T?"
+                prev_target_threat = current_target_threat
 
                 # Single-pass INTER_AREA downscale (864x480 gameplay or 1056x576 safe menu)
                 use_hires = bool(hi_res_menus and dec.allow_inspect_hi_res)
@@ -1156,8 +1213,8 @@ def format_stateful_session(
                         img_rgb,
                         row.get("cursor_x"),
                         row.get("cursor_y"),
-                        src_width=src_w,
-                        src_height=src_h,
+                        src_width=native_cursor_w or src_w,
+                        src_height=native_cursor_h or src_h,
                     )
 
                 dst_frame_path = out_frames_dir / f"{win_idx:06d}.jpg"
@@ -1187,16 +1244,32 @@ def format_stateful_session(
                 dst_audio_path = out_audio_dir / f"{win_idx:06d}.wav"
                 write_mono_wav_int16(dst_audio_path, mono_16k, sample_rate=target_audio_sr)
 
-                header = dec.format_header_with_dropout(rng, dropout_prob=telemetry_dropout)
-                threat_out = dec.threat_base if dec.threat_base in ("T0", "T1", "T2", "T3", "T4") else "T?"
+                threat_out = current_target_threat if current_target_threat in ("T0", "T1", "T2", "T3", "T4") else "T?"
                 action_with_threat = f"{threat_out} {action_token}"
 
-                if ann is not None and ann.get("thought") and dec.threat_base != "T4":
+                emit_thought = bool(
+                    ann is not None
+                    and ann.get("thought")
+                    and ann.get("needs_thought") is not False
+                    and threat_out != "T4"
+                    and dec.threat_base != "T4"
+                )
+                if emit_thought:
+                    header_think = (
+                        dec.think
+                        if dec.think in ("L1", "L2")
+                        else ("L2" if len(str(ann["thought"]).split()) > 16 else "L1")
+                    )
                     assistant_target = f"<|channel>thought\n{ann['thought']}\n<channel|>{action_with_threat}"
                     has_thought = True
                 else:
+                    header_think = "L0"
                     assistant_target = f"{EMPTY_THOUGHT_PREFILL}{action_with_threat}"
                     has_thought = False
+
+                header = dec.format_header_with_dropout(
+                    rng, dropout_prob=telemetry_dropout, think_override=header_think
+                )
 
                 cur_turns.append(
                     {
@@ -1206,11 +1279,11 @@ def format_stateful_session(
                         "header": header,
                         "assistant": assistant_target,
                         "has_thought": has_thought,
-                        "threat": dec.threat_base,
+                        "threat": threat_out,
                         "ctrl": dec.ctrl,
                         "cur": dec.cur,
                         "aud": dec.aud,
-                        "think": dec.think,
+                        "think": header_think,
                         "hi_res": use_hires,
                     }
                 )
@@ -1254,6 +1327,8 @@ def format_stateful_dataset(
     by_exact: dict[Path, Path] = {}
     by_name: dict[str, list[Path]] = {}
     if distill_dir is not None:
+        if not distill_dir.exists():
+            raise FileNotFoundError(f"Distill directory does not exist: {distill_dir}")
         by_exact, by_name = index_distill_outputs(distill_dir)
 
     used_session_ids: set[str] = set()
@@ -1263,7 +1338,12 @@ def format_stateful_dataset(
             for sdir in sessions:
                 annotations: dict[int, dict[str, Any]] | None = None
                 if distill_dir is not None:
-                    train_path = _resolve_distill_train_path(sdir, by_exact, by_name, single_work_dir=distill_dir)
+                    train_path = _resolve_distill_train_path(
+                        sdir,
+                        by_exact,
+                        by_name,
+                        single_work_dir=distill_dir if len(sessions) == 1 else None,
+                    )
                     annotations = load_distill_annotations(train_path, session_dir=sdir) if train_path else {}
                 format_stateful_session(
                     session_dir=sdir,

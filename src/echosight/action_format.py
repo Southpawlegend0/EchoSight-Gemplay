@@ -166,15 +166,22 @@ def parse_action_token(token: str, *, strict: bool = False) -> ActionWindow:
     return ActionWindow(dx=dx, dy=dy, dz=dz, slices=tuple(slices))
 
 
-_THREAT_PREFIX_RE = re.compile(r"^(T[0-4?])\s+(<\|action_start\|>.*)$", re.DOTALL)
+_LEADING_THOUGHT_RE = re.compile(
+    r"^(?:<\|channel>thought.*?<channel\|>|<thought>.*?</thought>)\s*",
+    re.DOTALL,
+)
+_THREAT_PREFIX_STRICT_RE = re.compile(r"^(T[0-4?])\s+(<\|action_start\|>.*)$", re.DOTALL)
+_THREAT_PREFIX_RELAXED_RE = re.compile(r"^(T[0-4?])\s*(<\|action_start\|>.*)$", re.DOTALL)
 
 
 def parse_threat_and_action_token(
     text: str, *, strict: bool = False
 ) -> tuple[str | None, ActionWindow]:
-    """Parse an optional leading `T0`..`T4` / `T?` threat prefix followed by a Lumine action token."""
+    """Parse an optional leading thought block + `T0`..`T4` / `T?` threat prefix + Lumine action token."""
     cleaned = text.strip()
-    m = _THREAT_PREFIX_RE.match(cleaned)
+    cleaned = _LEADING_THOUGHT_RE.sub("", cleaned, count=1).strip()
+    pat = _THREAT_PREFIX_STRICT_RE if strict else _THREAT_PREFIX_RELAXED_RE
+    m = pat.match(cleaned)
     if m:
         return m.group(1), parse_action_token(m.group(2), strict=strict)
     return None, parse_action_token(cleaned, strict=strict)

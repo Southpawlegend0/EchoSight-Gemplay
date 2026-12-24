@@ -380,7 +380,7 @@ class HubSettings:
     swa_runner_mmproj_path: str = ""
     swa_runner_mtp_path: str = ""
     swa_runner_device: str = "ROCm1"
-    swa_runner_image_max_tokens: int = 192
+    swa_runner_image_max_tokens: int = 266
     swa_runner_mtp_n_max: int = 6
     swa_runner_async_mtp: bool = True
     swa_runner_swa_full: bool = False

@@ -160,3 +160,128 @@ def test_target_annotation_threat_level_validation_and_default():
         thought="Walking forward down street.",
     )
     assert a2.threat_level == "T?"
+
+
+def test_stateful_formatter_no_leakage_think_parity_native_cursor_and_legacy_tags(tmp_path: Path):
+    """Regression test for P0-3, P1-3, P1-4, P1-8, P2-5."""
+    raw_dir = tmp_path / "raw" / "palworld_1440p"
+    out_dir = tmp_path / "formatted_stateful"
+    distill_dir = tmp_path / "distill"
+    distill_dir.mkdir(parents=True)
+    _make_synthetic_session(raw_dir, n_ticks=20)
+
+    # Rewrite meta.json to simulate 1280x720 downscaled JPEGs captured from a 2560x1440 native desktop
+    meta_path = raw_dir / "meta.json"
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    meta["native_frame_shape"] = [2560, 1440]
+    meta_path.write_text(json.dumps(meta), encoding="utf-8")
+
+    # Downscale tick 10 JPEG to 1280x720 and set cursor at native desktop center (1280, 720)
+    f10_path = raw_dir / "frames" / "000010.jpg"
+    img10 = cv2.imread(str(f10_path))
+    assert img10 is not None
+    cv2.imwrite(str(f10_path), cv2.resize(img10, (1280, 720)))
+
+    ticks_path = raw_dir / "ticks.jsonl"
+    rows = [json.loads(line) for line in ticks_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    rows[10]["cursor_visible"] = True
+    rows[10]["cursor_x"] = 1280
+    rows[10]["cursor_y"] = 720
+    ticks_path.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+
+    # Legacy pre-v0.6.0 annotations: threat_level=null + canonical tags + needs_thought=False
+    ann_rows = [
+        {
+            "assistant": "<|channel>thought\nClear path ahead.\n<channel|><|action_start|> 10 0 0 ; W ; W ; W ; W ; W ; W <|action_end|>",
+            "meta": {
+                "window_idx": 4,
+                "session_dir": str(raw_dir),
+                "ui_mode": "gameplay",
+                "event_type": "state_menu",
+                "threat_level": None,
+            },
+        },
+        {
+            "assistant": "<|channel>thought\nSuppressed thought.\n<channel|><|action_start|> 10 0 0 ; W ; W ; W ; W ; W ; W <|action_end|>",
+            "meta": {
+                "window_idx": 6,
+                "session_dir": str(raw_dir),
+                "ui_mode": "gameplay",
+                "event_type": "movement_std",
+                "threat_level": "T0",
+                "needs_thought": False,
+            },
+        },
+        {
+            "assistant": "<|channel>thought\nHazard hit, dodge!\n<channel|><|action_start|> 10 0 0 ; W ; W ; W ; W ; W ; W <|action_end|>",
+            "meta": {
+                "window_idx": 15,
+                "session_dir": str(raw_dir),
+                "ui_mode": "gameplay",
+                "event_type": "state_hazard",
+                "threat_level": None,
+            },
+        },
+    ]
+    (distill_dir / "train_gemma4.jsonl").write_text(
+        "\n".join(json.dumps(r) for r in ann_rows) + "\n", encoding="utf-8"
+    )
+
+    manifest = format_stateful_dataset(
+        raw_dir=raw_dir,
+        out_dir=out_dir,
+        pack_ticks=20,
+        min_pack_ticks=8,
+        telemetry_dropout=0.0,
+        action_dropout=0.0,
+        hi_res_menus=True,
+        distill_dir=distill_dir,
+    )
+    trajs = [json.loads(line) for line in manifest.read_text(encoding="utf-8").splitlines() if line.strip()]
+    turns = trajs[0]["turns"]
+
+    # P0-3: Tick 15 input header must see t-1 threat (T0), NOT leaked T4, while target is T4
+    assert turns[15]["header"].startswith("[T0 ")
+    assert turns[15]["threat"] == "T4"
+    assert turns[15]["assistant"].startswith(f"{EMPTY_THOUGHT_PREFILL}T4 ")
+
+    # P0-3: Unannotated ticks after tick 15 must NOT stay permanently frozen at T4
+    assert turns[17]["threat"] == "T3"
+    assert turns[19]["threat"] == "T2"
+
+    # P1-3: Header THINK slot must ALWAYS agree with has_thought across every turn
+    for t in turns:
+        assert t["header"].endswith(f" {t['think']}]")
+        if t["has_thought"]:
+            assert t["think"] in ("L1", "L2")
+            assert not t["assistant"].startswith(EMPTY_THOUGHT_PREFILL)
+        else:
+            assert t["think"] == "L0"
+            assert t["assistant"].startswith(EMPTY_THOUGHT_PREFILL)
+
+    # needs_thought=False suppresses thought even when thought text is present
+    assert turns[6]["has_thought"] is False
+    assert turns[6]["think"] == "L0"
+
+    # P1-4: Cursor at native (1280, 720) on 2560x1440 desktop painted at center (528, 288) of 1056x576
+    img_menu = cv2.imread(str(out_dir / turns[10]["image"]))
+    assert img_menu is not None and (img_menu.shape[1], img_menu.shape[0]) == (1056, 576)
+    # BGR for magenta aim dot (RGB 255, 40, 180 -> BGR ~ 180, 40, 255)
+    b, g, r = [int(v) for v in img_menu[288, 528]]
+    assert r > 200 and b > 140 and g < 80
+
+
+def test_swa_runner_config_defaults_and_prepare_frame_validation():
+    from echosight.swa_runner import SWARunnerConfig, prepare_frame_rgb
+
+    assert SWARunnerConfig().image_max_tokens == 266
+    rgb = np.zeros((720, 1280, 3), dtype=np.uint8)
+    out = prepare_frame_rgb(rgb, image_max_tokens=192)
+    assert out.shape == (480, 864, 3)
+
+    try:
+        prepare_frame_rgb(np.zeros((480, 864), dtype=np.uint8))
+        raised = False
+    except ValueError:
+        raised = True
+    assert raised is True
