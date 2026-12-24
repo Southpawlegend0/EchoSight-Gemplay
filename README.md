@@ -347,7 +347,11 @@ python scripts/eval_arbiter_replay.py D:\EchoSightData\raw\Palworld\exploration\
 
 ---
 
-## Action Token Format (Lumine Spec)
+## Action Token &amp; Stateful Turn Spec (Lumine vs. EchoSight)
+
+EchoSight keeps the core **Lumine 5 Hz → 30 Hz** action-chunk contract intact (used verbatim in Control-baseline `dataset.jsonl`), and extends it in **`--stateful` V1** (`stateful_trajectories.jsonl`) for audio-visual perception, reflex safety, and consumer-GPU SWA inference.
+
+### Core Action Token (Lumine Spec)
 Every 200 ms observation window (5 Hz) maps to six 33.33 ms control slices (30 Hz):
 ```text
 <|action_start|> dX dY dZ ; k1 ; k2 ; k3 ; k4 ; k5 ; k6 <|action_end|>
@@ -356,15 +360,33 @@ Every 200 ms observation window (5 Hz) maps to six 33.33 ms control slices (30 H
 * **`dZ`:** Summed mouse wheel scroll notches (`+` up / `-` down).
 * **`k1`–`k6`:** Active held keyboard/mouse inputs for each 33.33 ms slice (`None` when idle).
 
-Example token:
-```text
-<|action_start|> 92 0 0 ; Shift W ; Shift W ; Shift W ; F W ; F W ; F <|action_end|>
-```
+### Where EchoSight Stateful V1 Deviates from Lumine
 
-Sample formatted `dataset.jsonl` row:
+| Dimension | Lumine Spec (Control Baseline) | EchoSight Stateful V1 (`--stateful`) |
+| :--- | :--- | :--- |
+| **Modalities** | Vision + text only | **Native Vision + Causal 200 ms 16 kHz Audio** (WASAPI loopback) + stereo L/R &amp; spike tags (`AUD:L2/R7`, `AUD:SPK_L7`) |
+| **Input Resolution** | `1280×720` (uniform) | **Single-pass `864×480`** (`img=192` gameplay sweet spot) + **`1056×576`** (`img=266` safe-menu `inspect_hi_res()`) |
+| **Per-Tick Telemetry** | None (raw frames only) | **5-slot Layer 2 Arbiter header:** `[THREAT CTRL CUR AUD THINK]` with 25% random sentinel dropout (`T?`, `?`, `AUD:?`) |
+| **Cursor Grounding** | Raw game cursor only | **3-state `CUR` (`FREE` / `LOCK` / `?`)** + native-scaled high-contrast sonar cursor overlay on `CUR:FREE` |
+| **Assistant Output** | `<|action_start|> ... <|action_end|>` | **Gemma 4 thought channel + threat prefix:** `<|channel>thought\n...\n<channel|>T0..T4 <|action_start|> ... <|action_end|>` |
+| **Thinking Control** | Model-driven / always-on | **Arbiter-gated `L0`/`L1`/`L2`** with hardwired `L0` empty-thought prefill and **`T4` damage reflex lockout** |
+| **Context Packing** | Short clips / full-attention | **16–24 tick SWA trajectories** (`~2–3K` tokens crossing Gemma 4's 1,024-token SWA boundary) + **35% action-history dropout** |
+| **Serving &amp; Tuning** | Multi-GPU full fine-tune + HTTP | **Consumer single-GPU LoRA** + **Isolated Thin C++ SWA Runner** (binary RGB24/PCM IPC + `draft-mtp`, `~135 ms` TTFT) |
+
+### Example Comparison
+
+**Control Baseline (`dataset.jsonl` — Lumine Spec):**
 ```json
 {"session_id": "2026-12-18_palworld_exploration_01", "game": "Palworld", "tag": "exploration", "window_idx": 42, "image": "2026-12-18_palworld_exploration_01/frames/000042.jpg", "audio": "2026-12-18_palworld_exploration_01/audio/000042.wav", "action_token": "<|action_start|> 92 0 0 ; Shift W ; Shift W ; Shift W ; F W ; F W ; F <|action_end|>"}
 ```
+
+**EchoSight Stateful V1 (`stateful_trajectories.jsonl` — Turn Example):**
+```text
+User:      <image 864x480> <audio 200ms 16kHz> [T0 OK LOCK AUD:L2/R7 L0]
+Assistant: <|channel>thought
+<channel|>T1 <|action_start|> 92 0 0 ; Shift W ; Shift W ; Shift W ; F W ; F W ; F <|action_end|>
+```
+*(When the Arbiter opens `L1`/`L2` — e.g., menu entry or `STALL`/`RECOVERY_1` — the thought block is populated; when `THREAT == T4`, `L0` is hard-locked so reflex latency is never stalled by reasoning.)*
 
 ---
 
