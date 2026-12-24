@@ -164,3 +164,17 @@ def parse_action_token(token: str, *, strict: bool = False) -> ActionWindow:
             slices.append(names)
 
     return ActionWindow(dx=dx, dy=dy, dz=dz, slices=tuple(slices))
+
+
+_THREAT_PREFIX_RE = re.compile(r"^(T[0-4?])\s+(<\|action_start\|>.*)$", re.DOTALL)
+
+
+def parse_threat_and_action_token(
+    text: str, *, strict: bool = False
+) -> tuple[str | None, ActionWindow]:
+    """Parse an optional leading `T0`..`T4` / `T?` threat prefix followed by a Lumine action token."""
+    cleaned = text.strip()
+    m = _THREAT_PREFIX_RE.match(cleaned)
+    if m:
+        return m.group(1), parse_action_token(m.group(2), strict=strict)
+    return None, parse_action_token(cleaned, strict=strict)
