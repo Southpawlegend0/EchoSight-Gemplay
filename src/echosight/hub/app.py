@@ -44,6 +44,7 @@ from echosight.safety_guard import (
     has_anticheat_match,
     scan_for_protected_activity,
 )
+from echosight.services.agent_service import AgentService
 from echosight.services.recorder_service import RecorderService
 from echosight.services.replay_service import ReplayService
 from echosight.services.telemetry import TelemetryBus, TelemetrySnapshot
@@ -208,6 +209,10 @@ class EchoSightHubApp:
             telemetry=self.telemetry,
             on_log=self._post_log,
         )
+        self.agent = AgentService(
+            telemetry=self.telemetry,
+            on_log=self._post_log,
+        )
         self._idle_hotkeys = HotkeyWatcher(debounce_s=0.45)
 
         self.ctx = HubContext(
@@ -216,6 +221,7 @@ class EchoSightHubApp:
             telemetry=self.telemetry,
             recorder=self.recorder,
             replayer=self.replayer,
+            agent=self.agent,
             log=self._post_log,
             post_ui=self.post_ui,
             save_settings=self._save_settings,
@@ -630,11 +636,13 @@ class EchoSightHubApp:
             self._handle_safety_matches(new_matches, triggered_by_start=False)
 
     def _handle_safety_matches(self, matches: list[SafetyMatch], triggered_by_start: bool) -> None:
-        was_active = self.recorder.is_recording or self.replayer.is_running
+        was_active = self.recorder.is_recording or self.replayer.is_running or self.agent.is_running
         if self.recorder.is_recording:
             self.recorder.stop()
         if self.replayer.is_running:
             self.replayer.stop()
+        if self.agent.is_running:
+            self.agent.stop()
         # H-23: Also cancel Distill/Formatter workers on Safety Guard trip
         if hasattr(self, "distill_tab") and getattr(self.distill_tab, "_running", False):
             self.distill_tab.cancel()
@@ -784,7 +792,7 @@ class EchoSightHubApp:
     def _poll_idle_hotkeys(self) -> None:
         if self._closing:
             return
-        if not self.recorder.is_recording and not self.replayer.is_running:
+        if not self.recorder.is_recording and not self.replayer.is_running and not self.agent.is_running:
             toggle_edge, kill_edge = self._idle_hotkeys.poll_idle()
             if (
                 toggle_edge
@@ -936,6 +944,9 @@ class EchoSightHubApp:
         if self.replayer.is_running:
             self.replayer.stop()
             self.replayer.join(timeout=4.0)
+        if self.agent.is_running:
+            self.agent.stop()
+            self.agent.join(timeout=4.0)
         release_all_active_injectors()
         if self._safety_alert_dialog is not None:
             try:

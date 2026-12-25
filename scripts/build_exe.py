@@ -50,6 +50,8 @@ def build_pyinstaller_cmd() -> list[str]:
         "--hidden-import",
         "echosight.game_profiles",
         "--hidden-import",
+        "echosight.services.agent_service",
+        "--hidden-import",
         "httpx",
         "--collect-all",
         "dxcam",

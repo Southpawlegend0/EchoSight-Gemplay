@@ -230,6 +230,16 @@ class RecorderTab(ctk.CTkFrame):
         self._bar_l = self.vu_canvas.create_rectangle(0, 2, 0, 6, fill=t.success, width=0)
         self._bar_r = self.vu_canvas.create_rectangle(0, 8, 0, 12, fill=t.accent, width=0)
 
+        self.vu_db_lbl = ctk.CTkLabel(
+            vu_wrap,
+            text="— dB",
+            width=58,
+            font=ctk.CTkFont(family="Consolas", size=10, weight="bold"),
+            text_color=t.text_muted,
+            anchor="e",
+        )
+        self.vu_db_lbl.pack(side="left", padx=(6, 0))
+
         # Row 2.5: Compact Think-Aloud Mic Commentary Toggle & Separate Mic VU / PTT Indicator (§2.3)
         r2_mic = ctk.CTkFrame(self.top_card, fg_color="transparent")
         r2_mic.pack(fill="x", padx=14, pady=(0, 8))
@@ -649,6 +659,8 @@ class RecorderTab(ctk.CTkFrame):
         self.vu_canvas.configure(bg=t.bg_btn_secondary)
         self.vu_canvas.itemconfig(self._bar_l, fill=t.success)
         self.vu_canvas.itemconfig(self._bar_r, fill=t.accent)
+        if hasattr(self, "vu_db_lbl"):
+            self.vu_db_lbl.configure(text_color=t.text_muted)
         self.mic_vu_canvas.configure(bg=t.bg_btn_secondary)
         self.mic_vu_canvas.itemconfig(self._bar_mic, fill=t.warn)
         self.mic_hint_lbl.configure(text_color=t.text_muted)
@@ -823,13 +835,18 @@ class RecorderTab(ctk.CTkFrame):
             self.btn_start.configure(state="disabled")
             self.btn_stop.configure(state="normal", fg_color=t.danger, border_color=t.danger)
             self.mic_switch.configure(state="disabled")
-            self.stats_label.configure(
-                text=(
-                    f"Elapsed: {snap.elapsed_s:5.1f}s  •  {snap.actual_video_hz:.1f} Hz  •  "
-                    f"Frames: {snap.frames_written} ({snap.frames_dropped} drop)  •  {snap.session_size_mb:.1f} MB"
-                )
+            base_stats = (
+                f"Elapsed: {snap.elapsed_s:5.1f}s  •  {snap.actual_video_hz:.1f} Hz  •  "
+                f"Frames: {snap.frames_written} ({snap.frames_dropped} drop)  •  {snap.session_size_mb:.1f} MB"
             )
-            self._draw_vu(snap.audio_rms_l, snap.audio_rms_r)
+            if snap.health != "OK" and snap.health_note:
+                self.stats_label.configure(
+                    text=f"{base_stats}  •  ⚠ {snap.health_note}",
+                    text_color=t.danger if snap.health == "ERROR" else t.warn,
+                )
+            else:
+                self.stats_label.configure(text=base_stats, text_color=t.text_muted)
+            self._draw_vu(snap.audio_rms_l, snap.audio_rms_r, snap.audio_peak_dbfs)
             if snap.mic_enabled:
                 wm = int(max(0.0, min(1.0, snap.mic_rms)) * 80)
                 self.mic_vu_canvas.coords(self._bar_mic, 0, 2, wm, 8)
@@ -845,18 +862,30 @@ class RecorderTab(ctk.CTkFrame):
             self.btn_stop.configure(state="disabled", fg_color=t.danger_idle_bg, border_color=t.danger_idle_border)
             self.mic_switch.configure(state="normal")
             if not self._monitoring_audio:
-                self._draw_vu(0.0, 0.0)
+                self._draw_vu(0.0, 0.0, None)
+            self.stats_label.configure(text_color=t.text_muted)
             self.mic_vu_canvas.coords(self._bar_mic, 0, 2, 0, 8)
             if self.ctx.settings.mic_thinkaloud_enabled:
                 self.mic_ptt_badge.configure(text="MIC ARMED", fg_color=t.accent_soft_bg, text_color=t.accent)
             else:
                 self.mic_ptt_badge.configure(text="MIC OFF", fg_color=t.bg_btn_secondary, text_color=t.text_muted)
 
-    def _draw_vu(self, level_l: float, level_r: float) -> None:
+    def _draw_vu(self, level_l: float, level_r: float, peak_dbfs: float | None = None) -> None:
         wl = int(max(0.0, min(1.0, level_l)) * 90)
         wr = int(max(0.0, min(1.0, level_r)) * 90)
         self.vu_canvas.coords(self._bar_l, 0, 2, wl, 6)
         self.vu_canvas.coords(self._bar_r, 0, 8, wr, 12)
+        if not (hasattr(self, "vu_db_lbl") and self.vu_db_lbl.winfo_exists()):
+            return
+        t = self.ctx.theme
+        if peak_dbfs is None:
+            self.vu_db_lbl.configure(text="— dB", text_color=t.text_muted)
+        elif peak_dbfs <= -55.0:
+            self.vu_db_lbl.configure(text="SILENT", text_color=t.danger)
+        elif peak_dbfs < -20.0:
+            self.vu_db_lbl.configure(text=f"{peak_dbfs:.0f} dB", text_color=t.warn)
+        else:
+            self.vu_db_lbl.configure(text=f"{peak_dbfs:.0f} dB", text_color=t.success)
 
     def _toggle_audio_monitor(self) -> None:
         if self._monitoring_audio:
@@ -890,12 +919,12 @@ class RecorderTab(ctk.CTkFrame):
             fg_color=self.ctx.theme.bg_btn_secondary,
             text_color=self.ctx.theme.text_primary,
         )
-        self._draw_vu(0.0, 0.0)
+        self._draw_vu(0.0, 0.0, None)
 
     def _poll_idle_vu(self) -> None:
         if self._monitoring_audio and self._audio_monitor is not None:
-            rl, rr = self._audio_monitor.get_levels()
-            self._draw_vu(rl, rr)
+            rl, rr, peak_db = self._audio_monitor.get_levels_and_dbfs()
+            self._draw_vu(rl, rr, peak_db)
         self.after(80, self._poll_idle_vu)
 
     def shutdown(self) -> None:

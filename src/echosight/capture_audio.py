@@ -187,6 +187,16 @@ def fold_to_stereo_int16(pcm_int16: np.ndarray, channels: int) -> np.ndarray:
     return np.clip(np.round(stereo), -32768, 32767).astype(np.int16)
 
 
+_AUDIBLE_RMS_THRESHOLD = 10.0 ** (-55.0 / 20.0)
+
+
+def linear_to_dbfs(value: float) -> float:
+    """Convert a linear amplitude [0..1] to dBFS (clamped at -120.0 dBFS for near-zero)."""
+    if value <= 1e-6:
+        return -120.0
+    return round(20.0 * float(np.log10(value)), 1)
+
+
 def rms_to_meter_level(rms: float, min_db: float = -55.0, max_db: float = -3.0) -> float:
     """Map linear RMS [0..1] to a perceptual logarithmic [0..1] VU meter level (like OBS/DAWs)."""
     if rms <= 1e-6:
@@ -264,6 +274,11 @@ class WasapiLoopbackRecorder:
         self._start_mono = 0.0
         self._rms_l = 0.0
         self._rms_r = 0.0
+        self._recent_peak_lin = 0.0
+        self._session_peak_lin = 0.0
+        self._session_sum_sq = 0.0
+        self._session_samples = 0
+        self._last_audible_mono = 0.0
         self._last_audio_mono = 0.0
 
     @property
@@ -360,6 +375,7 @@ class WasapiLoopbackRecorder:
             if dt_since >= 0.5:
                 self._rms_l = 0.0
                 self._rms_r = 0.0
+                self._recent_peak_lin = 0.0
                 return 0.0, 0.0, False
             lvl_l = rms_to_meter_level(self._rms_l)
             lvl_r = rms_to_meter_level(self._rms_r)
@@ -367,7 +383,33 @@ class WasapiLoopbackRecorder:
             # Smooth decay between reads so short transients stay visible
             self._rms_l *= 0.65
             self._rms_r *= 0.65
+            self._recent_peak_lin *= 0.72
             return lvl_l, lvl_r, active
+
+    def get_audio_health_stats(self, now_mono: float | None = None) -> dict[str, float]:
+        """Return session-wide & recent dBFS telemetry for silent/low-audio capture warnings."""
+        now = time.perf_counter() if now_mono is None else float(now_mono)
+        with self._lock:
+            session_peak = self._session_peak_lin
+            session_rms = (
+                float(np.sqrt(self._session_sum_sq / self._session_samples))
+                if self._session_samples > 0
+                else 0.0
+            )
+            dt_since = now - self._last_audio_mono if self._last_audio_mono > 0.0 else 999.0
+            recent_peak = self._recent_peak_lin if dt_since < 0.5 else 0.0
+            if self._last_audible_mono > 0.0:
+                sec_since_audible = max(0.0, now - self._last_audible_mono)
+            elif self._start_mono > 0.0:
+                sec_since_audible = max(0.0, now - self._start_mono)
+            else:
+                sec_since_audible = 0.0
+        return {
+            "session_peak_dbfs": linear_to_dbfs(session_peak),
+            "session_rms_dbfs": linear_to_dbfs(session_rms),
+            "recent_peak_dbfs": linear_to_dbfs(recent_peak),
+            "seconds_since_audible": round(sec_since_audible, 2),
+        }
 
     def _open_wav_segment(self, seg_path: Path, sample_rate: int, start_frame: int) -> None:
         if self._wav is not None:
@@ -520,6 +562,7 @@ class WasapiLoopbackRecorder:
         pcm = np.frombuffer(in_data, dtype=np.int16)
         stereo = fold_to_stereo_int16(pcm, info.channels)
         rms_l, rms_r = compute_stereo_rms(stereo)
+        peak_lin = float(np.max(np.abs(stereo.astype(np.int32)))) / 32768.0 if stereo.size > 0 else 0.0
 
         rolled_over = False
         with self._lock:
@@ -583,6 +626,14 @@ class WasapiLoopbackRecorder:
                 rolled_over = True
             self._rms_l = max(self._rms_l * 0.85, rms_l)
             self._rms_r = max(self._rms_r * 0.85, rms_r)
+            self._recent_peak_lin = max(self._recent_peak_lin * 0.85, peak_lin)
+            self._session_peak_lin = max(self._session_peak_lin, peak_lin)
+            if stereo.size > 0:
+                chunk_mean_sq = 0.5 * (rms_l * rms_l + rms_r * rms_r)
+                self._session_sum_sq += chunk_mean_sq * float(stereo.size)
+                self._session_samples += int(stereo.size)
+            if max(rms_l, rms_r) >= _AUDIBLE_RMS_THRESHOLD:
+                self._last_audible_mono = cb_mono
             self._last_audio_mono = cb_mono
 
         # Invoke rollover callback strictly OUTSIDE self._lock to prevent self-deadlock (C-1)
@@ -733,6 +784,7 @@ class AudioLevelMonitor:
         self._worker: threading.Thread | None = None
         self._rms_l = 0.0
         self._rms_r = 0.0
+        self._recent_peak_lin = 0.0
         self._last_t = 0.0
 
     def is_stream_active(self) -> bool:
@@ -785,9 +837,15 @@ class AudioLevelMonitor:
                         pcm = np.frombuffer(raw[:usable], dtype=np.int16)
                         stereo = fold_to_stereo_int16(pcm, info.channels)
                         rms_l, rms_r = compute_stereo_rms(stereo)
+                        peak_lin = (
+                            float(np.max(np.abs(stereo.astype(np.int32)))) / 32768.0
+                            if stereo.size > 0
+                            else 0.0
+                        )
                         with self._lock:
                             self._rms_l = max(self._rms_l * 0.85, rms_l)
                             self._rms_r = max(self._rms_r * 0.85, rms_r)
+                            self._recent_peak_lin = max(self._recent_peak_lin * 0.85, peak_lin)
                             self._last_t = time.perf_counter()
                     except Exception as exc:
                         logger.debug("AudioLevelMonitor consumer skipped malformed buffer: %s", exc)
@@ -817,16 +875,23 @@ class AudioLevelMonitor:
             raise
 
     def get_levels(self) -> tuple[float, float]:
+        lvl_l, lvl_r, _peak_db = self.get_levels_and_dbfs()
+        return lvl_l, lvl_r
+
+    def get_levels_and_dbfs(self) -> tuple[float, float, float]:
         with self._lock:
             if time.perf_counter() - self._last_t >= 0.5:
                 self._rms_l = 0.0
                 self._rms_r = 0.0
-                return 0.0, 0.0
+                self._recent_peak_lin = 0.0
+                return 0.0, 0.0, -120.0
             lvl_l = rms_to_meter_level(self._rms_l)
             lvl_r = rms_to_meter_level(self._rms_r)
+            peak_db = linear_to_dbfs(self._recent_peak_lin)
             self._rms_l *= 0.65
             self._rms_r *= 0.65
-            return lvl_l, lvl_r
+            self._recent_peak_lin *= 0.72
+            return lvl_l, lvl_r, peak_db
 
     def stop(self) -> None:
         if self._stream is not None:

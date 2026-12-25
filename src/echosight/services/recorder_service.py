@@ -41,6 +41,39 @@ _DATE_EXACT_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _LEGACY_STAMP_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})_(.+)_(\d+)$")
 _SESSION_DIR_LOCK = threading.Lock()
 
+AUDIO_SILENT_WARN_S = 10.0
+AUDIO_LOW_WARN_S = 15.0
+AUDIO_GAP_WARN_S = 15.0
+AUDIO_SILENT_PEAK_DBFS = -45.0
+AUDIO_SILENT_RMS_DBFS = -60.0
+AUDIO_LOW_PEAK_DBFS = -20.0
+AUDIO_LOW_RMS_DBFS = -42.0
+
+
+def classify_audio_health(
+    elapsed_s: float,
+    session_peak_dbfs: float,
+    session_rms_dbfs: float,
+    seconds_since_audible: float,
+) -> tuple[str, str]:
+    """Classify recording audio health into `(status, short_hud_note)` (`ok`/`silent`/`low`/`gap`)."""
+    if elapsed_s >= AUDIO_SILENT_WARN_S and (
+        session_peak_dbfs < AUDIO_SILENT_PEAK_DBFS or session_rms_dbfs < AUDIO_SILENT_RMS_DBFS
+    ):
+        note = (
+            f"Silent audio {session_peak_dbfs:.0f}dB"
+            if session_peak_dbfs > -100.0
+            else "Silent audio!"
+        )
+        return "silent", note
+    if elapsed_s >= AUDIO_LOW_WARN_S and (
+        session_peak_dbfs < AUDIO_LOW_PEAK_DBFS and session_rms_dbfs < AUDIO_LOW_RMS_DBFS
+    ):
+        return "low", f"Low audio {session_peak_dbfs:.0f}dB"
+    if elapsed_s >= AUDIO_GAP_WARN_S and seconds_since_audible >= AUDIO_GAP_WARN_S:
+        return "gap", f"Audio quiet {int(seconds_since_audible)}s"
+    return "ok", ""
+
 
 def advance_tick_deadline(
     next_tick: float,
@@ -583,6 +616,8 @@ class RecorderService:
         mic_toggle_state = False
         audio_disconnect_logged = False
         video_stall_logged = False
+        audio_health_logged = ""
+        audio_silent_chime_played = False
         last_tick_stall_log_t = -10.0
         error_note: str | None = None
         session_dir: Path | None = None
@@ -606,6 +641,17 @@ class RecorderService:
                     meta["audio_discontinuities"] = audio_rec.discontinuities
                     meta["audio_clock_jump_detected"] = audio_rec.clock_jump_detected
                     meta["audio_adc_vs_qpc_drift_ms"] = audio_rec.adc_vs_qpc_drift_ms
+                    aud_stats = audio_rec.get_audio_health_stats()
+                    meta["audio_peak_dbfs"] = aud_stats["session_peak_dbfs"]
+                    meta["audio_rms_dbfs"] = aud_stats["session_rms_dbfs"]
+                    elapsed_ckpt = max(0.0, time.perf_counter() - session_start_mono)
+                    aud_status, _aud_note = classify_audio_health(
+                        elapsed_ckpt,
+                        aud_stats["session_peak_dbfs"],
+                        aud_stats["session_rms_dbfs"],
+                        aud_stats["seconds_since_audible"],
+                    )
+                    meta["audio_health"] = aud_status
                 meta["windows_recorded"] = window_idx
                 meta["frame_shape"] = frame_shape
                 meta["native_frame_shape"] = native_frame_shape
@@ -919,6 +965,13 @@ class RecorderService:
 
                     elapsed_s = max(0.001, window_t_end - session_start_mono)
                     rms_l, rms_r, audio_active = audio_rec.get_rms_levels()
+                    aud_stats = audio_rec.get_audio_health_stats(now_mono=window_t_end)
+                    aud_status, aud_note = classify_audio_health(
+                        elapsed_s,
+                        aud_stats["session_peak_dbfs"],
+                        aud_stats["session_rms_dbfs"],
+                        aud_stats["seconds_since_audible"],
+                    )
                     audio_alive = audio_rec.is_stream_active()
                     # M-13 & H-10: Throttle disk_usage to every 5 s and auto-stop cleanly below 1.0 GB
                     if cached_free_gb is None or (window_t_end - last_disk_check_mono) >= 5.0:
@@ -970,6 +1023,35 @@ class RecorderService:
                     elif cached_free_gb is not None and cached_free_gb < 10.0:
                         health = "WARN"
                         note = f"Low disk ({cached_free_gb:.1f} GB)"
+                    elif aud_status != "ok":
+                        health = "WARN"
+                        note = aud_note
+                        if audio_health_logged != aud_status:
+                            audio_health_logged = aud_status
+                            if aud_status == "silent":
+                                self._on_log(
+                                    f"[WARN] Silent/dead audio detected after {elapsed_s:.0f}s "
+                                    f"(peak={aud_stats['session_peak_dbfs']:.1f} dBFS, "
+                                    f"rms={aud_stats['session_rms_dbfs']:.1f} dBFS) on {audio_info_name} — "
+                                    "check game volume, Windows mixer, or switch loopback device!"
+                                )
+                                if cfg.audio_chimes_enabled and not audio_silent_chime_played:
+                                    audio_silent_chime_played = True
+                                    play_chime("alert")
+                            elif aud_status == "low":
+                                self._on_log(
+                                    f"[WARN] Very quiet audio detected "
+                                    f"(peak={aud_stats['session_peak_dbfs']:.1f} dBFS, "
+                                    f"rms={aud_stats['session_rms_dbfs']:.1f} dBFS) on {audio_info_name} — "
+                                    "check game/Sonar volume or switch loopback device."
+                                )
+                            elif aud_status == "gap":
+                                self._on_log(
+                                    f"[WARN] Game audio silent for {aud_stats['seconds_since_audible']:.0f}s "
+                                    f"on {audio_info_name} (output switched or game muted?)."
+                                )
+                    else:
+                        audio_health_logged = ""
 
                     mic_lvl = 0.0
                     mic_active_now = False
@@ -994,6 +1076,7 @@ class RecorderService:
                             audio_rms_l=rms_l,
                             audio_rms_r=rms_r,
                             audio_active=audio_active,
+                            audio_peak_dbfs=aud_stats["recent_peak_dbfs"],
                             audio_device=audio_info_name,
                             mic_enabled=mic_enabled,
                             mic_ptt_active=mic_active_now,
@@ -1050,6 +1133,16 @@ class RecorderService:
             meta["audio_discontinuities"] = audio_rec.discontinuities
             meta["audio_clock_jump_detected"] = audio_rec.clock_jump_detected
             meta["audio_adc_vs_qpc_drift_ms"] = audio_rec.adc_vs_qpc_drift_ms
+            final_aud = audio_rec.get_audio_health_stats()
+            final_aud_status, _final_aud_note = classify_audio_health(
+                duration_s,
+                final_aud["session_peak_dbfs"],
+                final_aud["session_rms_dbfs"],
+                final_aud["seconds_since_audible"],
+            )
+            meta["audio_peak_dbfs"] = final_aud["session_peak_dbfs"]
+            meta["audio_rms_dbfs"] = final_aud["session_rms_dbfs"]
+            meta["audio_health"] = final_aud_status
             if mic_rec is not None:
                 meta["mic_utterances"] = len(mic_rec.get_utterance_events())
             if writer.errors:

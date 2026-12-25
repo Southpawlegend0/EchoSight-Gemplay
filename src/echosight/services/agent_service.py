@@ -1,0 +1,983 @@
+"""Live closed-loop GemPlay agent service shared by Tab 5 and the EchoSight Control Hub.
+
+Wires the existing EchoSight modules into a single thread-safe user-mode service:
+  - `ScreenCapturer` (`dxcam`, native capture -> single-pass 864x480 / 1056x576 RGB)
+  - `LiveAudioRing` (rolling WASAPI loopback: raw stereo -> Arbiter, 16 kHz mono F32 -> runner)
+  - `DeterministicArbiter` (`[THREAT CTRL CUR AUD THINK]`, cursor overlay, KV lifecycle)
+  - `EchoSightSWARunner` (`echosight_runner.exe`, Pinned Zone A + SWA ring + `draft-mtp`)
+  - `InputInjector` (`SendInput`, hardware scan codes, relative `dX/dY/dZ`)
+
+Safety defaults:
+  - `dry_run=True` disables all `SendInput` calls.
+  - Under live mode (`dry_run=False`), starts **PAUSED** until the user presses **F9** in-game.
+  - Pressing **F9** again pauses and releases all held keys; **F10** emergency-kills & releases.
+  - Alt-tabbing out of the target game immediately pauses and releases all held keys.
+  - Runs `safety_guard` at startup and every 1 s in-loop (single-player offline titles only).
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import json
+import logging
+import queue
+import threading
+import time
+from collections import deque
+from collections.abc import Callable
+from dataclasses import dataclass, field, replace
+from pathlib import Path
+from typing import Any
+
+import cv2
+import numpy as np
+
+from echosight.action_format import ActionWindow, parse_threat_and_action_token
+from echosight.arbiter import (
+    ArbiterConfig,
+    DeterministicArbiter,
+    TickObservation,
+    downsample_gray,
+    paint_high_contrast_cursor,
+)
+from echosight.capture_audio import (
+    _StatefulMonoResampler,
+    compute_stereo_rms,
+    fold_to_stereo_int16,
+    resolve_loopback_device,
+    rms_to_meter_level,
+)
+from echosight.capture_video import ScreenCapturer
+from echosight.config import DEFAULT_AUDIO_DEVICE, is_non_game_fg_window
+from echosight.game_profiles import GameProfile, load_game_profile
+from echosight.keys import KEY_BY_NAME, normalize_key_name
+from echosight.safety_guard import (
+    SafetyMatch,
+    check_game_name_safety,
+    scan_for_protected_activity,
+)
+from echosight.services.telemetry import TelemetryBus, TelemetrySnapshot
+from echosight.swa_runner import EchoSightSWARunner, SWARunnerConfig, prepare_frame_rgb
+from echosight.win32_input import (
+    VK_F9,
+    VK_F10,
+    HotkeyWatcher,
+    InputInjector,
+    get_cursor_state,
+    get_foreground_window_info,
+    play_chime,
+    release_all_active_injectors,
+    sleep_until,
+)
+
+logger = logging.getLogger(__name__)
+
+_SUBTICKS = 6
+_SUBTICK_PERIOD_S = 1.0 / 30.0
+DEFAULT_BLOCKED_KEYS: frozenset[str] = frozenset(
+    {
+        "Alt",
+        "RAlt",
+        "RCtrl",
+        "X1",
+        "X2",
+        "F1",
+        "F2",
+        "F3",
+        "F4",
+        "F5",
+        "F6",
+        "F7",
+        "F8",
+        "F11",
+        "F12",
+    }
+)
+
+
+def _alnum_lower(text: str) -> str:
+    return "".join(ch for ch in text.lower() if ch.isalnum())
+
+
+def build_zeroshot_zone_a_prompt(profile: GameProfile | None, fallback_game: str = "Palworld") -> str:
+    """Build a descriptive zero-shot Zone A system prompt using the game's YAML profile."""
+    if profile is not None:
+        game_block = profile.format_prompt_block()
+        game_name = profile.game_name
+    else:
+        game_block = f"<game_name>{fallback_game}</game_name>"
+        game_name = fallback_game
+
+    return (
+        "<|think|>\n"
+        f"You are EchoSight, an autonomous single-player {game_name} agent running at ~5 Hz.\n"
+        f"{game_block}\n"
+        "Each turn gives you one game frame, 200 ms of game audio, and a compact status header:\n"
+        "[THREAT CTRL CUR AUD THINK]\n"
+        "  THREAT: T0=calm, T1=alert, T2=recovering, T3=combat, T4=taking damage, T?=unknown\n"
+        "  CTRL: OK, STALL, LOOP_WARN, RECOVERY_1, MENU_STUCK, LOADING\n"
+        "  CUR: LOCK=3D camera, FREE=menu cursor (sonar ring painted on cursor), ?=unknown\n"
+        "  AUD: L0..9/R0..9 stereo energy, SPK_L/R/C onset spike, N=silence, ?=unknown\n"
+        "Output ONLY ONE line and NO other text:\n"
+        "<T0..T4> <|action_start|> dX dY dZ ; k1 ; k2 ; k3 ; k4 ; k5 ; k6 <|action_end|>\n"
+        "Rules:\n"
+        "- dX, dY are relative mouse pixels for the next 200 ms (+X right, +Y down; 0 steady, "
+        "±15 small turn, ±60 fast turn). dZ is scroll wheel notches (-1, 0, or 1).\n"
+        "- k1..k6 are six 33 ms held-key snapshots separated by semicolons. Use `None` if no keys "
+        "are held. Valid key names include: W A S D Space Shift C E F Q R B Tab M V 1 2 3 LMB RMB.\n"
+        "- If you seem stuck against a wall or object, turn left/right (dX = ±70) and jump (Space).\n"
+        "Examples:\n"
+        "T0 <|action_start|> 0 0 0 ; W ; W ; W ; W ; W ; W <|action_end|>\n"
+        "T0 <|action_start|> 25 0 0 ; W Shift ; W Shift ; W ; LMB ; LMB ; None <|action_end|>\n"
+        "T3 <|action_start|> -35 5 0 ; A Shift ; A ; Space ; RMB ; LMB ; LMB <|action_end|>"
+    )
+
+
+def is_target_game_fg(
+    fg_window: dict[str, str],
+    target_token: str,
+    game_name: str,
+    *,
+    allow_any_game_window: bool = False,
+) -> bool:
+    """Return True strictly when *fg_window* is a non-desktop game window matching *target_token*."""
+    if is_non_game_fg_window(fg_window, game_name):
+        return False
+    if allow_any_game_window:
+        return bool(fg_window.get("exe") or fg_window.get("title"))
+    tok = _alnum_lower(target_token)
+    if not tok:
+        return False
+    exe_norm = _alnum_lower(str(fg_window.get("exe") or ""))
+    title_norm = _alnum_lower(str(fg_window.get("title") or ""))
+    return tok in exe_norm or tok in title_norm
+
+
+def parse_and_sanitize_action(
+    raw_text: str,
+    *,
+    max_delta: int = 120,
+    max_wheel: int = 3,
+    blocked_keys: frozenset[str] = DEFAULT_BLOCKED_KEYS | {"Esc"},
+) -> tuple[str | None, ActionWindow | None, str]:
+    """Parse Gemma output into a safe, clamped ActionWindow.
+
+    Returns `(threat, action_window_or_None, mode)` where mode is `"strict"`, `"relaxed"`, or `"miss"`.
+    """
+    threat: str | None = None
+    win: ActionWindow | None = None
+    mode = "miss"
+
+    try:
+        threat, win = parse_threat_and_action_token(raw_text, strict=True)
+        mode = "strict"
+    except ValueError:
+        try:
+            threat, win = parse_threat_and_action_token(raw_text, strict=False)
+            mode = "relaxed"
+        except ValueError:
+            return None, None, "miss"
+
+    if win is None:
+        return None, None, "miss"
+
+    max_d = max(1, int(max_delta))
+    max_w = max(0, int(max_wheel))
+    dx = max(-max_d, min(max_d, int(win.dx)))
+    dy = max(-max_d, min(max_d, int(win.dy)))
+    dz = max(-max_w, min(max_w, int(win.dz)))
+
+    clean_slices: list[tuple[str, ...]] = []
+    for sl in win.slices:
+        kept: list[str] = []
+        seen: set[str] = set()
+        for raw_k in sl:
+            norm = normalize_key_name(raw_k)
+            if norm is None or norm not in KEY_BY_NAME or norm in blocked_keys or norm in seen:
+                continue
+            seen.add(norm)
+            kept.append(norm)
+        clean_slices.append(tuple(kept))
+
+    return threat, ActionWindow(dx=dx, dy=dy, dz=dz, slices=tuple(clean_slices)), mode
+
+
+def split_delta_across_slices(total: int, n_slices: int = _SUBTICKS) -> list[int]:
+    """Split an integer mouse delta across `n_slices` so the sum matches `total` exactly."""
+    if n_slices <= 0:
+        return []
+    sign = -1 if total < 0 else 1
+    mag = abs(int(total))
+    base, rem = divmod(mag, n_slices)
+    return [sign * (base + (1 if i < rem else 0)) for i in range(n_slices)]
+
+
+def format_compact_action(win: ActionWindow) -> str:
+    slices = [" ".join(s) if s else "None" for s in win.slices]
+    return f"({win.dx:+d},{win.dy:+d},z={win.dz:+d}) " + " | ".join(slices)
+
+
+def default_agent_log_path(raw_data_root: str | Path, game_slug: str) -> Path:
+    stamp = dt.datetime.now().strftime("%Y%m%d_%H%M%S")
+    safe_slug = _alnum_lower(game_slug) or "game"
+    return Path(raw_data_root) / "agent_logs" / f"{safe_slug}_{stamp}.jsonl"
+
+
+@dataclass(frozen=True)
+class AgentRunConfig:
+    game: str = "palworld"
+    dry_run: bool = True
+    target_window: str = ""
+    allow_any_game_window: bool = False
+    allow_esc: bool = False
+    max_delta: int = 120
+    max_wheel: int = 3
+    max_tokens: int = 32
+    gameplay_img_tokens: int = 192
+    hires_menu_tokens: int = 266
+    no_audio: bool = False
+    jsonl_log_path: Path | None = None
+    monitor_idx: int = 0
+    device_idx: int = 0
+    audio_device_name: str = DEFAULT_AUDIO_DEVICE
+    audio_chimes_enabled: bool = True
+    toggle_hotkey_vk: int = VK_F9
+    kill_hotkey_vk: int = VK_F10
+    online_safety_guard_enabled: bool = True
+    online_safety_custom_blocklist: tuple[str, ...] = ()
+    online_safety_ignored_entries: tuple[str, ...] = ()
+    swa_config: SWARunnerConfig = field(default_factory=SWARunnerConfig)
+
+
+@dataclass(frozen=True)
+class AgentStatus:
+    running: bool = False
+    armed: bool = False
+    dry_run: bool = True
+    phase: str = "IDLE"  # IDLE | STARTING | PAUSED | AUTO_PAUSED | RUNNING | DRY_RUN | ERROR
+    ticks: int = 0
+    strict: int = 0
+    relaxed: int = 0
+    miss: int = 0
+    ttft_ms: float = 0.0
+    e2e_ms: float = 0.0
+    tok_s: float = 0.0
+    n_past: int = 0
+    last_header: str = ""
+    last_action: str = ""
+    note: str = ""
+
+
+class LiveAudioRing:
+    """Non-recording rolling WASAPI loopback ring (raw stereo for Arbiter + 16 kHz mono F32 for runner)."""
+
+    def __init__(self, device_name: str, *, out_sr: int = 16000, window_ms: int = 200) -> None:
+        self.device_name = device_name
+        self.out_sr = out_sr
+        self.window_ms = max(40, int(window_ms))
+        self.target_mono_len = int(round(self.out_sr * (self.window_ms / 1000.0)))
+        self._pa: Any | None = None
+        self._stream: Any | None = None
+        self._stop = threading.Event()
+        self._queue: queue.SimpleQueue[bytes | None] = queue.SimpleQueue()
+        self._worker: threading.Thread | None = None
+        self._lock = threading.Lock()
+        self._mono_buf: deque[np.ndarray] = deque()
+        self._mono_len = 0
+        self._stereo_buf: deque[np.ndarray] = deque()
+        self._stereo_len = 0
+        self._in_sr = 48000
+        self._target_stereo_len = int(round(48000 * 0.2))
+        self._last_audio_mono = 0.0
+        self.active = False
+
+    def start(self) -> str:
+        import pyaudiowpatch as pyaudio
+
+        self._pa = pyaudio.PyAudio()
+        info = resolve_loopback_device(self._pa, self.device_name)
+        self._in_sr = max(1, int(info.sample_rate))
+        self._target_stereo_len = max(1, int(round(self._in_sr * 0.2)))
+        resampler = _StatefulMonoResampler(self._in_sr, self.out_sr)
+        frame_bytes = max(1, info.channels * 2)
+        self._stop.clear()
+
+        def _consumer() -> None:
+            while True:
+                try:
+                    raw = self._queue.get(timeout=0.1)
+                except queue.Empty:
+                    if self._stop.is_set():
+                        break
+                    continue
+                if raw is None:
+                    break
+                usable = (len(raw) // frame_bytes) * frame_bytes
+                if usable <= 0:
+                    continue
+                pcm = np.frombuffer(raw[:usable], dtype=np.int16)
+                stereo = fold_to_stereo_int16(pcm, info.channels)
+                mono = resampler.process(pcm, info.channels)
+                now = time.perf_counter()
+                with self._lock:
+                    self._last_audio_mono = now
+                    if stereo.size > 0:
+                        self._stereo_buf.append(stereo)
+                        self._stereo_len += stereo.shape[0]
+                        while self._stereo_len > self._target_stereo_len and len(self._stereo_buf) > 1:
+                            dropped = self._stereo_buf.popleft()
+                            self._stereo_len -= dropped.shape[0]
+                    if mono.size > 0:
+                        self._mono_buf.append(mono)
+                        self._mono_len += mono.size
+                        while self._mono_len > self.target_mono_len and len(self._mono_buf) > 1:
+                            dropped = self._mono_buf.popleft()
+                            self._mono_len -= dropped.size
+
+        self._worker = threading.Thread(target=_consumer, name="EchoSightAgentAudio", daemon=True)
+        self._worker.start()
+
+        def _callback(in_data: bytes, frame_count: int, time_info: dict, status: int):
+            self._queue.put_nowait(in_data)
+            return (None, pyaudio.paContinue)
+
+        self._stream = self._pa.open(
+            format=pyaudio.paInt16,
+            channels=info.channels,
+            rate=info.sample_rate,
+            input=True,
+            input_device_index=info.index,
+            frames_per_buffer=1024,
+            stream_callback=_callback,
+        )
+        self._stream.start_stream()
+        self.active = True
+        return f"{info.name} ({info.sample_rate} Hz, {info.channels} ch)"
+
+    def snapshot(self) -> tuple[np.ndarray, np.ndarray, float, float, bool]:
+        """Return `(stereo_int16, mono_f32, meter_l, meter_r, has_recent_audio)`."""
+        zeros_mono = np.zeros(self.target_mono_len, dtype=np.float32)
+        zeros_stereo = np.zeros((max(1, self._target_stereo_len), 2), dtype=np.int16)
+        if not self.active:
+            return zeros_stereo, zeros_mono, 0.0, 0.0, False
+
+        now = time.perf_counter()
+        with self._lock:
+            if self._last_audio_mono <= 0.0 or (now - self._last_audio_mono) > 0.35:
+                return zeros_stereo, zeros_mono, 0.0, 0.0, False
+            stereo_parts = list(self._stereo_buf)
+            mono_parts = list(self._mono_buf)
+
+        if stereo_parts:
+            stereo = np.concatenate(stereo_parts, axis=0)[-self._target_stereo_len :]
+            rms_l, rms_r = compute_stereo_rms(stereo)
+            ml = rms_to_meter_level(rms_l)
+            mr = rms_to_meter_level(rms_r)
+        else:
+            stereo = zeros_stereo
+            ml, mr = 0.0, 0.0
+
+        if mono_parts:
+            mono_i16 = np.concatenate(mono_parts)[-self.target_mono_len :]
+            mono_f32 = mono_i16.astype(np.float32) / 32768.0
+            if mono_f32.size < self.target_mono_len:
+                pad = np.zeros(self.target_mono_len - mono_f32.size, dtype=np.float32)
+                mono_f32 = np.concatenate([pad, mono_f32])
+        else:
+            mono_f32 = zeros_mono
+        return stereo, mono_f32, ml, mr, True
+
+    def stop(self) -> None:
+        self.active = False
+        self._stop.set()
+        if self._stream is not None:
+            try:
+                self._stream.stop_stream()
+            except Exception:
+                pass
+            try:
+                self._stream.close()
+            except Exception:
+                pass
+            self._stream = None
+        self._queue.put(None)
+        if self._worker is not None:
+            self._worker.join(timeout=1.5)
+            self._worker = None
+        if self._pa is not None:
+            try:
+                self._pa.terminate()
+            except Exception:
+                pass
+            self._pa = None
+
+
+class AgentService:
+    """Thread-safe closed-loop GemPlay agent service with TelemetryBus integration."""
+
+    def __init__(
+        self,
+        telemetry: TelemetryBus | None = None,
+        on_log: Callable[[str], None] | None = None,
+        *,
+        runner_factory: Callable[[SWARunnerConfig], Any] | None = None,
+        capturer_factory: Callable[[int, int, int], Any] | None = None,
+        audio_factory: Callable[[str], Any] | None = None,
+        injector_factory: Callable[[bool], Any] | None = None,
+        hotkey_factory: Callable[..., Any] | None = None,
+        fg_window_fn: Callable[[], dict[str, str]] | None = None,
+        cursor_fn: Callable[[], dict[str, int | bool]] | None = None,
+        safety_scan_fn: Callable[..., list[SafetyMatch]] | None = None,
+    ) -> None:
+        self.telemetry = telemetry or TelemetryBus()
+        self._on_log = on_log or (lambda _m: None)
+        self._runner_factory = runner_factory or EchoSightSWARunner
+        self._capturer_factory = capturer_factory or (
+            lambda monitor_idx, target_fps, device_idx: ScreenCapturer(
+                monitor_idx=monitor_idx, target_fps=target_fps, device_idx=device_idx
+            )
+        )
+        self._audio_factory = audio_factory or (
+            lambda device_name: LiveAudioRing(device_name, out_sr=16000, window_ms=200)
+        )
+        self._injector_factory = injector_factory or (lambda dry_run: InputInjector(dry_run=dry_run))
+        self._hotkey_factory = hotkey_factory or HotkeyWatcher
+        self._fg_window_fn = fg_window_fn or get_foreground_window_info
+        self._cursor_fn = cursor_fn or get_cursor_state
+        self._safety_scan_fn = safety_scan_fn or scan_for_protected_activity
+
+        self._lock = threading.Lock()
+        self._running = False
+        self._stop_requested = threading.Event()
+        self._worker: threading.Thread | None = None
+        self._status = AgentStatus()
+
+    @property
+    def is_running(self) -> bool:
+        with self._lock:
+            return self._running
+
+    def status(self) -> AgentStatus:
+        with self._lock:
+            return self._status
+
+    def _set_status(self, **kwargs: Any) -> None:
+        with self._lock:
+            self._status = replace(self._status, **kwargs)
+
+    def start(
+        self,
+        cfg: AgentRunConfig,
+        *,
+        existing_runner: Any | None = None,
+        on_stopped: Callable[[], None] | None = None,
+    ) -> bool:
+        with self._lock:
+            if self._running:
+                return False
+            self._running = True
+            self._stop_requested.clear()
+            self._status = AgentStatus(
+                running=True,
+                armed=bool(cfg.dry_run),
+                dry_run=bool(cfg.dry_run),
+                phase="STARTING",
+                note="Starting...",
+            )
+
+        self._worker = threading.Thread(
+            target=self._run,
+            args=(cfg, existing_runner, on_stopped),
+            name="EchoSightAgentEngine",
+            daemon=True,
+        )
+        self._worker.start()
+        return True
+
+    def stop(self) -> None:
+        self._stop_requested.set()
+
+    def join(self, timeout: float | None = 5.0) -> None:
+        if self._worker is not None:
+            self._worker.join(timeout=timeout)
+
+    def _play_action_chunk(
+        self,
+        injector: Any,
+        win: ActionWindow,
+        hotkeys: Any,
+    ) -> tuple[bool, bool, bool]:
+        """Execute 6 x 33.33 ms slices while checking stop/F9/F10 on every slice.
+
+        Returns `(toggle_pressed, kill_pressed, stopped)`.
+        """
+        dxs = split_delta_across_slices(win.dx, _SUBTICKS)
+        dys = split_delta_across_slices(win.dy, _SUBTICKS)
+        t0 = time.perf_counter()
+        for i in range(_SUBTICKS):
+            if self._stop_requested.is_set():
+                injector.release_all()
+                return False, False, True
+            toggle_edge, kill_down = hotkeys.poll()
+            if kill_down or toggle_edge:
+                injector.release_all()
+                return toggle_edge, kill_down, False
+            dz_i = win.dz if i == 0 else 0
+            injector.apply_tick(dxs[i], dys[i], dz_i, win.slices[i])
+            if i < _SUBTICKS - 1:
+                sleep_until(t0 + (i + 1) * _SUBTICK_PERIOD_S)
+        return False, False, False
+
+    def _run(
+        self,
+        cfg: AgentRunConfig,
+        existing_runner: Any | None,
+        on_stopped: Callable[[], None] | None,
+    ) -> None:
+        profile = load_game_profile(cfg.game)
+        game_name = profile.game_name if profile is not None else cfg.game
+        target_window = (cfg.target_window or (profile.slug if profile else cfg.game)).strip()
+        zone_a = build_zeroshot_zone_a_prompt(profile, fallback_game=game_name)
+        blocked_keys = set(DEFAULT_BLOCKED_KEYS)
+        if not cfg.allow_esc:
+            blocked_keys.add("Esc")
+        blocked_frozen = frozenset(blocked_keys)
+
+        is_live = not cfg.dry_run
+        injector = self._injector_factory(bool(cfg.dry_run))
+        hotkeys = self._hotkey_factory(
+            toggle_vk=cfg.toggle_hotkey_vk,
+            kill_vk=cfg.kill_hotkey_vk,
+            debounce_s=0.35,
+        )
+        arbiter = DeterministicArbiter(ArbiterConfig())
+        capturer = self._capturer_factory(cfg.monitor_idx, 5, cfg.device_idx)
+        audio = self._audio_factory(cfg.audio_device_name)
+
+        runner: Any | None = None
+        owns_runner = False
+        log_fp = None
+        error_note: str | None = None
+        safety_tripped = False
+
+        try:
+            if cfg.online_safety_guard_enabled:
+                name_hit = check_game_name_safety(
+                    game_name,
+                    custom_blocklist=cfg.online_safety_custom_blocklist,
+                    ignored_entries=cfg.online_safety_ignored_entries,
+                )
+                proc_hits = self._safety_scan_fn(
+                    custom_blocklist=cfg.online_safety_custom_blocklist,
+                    ignored_entries=cfg.online_safety_ignored_entries,
+                )
+                all_hits = ([name_hit] if name_hit is not None else []) + list(proc_hits)
+                if all_hits:
+                    safety_tripped = True
+                    msg = "; ".join(m.detail for m in all_hits[:3])
+                    self._on_log(f"[GEMPLAY] Safety Guard blocked start: {msg}")
+                    error_note = "Safety Guard blocked"
+                    return
+
+            if cfg.jsonl_log_path is not None:
+                cfg.jsonl_log_path.parent.mkdir(parents=True, exist_ok=True)
+                log_fp = cfg.jsonl_log_path.open("a", encoding="utf-8")
+                self._on_log(f"[GEMPLAY] Logging ticks to {cfg.jsonl_log_path}")
+
+            self.telemetry.publish(
+                TelemetrySnapshot(
+                    state="AGENT_LIVE",
+                    health="OK",
+                    health_note="Starting capture...",
+                    game=game_name,
+                )
+            )
+
+            capturer.start()
+            if not cfg.no_audio:
+                try:
+                    aud_desc = audio.start()
+                    self._on_log(f"[GEMPLAY] Audio loopback active: {aud_desc}")
+                except Exception as exc:
+                    self._on_log(f"[GEMPLAY] Audio loopback unavailable ({exc}); sending silence.")
+            else:
+                self._on_log("[GEMPLAY] Audio disabled; sending silence.")
+
+            if self._stop_requested.is_set():
+                return
+
+            if existing_runner is not None and getattr(existing_runner, "is_running", False):
+                runner = existing_runner
+                owns_runner = False
+                self._on_log(f"[GEMPLAY] Reusing running SWA server for {game_name}...")
+            else:
+                startup_cap = max(int(cfg.gameplay_img_tokens), int(cfg.hires_menu_tokens))
+                run_swa_cfg = replace(cfg.swa_config, image_max_tokens=startup_cap)
+                self._on_log(
+                    f"[GEMPLAY] Launching SWA runner ({run_swa_cfg.device} • "
+                    f"img={cfg.gameplay_img_tokens}/{cfg.hires_menu_tokens})..."
+                )
+                self.telemetry.publish(
+                    TelemetrySnapshot(
+                        state="AGENT_LIVE",
+                        health="OK",
+                        health_note="Loading Gemma 4...",
+                        game=game_name,
+                    )
+                )
+                runner = self._runner_factory(run_swa_cfg)
+                owns_runner = True
+
+            if self._stop_requested.is_set():
+                return
+
+            init_res = runner.init_zone_a(zone_a)
+            if not init_res.get("ok"):
+                raise RuntimeError(f"Zone A INIT failed: {init_res.get('error', 'unknown')}")
+
+            mode_label = "LIVE (SendInput)" if is_live else "DRY-RUN (log only)"
+            self._on_log(
+                f"[GEMPLAY] Ready — {game_name} | {mode_label} | max_delta=±{cfg.max_delta} | "
+                f"zone_a_pos={init_res.get('zone_a_pos')}"
+            )
+            if is_live:
+                self._on_log("[GEMPLAY] Starts PAUSED — focus game window and press F9 to ARM (F10 = kill).")
+            else:
+                self._on_log("[GEMPLAY] Running DRY-RUN ticks (press F10 or Stop to exit).")
+
+            armed = not is_live
+            start_mono = time.perf_counter()
+            tick_idx = 0
+            last_dx = 0
+            last_dy = 0
+            last_keys: tuple[str, ...] = ()
+            last_sig = ""
+            last_threat: str | None = None
+            last_n_past = int(init_res.get("zone_a_pos", 0))
+            last_dxgi_ts: float | None = None
+            last_safety_t = start_mono
+            last_pause_note = ""
+            stats = {"strict": 0, "relaxed": 0, "miss": 0}
+            hotkeys.reset()
+
+            if is_live:
+                self._set_status(armed=False, phase="PAUSED", note="Paused — press F9 in-game")
+                self.telemetry.publish(
+                    TelemetrySnapshot(
+                        state="AGENT_LIVE",
+                        health="OK",
+                        health_note="Paused — F9 arm",
+                        game=game_name,
+                    )
+                )
+            else:
+                self._set_status(armed=True, phase="DRY_RUN", note="Dry-run active")
+
+            while not self._stop_requested.is_set():
+                now = time.perf_counter()
+                toggle_edge, kill_down = hotkeys.poll()
+                if kill_down:
+                    injector.release_all()
+                    if cfg.audio_chimes_enabled and is_live:
+                        play_chime("kill")
+                    self._on_log("[GEMPLAY] F10 emergency kill-switch — released all keys & stopped.")
+                    break
+
+                if toggle_edge:
+                    armed = not armed
+                    if not armed:
+                        injector.release_all()
+                        if cfg.audio_chimes_enabled and is_live:
+                            play_chime("stop")
+                        self._on_log("[GEMPLAY] F9 pressed — PAUSED & released all keys.")
+                        self._set_status(armed=False, phase="PAUSED", note="Paused — F9 arm")
+                        self.telemetry.publish(
+                            TelemetrySnapshot(
+                                state="AGENT_LIVE",
+                                health="OK",
+                                health_note="Paused — F9 arm",
+                                game=game_name,
+                                elapsed_s=now - start_mono,
+                                windows=tick_idx,
+                            )
+                        )
+                    else:
+                        if cfg.audio_chimes_enabled and is_live:
+                            play_chime("start")
+                        last_pause_note = ""
+                        phase = "RUNNING" if is_live else "DRY_RUN"
+                        self._on_log(f"[GEMPLAY] F9 pressed — {'ARMED' if is_live else 'RESUMED'}.")
+                        self._set_status(armed=True, phase=phase, note="Armed" if is_live else "Dry-run active")
+
+                if cfg.online_safety_guard_enabled and (now - last_safety_t) >= 1.0:
+                    last_safety_t = now
+                    hits = self._safety_scan_fn(
+                        custom_blocklist=cfg.online_safety_custom_blocklist,
+                        ignored_entries=cfg.online_safety_ignored_entries,
+                    )
+                    if hits:
+                        safety_tripped = True
+                        injector.release_all()
+                        msg = "; ".join(m.detail for m in hits[:3])
+                        self._on_log(f"[GEMPLAY] Safety Guard emergency stop: {msg}")
+                        break
+
+                if not armed:
+                    time.sleep(0.03)
+                    continue
+
+                fg_window = self._fg_window_fn()
+                if is_live and not is_target_game_fg(
+                    fg_window,
+                    target_window,
+                    game_name,
+                    allow_any_game_window=cfg.allow_any_game_window,
+                ):
+                    injector.release_all()
+                    note = f"{fg_window.get('exe') or '?'} | {fg_window.get('title') or '?'}"
+                    if note != last_pause_note:
+                        last_pause_note = note
+                        self._on_log(f"[GEMPLAY] Auto-paused — focus {target_window!r} (active: {note})")
+                        self._set_status(armed=True, phase="AUTO_PAUSED", note=f"Focus {target_window}")
+                        self.telemetry.publish(
+                            TelemetrySnapshot(
+                                state="AGENT_LIVE",
+                                health="WARN",
+                                health_note=f"Focus {target_window}"[:18],
+                                game=game_name,
+                                elapsed_s=now - start_mono,
+                                windows=tick_idx,
+                            )
+                        )
+                    time.sleep(0.05)
+                    continue
+                last_pause_note = ""
+
+                frame_bgr, _frame_mono, dxgi_ts = capturer.peek_latest_frame_with_dxgi()
+                if frame_bgr is None:
+                    time.sleep(0.02)
+                    continue
+
+                stale_dxgi = dxgi_ts is not None and last_dxgi_ts is not None and dxgi_ts == last_dxgi_ts
+                last_dxgi_ts = dxgi_ts
+                native_h, native_w = frame_bgr.shape[:2]
+                cursor = self._cursor_fn()
+                stereo_i16, mono_f32, meter_l, meter_r, has_aud = audio.snapshot()
+
+                obs = TickObservation(
+                    t_s=now,
+                    frame_gray_small=downsample_gray(frame_bgr),
+                    audio_stereo=stereo_i16,
+                    cursor_visible=bool(cursor["cursor_visible"]),
+                    cursor_x=int(cursor["cursor_x"]),
+                    cursor_y=int(cursor["cursor_y"]),
+                    fg_window=fg_window,
+                    target_game=game_name,
+                    stale_dxgi=stale_dxgi,
+                    last_dx=last_dx,
+                    last_dy=last_dy,
+                    last_keys=last_keys,
+                    last_action_sig=last_sig,
+                    model_threat=last_threat,
+                    n_past=last_n_past,
+                    n_ctx=cfg.swa_config.ctx_size,
+                )
+                dec = arbiter.safe_step(obs)
+                header = dec.format_header(think_override="L0")
+
+                frame_rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
+                if dec.paint_cursor:
+                    frame_rgb = paint_high_contrast_cursor(
+                        frame_rgb,
+                        int(cursor["cursor_x"]),
+                        int(cursor["cursor_y"]),
+                        src_width=native_w,
+                        src_height=native_h,
+                    )
+                img_tok_target = cfg.hires_menu_tokens if dec.allow_inspect_hi_res else cfg.gameplay_img_tokens
+                frame_in = prepare_frame_rgb(frame_rgb, image_max_tokens=img_tok_target)
+
+                res = runner.tick(
+                    [frame_in],
+                    mono_f32,
+                    header,
+                    max_tokens=max(8, int(cfg.max_tokens)),
+                    l0_prefill=True,
+                    reset_first=(dec.kv_action == "RESET_ZONE_B"),
+                    stop_str="<|action_end|>",
+                )
+                if self._stop_requested.is_set():
+                    injector.release_all()
+                    break
+                if not res.get("ok"):
+                    injector.release_all()
+                    self._on_log(f"[GEMPLAY] T{tick_idx:04d} runner error: {res}")
+                    time.sleep(0.1)
+                    continue
+
+                raw_text = str(res.get("text") or "")
+                ttft_ms = float(res.get("ttft_ms", 0.0))
+                e2e_ms = float(res.get("e2e_ms", 0.0))
+                tok_s = float(res.get("tok_s", 0.0))
+                last_n_past = int(res.get("n_past", last_n_past))
+
+                parsed_threat, win, parse_mode = parse_and_sanitize_action(
+                    raw_text,
+                    max_delta=cfg.max_delta,
+                    max_wheel=cfg.max_wheel,
+                    blocked_keys=blocked_frozen,
+                )
+                stats[parse_mode] += 1
+                if parsed_threat is not None:
+                    last_threat = parsed_threat
+
+                compact = ""
+                if win is None or dec.flush_action_chunk:
+                    injector.release_all()
+                    last_dx, last_dy, last_keys, last_sig = 0, 0, (), ""
+                    reason = "FLUSH" if (win is not None and dec.flush_action_chunk) else "MISS"
+                    compact = f"{reason}: {raw_text.replace(chr(10), ' ')[:52]}"
+                    self._on_log(
+                        f"[GEMPLAY] T{tick_idx:04d} {header} {reason} | "
+                        f"{ttft_ms:.0f}/{e2e_ms:.0f}ms {tok_s:.0f}t/s ctx={last_n_past} | "
+                        f"raw={raw_text.replace(chr(10), ' ')[:90]!r}"
+                    )
+                else:
+                    compact = format_compact_action(win)
+                    self._on_log(
+                        f"[GEMPLAY] T{tick_idx:04d} {header} {parse_mode.upper()} | "
+                        f"{ttft_ms:.0f}/{e2e_ms:.0f}ms {tok_s:.0f}t/s ctx={last_n_past} | {compact}"
+                    )
+                    last_dx, last_dy = win.dx, win.dy
+                    last_keys = tuple(dict.fromkeys(k for sl in win.slices for k in sl))
+                    last_sig = f"{win.dx},{win.dy};" + "|".join(" ".join(s) for s in win.slices)
+                    if is_live:
+                        toggle_mid, kill_mid, stopped_mid = self._play_action_chunk(injector, win, hotkeys)
+                        if stopped_mid:
+                            break
+                        if kill_mid:
+                            play_chime("kill") if cfg.audio_chimes_enabled else None
+                            self._on_log("[GEMPLAY] F10 emergency kill-switch during chunk — stopped.")
+                            break
+                        if toggle_mid:
+                            armed = False
+                            play_chime("stop") if cfg.audio_chimes_enabled else None
+                            self._on_log("[GEMPLAY] F9 pressed during chunk — PAUSED & released keys.")
+                            self._set_status(armed=False, phase="PAUSED", note="Paused — F9 arm")
+
+                if log_fp is not None:
+                    log_fp.write(
+                        json.dumps(
+                            {
+                                "tick": tick_idx,
+                                "header": header,
+                                "parse_mode": parse_mode,
+                                "threat": parsed_threat,
+                                "raw_text": raw_text,
+                                "action": None if win is None else win.format_token(),
+                                "ttft_ms": ttft_ms,
+                                "e2e_ms": e2e_ms,
+                                "tok_s": tok_s,
+                                "n_past": last_n_past,
+                                "img_tokens": img_tok_target,
+                            },
+                            ensure_ascii=False,
+                        )
+                        + "\n"
+                    )
+                    log_fp.flush()
+
+                tick_idx += 1
+                phase_now = ("RUNNING" if is_live else "DRY_RUN") if armed else "PAUSED"
+                self._set_status(
+                    armed=armed,
+                    phase=phase_now,
+                    ticks=tick_idx,
+                    strict=stats["strict"],
+                    relaxed=stats["relaxed"],
+                    miss=stats["miss"],
+                    ttft_ms=ttft_ms,
+                    e2e_ms=e2e_ms,
+                    tok_s=tok_s,
+                    n_past=last_n_past,
+                    last_header=header,
+                    last_action=compact,
+                    note="Active" if (armed and is_live) else ("Dry-run" if armed else "Paused — F9 arm"),
+                )
+                self.telemetry.publish(
+                    TelemetrySnapshot(
+                        state="AGENT_LIVE",
+                        health="WARN" if parse_mode == "miss" else "OK",
+                        health_note=(
+                            "Paused — F9 arm"
+                            if not armed
+                            else f"{'LIVE' if is_live else 'DRY'} {e2e_ms:.0f}ms"
+                        ),
+                        game=game_name,
+                        elapsed_s=time.perf_counter() - start_mono,
+                        windows=tick_idx,
+                        model_latency_ms=e2e_ms,
+                        last_action_token=compact[:48],
+                        audio_rms_l=meter_l,
+                        audio_rms_r=meter_r,
+                        audio_active=has_aud,
+                    )
+                )
+
+            total = sum(stats.values())
+            if total > 0:
+                self._on_log(
+                    f"[GEMPLAY] Stopped — ticks={total} | strict={stats['strict']} "
+                    f"relaxed={stats['relaxed']} miss={stats['miss']}."
+                )
+        except Exception as exc:
+            error_note = str(exc)[:64] or "GemPlay failed"
+            self._on_log(f"[ERROR] GemPlay failed: {exc}")
+        finally:
+            if log_fp is not None:
+                try:
+                    log_fp.close()
+                except Exception:
+                    pass
+            try:
+                injector.close()
+            finally:
+                if is_live:
+                    release_all_active_injectors(force_os_poll=True)
+            try:
+                audio.stop()
+            except Exception:
+                pass
+            try:
+                capturer.stop()
+            except Exception:
+                pass
+            if owns_runner and runner is not None:
+                try:
+                    runner.close()
+                except Exception:
+                    pass
+            with self._lock:
+                self._running = False
+                self._stop_requested.clear()
+                self._status = replace(
+                    self._status,
+                    running=False,
+                    armed=False,
+                    phase="ERROR" if error_note else "IDLE",
+                    note=error_note or "Idle",
+                )
+            if not safety_tripped:
+                if error_note is not None:
+                    self.telemetry.publish(
+                        TelemetrySnapshot(state="IDLE", health="ERROR", health_note=error_note[:18])
+                    )
+                else:
+                    self.telemetry.publish(
+                        TelemetrySnapshot(state="IDLE", health="OK", health_note="Ready")
+                    )
+            if on_stopped is not None:
+                try:
+                    on_stopped()
+                except Exception:
+                    pass

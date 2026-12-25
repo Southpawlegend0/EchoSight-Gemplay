@@ -9,6 +9,7 @@ from pathlib import Path
 
 from echosight.config import HubSettings
 from echosight.hub.theme import ThemePalette
+from echosight.services.agent_service import AgentService
 from echosight.services.recorder_service import RecorderService
 from echosight.services.replay_service import ReplayService
 from echosight.services.telemetry import TelemetryBus, TelemetrySnapshot
@@ -33,6 +34,7 @@ class HubContext:
     refresh_disk: Callable[[], None]
     reopen_setup_wizard: Callable[[], None]
     check_online_safety: Callable[[str | None], bool]
+    agent: AgentService | None = None
     sync_tabs: Callable[[], None] = field(default_factory=lambda: (lambda: None))
     _busy_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
     _busy_owner: str | None = field(default=None, repr=False)
@@ -48,6 +50,8 @@ class HubContext:
             return True, "Recorder"
         if self.replayer.is_running:
             return True, "Replay"
+        if self.agent is not None and self.agent.is_running:
+            return True, "GemPlay"
         with self._busy_lock:
             if self._busy_owner is not None:
                 return True, self._busy_owner
@@ -59,6 +63,8 @@ class HubContext:
             return False, "Recorder"
         if self.replayer.is_running:
             return False, "Replay"
+        if self.agent is not None and self.agent.is_running:
+            return False, "GemPlay"
         with self._busy_lock:
             if self._busy_owner is not None and self._busy_owner != owner:
                 return False, self._busy_owner

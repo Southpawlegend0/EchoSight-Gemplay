@@ -27,6 +27,7 @@ class TelemetrySnapshot:
     audio_rms_l: float = 0.0
     audio_rms_r: float = 0.0
     audio_active: bool = False
+    audio_peak_dbfs: float = -120.0
     audio_device: str = ""
     # Think-Aloud Mic Commentary telemetry (§2.3 — strictly separate from Game Audio VU)
     mic_enabled: bool = False

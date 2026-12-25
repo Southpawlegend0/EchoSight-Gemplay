@@ -216,6 +216,9 @@ class StatusOverlay:
             )
         elif snap.state == "REPLAYING":
             metrics = f"{snap.elapsed_s:5.1f}s  •  drift {snap.clock_drift_ms:+.1f}ms  •  30Hz"
+        elif snap.state == "AGENT_LIVE":
+            lat_txt = f"{snap.model_latency_ms:.0f}ms" if snap.model_latency_ms > 0 else "—"
+            metrics = f"T{snap.windows}  •  {lat_txt}  •  F9 Arm/Pause  •  F10 Kill"
         elif snap.state in ("DISTILLING", "FORMATTING"):
             metrics = snap.health_note or snap.state.title()
         else:

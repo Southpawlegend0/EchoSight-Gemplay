@@ -12,8 +12,14 @@ import weakref
 import customtkinter as ctk
 
 from echosight.config import redact_url, validate_endpoint_url
+from echosight.game_profiles import list_game_profiles, load_game_profile
 from echosight.hub.tabs.base import HubContext
 from echosight.hub.theme import ThemePalette
+from echosight.services.agent_service import (
+    AgentRunConfig,
+    build_zeroshot_zone_a_prompt,
+    default_agent_log_path,
+)
 from echosight.services.telemetry import TelemetrySnapshot
 from echosight.swa_runner import (
     DEFAULT_SWA_RUNNER_EXE,
@@ -73,6 +79,26 @@ class AgentTab(ctk.CTkFrame):
         self.mtp_var = tk.BooleanVar(value=s.mtp_speculative_enabled)
         self.gemplay_active_var = tk.BooleanVar(value=False)
 
+        profiles = list_game_profiles()
+        self._profile_label_to_slug: dict[str, str] = {p.game_name: p.slug for p in profiles}
+        if not self._profile_label_to_slug:
+            fallback_name = s.last_game or "palworld"
+            self._profile_label_to_slug[fallback_name] = fallback_name
+        default_profile_label = next(iter(self._profile_label_to_slug))
+        last_norm = "".join(ch for ch in (s.last_game or "").lower() if ch.isalnum())
+        for label, slug in self._profile_label_to_slug.items():
+            if last_norm and last_norm in (
+                "".join(ch for ch in slug.lower() if ch.isalnum()),
+                "".join(ch for ch in label.lower() if ch.isalnum()),
+            ):
+                default_profile_label = label
+                break
+        self.agent_game_var = tk.StringVar(value=default_profile_label)
+        self.agent_dry_run_var = tk.BooleanVar(value=True)
+        self.agent_max_delta_var = tk.StringVar(value="120")
+        self.agent_allow_esc_var = tk.BooleanVar(value=False)
+        self.agent_log_jsonl_var = tk.BooleanVar(value=False)
+
         self._build_ui()
 
     def _build_ui(self) -> None:
@@ -90,7 +116,7 @@ class AgentTab(ctk.CTkFrame):
         top_row.pack(fill="x", pady=(0, 8))
 
         ctk.CTkLabel(
-            top_row, text="GemPlay // Live Agent Runner (Milestone 5 Stub)", font=ctk.CTkFont(size=15, weight="bold")
+            top_row, text="GemPlay // Live Agent Runner", font=ctk.CTkFont(size=15, weight="bold")
         ).pack(side="left")
 
         self.reflex_badge = ctk.CTkLabel(
@@ -112,7 +138,7 @@ class AgentTab(ctk.CTkFrame):
 
         self.gemplay_switch = ctk.CTkSwitch(
             self.ctrl_row,
-            text="GemPlay Mode (Stub — M5 not active yet)",
+            text="GemPlay Mode",
             variable=self.gemplay_active_var,
             font=ctk.CTkFont(size=12, weight="bold"),
             progress_color=t.success,
@@ -122,7 +148,7 @@ class AgentTab(ctk.CTkFrame):
 
         self.btn_takeover = ctk.CTkButton(
             self.ctrl_row,
-            text="⏸  Pause / Take Over (F10)",
+            text="■  Stop / Release (F10)",
             fg_color=t.danger_bg,
             hover_color="#7f1d1d",
             text_color=t.danger_soft_text,
@@ -140,6 +166,57 @@ class AgentTab(ctk.CTkFrame):
             text_color=t.text_muted,
         )
         self.latency_lbl.pack(side="right", padx=14)
+
+        self.session_row = ctk.CTkFrame(
+            lpad, fg_color=t.bg_well, corner_radius=8, border_width=1, border_color=t.border_subtle
+        )
+        self.session_row.pack(fill="x", pady=(8, 0))
+
+        ctk.CTkLabel(self.session_row, text="Game Profile:", font=ctk.CTkFont(size=12)).pack(
+            side="left", padx=(14, 6), pady=9
+        )
+        self.agent_game_menu = ctk.CTkOptionMenu(
+            self.session_row,
+            variable=self.agent_game_var,
+            values=list(self._profile_label_to_slug.keys()),
+            width=165,
+        )
+        self.agent_game_menu.pack(side="left", padx=(0, 14), pady=9)
+
+        ctk.CTkSwitch(
+            self.session_row,
+            text="Dry-Run (no SendInput)",
+            variable=self.agent_dry_run_var,
+            progress_color=t.warn,
+        ).pack(side="left", padx=(0, 14), pady=9)
+
+        ctk.CTkLabel(self.session_row, text="Max ±dX/dY:", font=ctk.CTkFont(size=12)).pack(
+            side="left", padx=(0, 6), pady=9
+        )
+        self.agent_delta_menu = ctk.CTkOptionMenu(
+            self.session_row,
+            variable=self.agent_max_delta_var,
+            values=["60", "90", "120", "180", "240"],
+            width=72,
+        )
+        self.agent_delta_menu.pack(side="left", padx=(0, 14), pady=9)
+
+        ctk.CTkCheckBox(
+            self.session_row, text="Allow Esc", variable=self.agent_allow_esc_var, width=82
+        ).pack(side="left", padx=(0, 10), pady=9)
+
+        ctk.CTkCheckBox(
+            self.session_row, text="Log JSONL", variable=self.agent_log_jsonl_var, width=88
+        ).pack(side="left", padx=(0, 12), pady=9)
+
+        self.agent_status_lbl = ctk.CTkLabel(
+            lpad,
+            text="Idle — select 'EchoSight C++ SWA' below. Live mode starts PAUSED (press F9 in-game to arm, F10 to kill).",
+            font=ctk.CTkFont(family="Consolas", size=11),
+            text_color=t.text_muted,
+            anchor="w",
+        )
+        self.agent_status_lbl.pack(fill="x", padx=4, pady=(6, 0))
 
         # Card 2: Inference Endpoint Configuration (Local R9700 OR OpenAI-Compatible API)
         self.provider_card = ctk.CTkFrame(
@@ -375,46 +452,157 @@ class AgentTab(ctk.CTkFrame):
         clr = t.accent if not self.thinking_var.get() else t.warn
         self.reflex_badge.configure(text=f"Reflex: enable_thinking={think} • MTP {mtp}", text_color=clr)
 
+    def _selected_game_slug(self) -> str:
+        label = self.agent_game_var.get().strip()
+        return self._profile_label_to_slug.get(label, label or "palworld")
+
+    def _refresh_agent_status_lbl(self) -> None:
+        if not (hasattr(self, "agent_status_lbl") and self.agent_status_lbl.winfo_exists()):
+            return
+        t = self.ctx.theme
+        agent = self.ctx.agent
+        if agent is None:
+            return
+        st = agent.status()
+        if st.running:
+            total = st.strict + st.relaxed + st.miss
+            pct = f"{(100.0 * (st.strict + st.relaxed) / total):.0f}%" if total > 0 else "—"
+            act = f" • {st.last_action[:48]}" if st.last_action else ""
+            lat = f"{st.ttft_ms:.0f}/{st.e2e_ms:.0f}ms" if st.e2e_ms > 0 else "—"
+            txt = (
+                f"{st.phase} • T{st.ticks} • ok={pct} ({st.strict}s/{st.relaxed}r/{st.miss}m) • "
+                f"{lat} • ctx={st.n_past}{act}"
+            )
+            clr = t.warn if st.phase in ("PAUSED", "AUTO_PAUSED", "STARTING") else t.success
+            self.agent_status_lbl.configure(text=txt, text_color=clr)
+        elif st.phase == "ERROR" and st.note:
+            self.agent_status_lbl.configure(text=f"ERROR: {st.note}", text_color=t.danger)
+        else:
+            self.agent_status_lbl.configure(
+                text="Idle — select 'EchoSight C++ SWA' below. Live mode starts PAUSED (press F9 in-game to arm, F10 to kill).",
+                text_color=t.text_muted,
+            )
+
     def update_telemetry(self, snap: TelemetrySnapshot) -> None:
-        """Reset GemPlay stub switch if F10 or Safety Guard returned state to IDLE/SAFETY GUARD (P1-8)."""
+        """Keep GemPlay switch and status readout aligned with AgentService & Safety Guard."""
+        agent_running = bool(self.ctx.agent is not None and self.ctx.agent.is_running)
         if snap.state == "SAFETY GUARD":
             self._stop_swa_runner_async()
             self._refresh_swa_launch_btn()
-        if self.gemplay_active_var.get() and snap.state not in ("AGENT_LIVE",):
+        if self.gemplay_active_var.get() and not agent_running and snap.state not in ("AGENT_LIVE",):
             self.gemplay_active_var.set(False)
-            self.gemplay_switch.configure(text="GemPlay Mode (Stub — M5 not active yet)")
+            self.gemplay_switch.configure(text="GemPlay Mode")
             self.ctx.release_busy("GemPlay", publish_idle=False)
+        elif agent_running and snap.model_latency_ms > 0 and hasattr(self, "latency_lbl"):
+            self.latency_lbl.configure(
+                text=f"Agent E2E: {snap.model_latency_ms:5.1f} ms",
+                text_color=self.ctx.theme.success if snap.health == "OK" else self.ctx.theme.warn,
+            )
+        self._refresh_agent_status_lbl()
 
     def _toggle_gemplay_mode(self) -> None:
         if self.gemplay_active_var.get():
+            agent = self.ctx.agent
+            if agent is None:
+                self.gemplay_active_var.set(False)
+                self.ctx.log("[GEMPLAY] AgentService is not attached to this Hub instance.")
+                return
+            if self._mode_key() != "echosight_runner":
+                self.gemplay_active_var.set(False)
+                msg = "Switch provider below to 'EchoSight C++ SWA' to run live GemPlay."
+                self.agent_status_lbl.configure(text=msg, text_color=self.ctx.theme.warn)
+                self.ctx.log(f"[GEMPLAY] {msg}")
+                return
+            if self._swa_busy:
+                self.gemplay_active_var.set(False)
+                self.ctx.log("[GEMPLAY] Wait for the SWA server transition to finish before starting.")
+                return
+
             ok_lock, owner = self.ctx.try_acquire_busy("GemPlay")
             if not ok_lock:
                 self.gemplay_active_var.set(False)
-                self.ctx.log(f"[GEMPLAY] Cannot arm while {owner} is active.")
+                self.ctx.log(f"[GEMPLAY] Cannot start while {owner} is active.")
                 return
-            if not self.ctx.check_online_safety(None):
+
+            slug = self._selected_game_slug()
+            profile = load_game_profile(slug)
+            game_name = profile.game_name if profile is not None else slug
+            if not self.ctx.check_online_safety(game_name):
                 self.ctx.release_busy("GemPlay", publish_idle=False)
                 self.gemplay_active_var.set(False)
                 return
-            self.gemplay_switch.configure(text="GemPlay Mode (Stub Armed — M5 preview)")
-            self.ctx.telemetry.publish(
-                TelemetrySnapshot(
-                    state="AGENT_LIVE",
-                    health="OK",
-                    health_note="GemPlay stub armed",
-                )
+
+            s = self.ctx.settings
+            dry_run = bool(self.agent_dry_run_var.get())
+            try:
+                max_delta = max(1, min(1000, int(self.agent_max_delta_var.get().strip())))
+            except ValueError:
+                max_delta = 120
+            swa_cfg = self._build_swa_config()
+            gameplay_tok = min(int(swa_cfg.image_max_tokens), 192)
+            hires_tok = max(int(swa_cfg.image_max_tokens), 266)
+            log_path = (
+                default_agent_log_path(s.raw_data_root, slug)
+                if self.agent_log_jsonl_var.get()
+                else None
             )
-            self.ctx.log("[GEMPLAY] GemPlay Mode stub armed (Milestone 5 closed-loop runner not active yet).")
+            run_cfg = AgentRunConfig(
+                game=slug,
+                dry_run=dry_run,
+                allow_esc=bool(self.agent_allow_esc_var.get()),
+                max_delta=max_delta,
+                gameplay_img_tokens=gameplay_tok,
+                hires_menu_tokens=hires_tok,
+                jsonl_log_path=log_path,
+                monitor_idx=s.monitor_idx,
+                device_idx=s.device_idx,
+                audio_device_name=s.audio_device_name,
+                audio_chimes_enabled=bool(s.audio_chimes_enabled),
+                online_safety_guard_enabled=bool(s.online_safety_guard_enabled),
+                online_safety_custom_blocklist=tuple(s.online_safety_custom_blocklist),
+                online_safety_ignored_entries=tuple(s.online_safety_ignored_entries),
+                swa_config=swa_cfg,
+            )
+
+            with self._swa_lock:
+                live_runner = (
+                    self._swa_runner if (self._swa_runner and self._swa_runner.is_running) else None
+                )
+
+            def _on_stopped() -> None:
+                self.ctx.release_busy("GemPlay", publish_idle=False)
+                self.ctx.post_ui(
+                    lambda: (
+                        self.gemplay_active_var.set(False),
+                        self.gemplay_switch.configure(text="GemPlay Mode"),
+                        self._refresh_agent_status_lbl(),
+                    )
+                    if self.winfo_exists()
+                    else None
+                )
+
+            started = agent.start(run_cfg, existing_runner=live_runner, on_stopped=_on_stopped)
+            if not started:
+                self.ctx.release_busy("GemPlay", publish_idle=False)
+                self.gemplay_active_var.set(False)
+                self.ctx.log("[GEMPLAY] AgentService is already running.")
+                return
+
+            mode_lbl = "Dry-Run Active" if dry_run else "LIVE — F9 Arm / Pause"
+            self.gemplay_switch.configure(text=f"GemPlay Mode ({mode_lbl})")
+            self._refresh_agent_status_lbl()
         else:
             self._pause_takeover()
 
     def apply_theme(self, t: ThemePalette) -> None:
         self.live_card.configure(fg_color=t.bg_card, border_color=t.border_card)
         self.ctrl_row.configure(fg_color=t.bg_well, border_color=t.border_subtle)
+        self.session_row.configure(fg_color=t.bg_well, border_color=t.border_subtle)
         self.provider_card.configure(fg_color=t.bg_card, border_color=t.border_card)
         self.fields_box.configure(fg_color=t.bg_well, border_color=t.border_subtle)
         self.reflex_badge.configure(fg_color=t.accent_soft_bg)
         self._update_reflex_badge()
+        self._refresh_agent_status_lbl()
         self.btn_takeover.configure(fg_color=t.danger_bg, text_color=t.danger_soft_text, border_color=t.danger)
         self.btn_save.configure(fg_color=t.accent, hover_color=t.accent_hover, text_color=t.accent_text)
         self.btn_ping.configure(fg_color=t.bg_btn_secondary, hover_color=t.bg_btn_secondary_hover)
@@ -426,15 +614,20 @@ class AgentTab(ctk.CTkFrame):
         )
 
     def _pause_takeover(self) -> None:
-        was_active = bool(self.gemplay_active_var.get()) or self.ctx.replayer.is_running
+        agent_running = bool(self.ctx.agent is not None and self.ctx.agent.is_running)
+        was_active = bool(self.gemplay_active_var.get()) or self.ctx.replayer.is_running or agent_running
         self.gemplay_active_var.set(False)
-        self.gemplay_switch.configure(text="GemPlay Mode (Stub — M5 not active yet)")
+        self.gemplay_switch.configure(text="GemPlay Mode")
+        if self.ctx.agent is not None and self.ctx.agent.is_running:
+            self.ctx.agent.stop()
         if self.ctx.replayer.is_running:
             self.ctx.replayer.stop()
         # Avoid injecting global OS-poll keyups when completely idle
         released = release_all_active_injectors(force_os_poll=was_active)
-        self.ctx.release_busy("GemPlay", publish_idle=True)
-        self.ctx.log(f"[GEMPLAY] Paused / Human Takeover — released {released} active key/button event(s).")
+        if not agent_running:
+            self.ctx.release_busy("GemPlay", publish_idle=True)
+        self._refresh_agent_status_lbl()
+        self.ctx.log(f"[GEMPLAY] Stop / Human Takeover — released {released} active key/button event(s).")
 
     def sync_from_settings(self) -> None:
         s = self.ctx.settings
@@ -599,6 +792,9 @@ class AgentTab(ctk.CTkFrame):
             return self._swa_runner is not None and self._swa_runner.is_running
 
     def _stop_swa_runner_sync(self) -> bool:
+        if self.ctx.agent is not None and self.ctx.agent.is_running:
+            self.ctx.agent.stop()
+            self.ctx.agent.join(timeout=4.0)
         with self._swa_lock:
             self._swa_generation += 1
             runner = self._swa_runner
@@ -609,13 +805,22 @@ class AgentTab(ctk.CTkFrame):
         return False
 
     def _stop_swa_runner_async(self) -> bool:
-        """Cancel any pending SWA launch and close an active runner off the Tk main thread."""
+        """Cancel any pending SWA launch, stop AgentService, and close runner off the Tk thread."""
+        agent = self.ctx.agent
+        if agent is not None and agent.is_running:
+            agent.stop()
         with self._swa_lock:
             self._swa_generation += 1
             runner = self._swa_runner
             self._swa_runner = None
-        if runner is not None:
-            threading.Thread(target=runner.close, name="EchoSightSWASafetyStop", daemon=True).start()
+        if runner is not None or (agent is not None and agent.is_running):
+            def _bg_close() -> None:
+                if agent is not None and agent.is_running:
+                    agent.join(timeout=4.0)
+                if runner is not None:
+                    runner.close()
+
+            threading.Thread(target=_bg_close, name="EchoSightSWASafetyStop", daemon=True).start()
             return True
         return False
 
@@ -694,10 +899,11 @@ class AgentTab(ctk.CTkFrame):
             runner: EchoSightSWARunner | None = None
             try:
                 runner = EchoSightSWARunner(cfg)
-                sys_prompt = (
-                    "<|think|>\n"
-                    "You are EchoSight, an autonomous single-player game agent. "
-                    "Output: T0 <|action_start|> dX dY dZ ; k1 ; k2 ; k3 ; k4 ; k5 ; k6 <|action_end|>"
+                slug = self._selected_game_slug()
+                profile = load_game_profile(slug)
+                sys_prompt = build_zeroshot_zone_a_prompt(
+                    profile,
+                    fallback_game=profile.game_name if profile is not None else slug,
                 )
                 init_res = runner.init_zone_a(sys_prompt)
                 if not init_res.get("ok"):
@@ -744,6 +950,11 @@ class AgentTab(ctk.CTkFrame):
     def _ping_swa_runner(self) -> None:
         t = self.ctx.theme
         self.btn_ping.configure(state="disabled")
+
+        if self.ctx.agent is not None and self.ctx.agent.is_running:
+            self.ping_lbl.configure(text="Ping paused while GemPlay is running", text_color=t.warn)
+            self.btn_ping.configure(state="normal")
+            return
 
         with self._swa_lock:
             live_runner = self._swa_runner if (self._swa_runner and self._swa_runner.is_running) else None
