@@ -68,6 +68,18 @@
       "game": "cyberpunk",
       "raw_subdir": "station_10",
       "enabled": false
+    },
+    {
+      "station_id": "station_11",
+      "game": "schedule_i",
+      "raw_subdir": "station_11",
+      "enabled": true
+    },
+    {
+      "station_id": "station_12",
+      "game": "dying_light_the_beast",
+      "raw_subdir": "station_12",
+      "enabled": true
     }
   ]
 }

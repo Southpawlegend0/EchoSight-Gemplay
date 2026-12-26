@@ -1598,7 +1598,11 @@ def test_f06_response_schema_omits_minlength_while_pydantic_rejects_blank() -> N
     """F-06: RESPONSE_JSON_SCHEMA omits minLength for GBNF compat while Pydantic still rejects blank fields."""
     from pydantic import ValidationError
 
-    from echosight.distillation import RESPONSE_JSON_SCHEMA, TargetAnnotation
+    from echosight.distillation import (
+        RESPONSE_JSON_SCHEMA,
+        TargetAnnotation,
+        format_gemma4_thought_assistant,
+    )
 
     assert "minLength" not in json.dumps(RESPONSE_JSON_SCHEMA)
     with pytest.raises(ValidationError):
@@ -1610,6 +1614,92 @@ def test_f06_response_schema_omits_minlength_while_pydantic_rejects_blank() -> N
             needs_thought=True,
             thought="   ",
         )
+    # Empty thought is valid for L0 reflex (needs_thought=False) and T4 lockout
+    reflex = TargetAnnotation(
+        window_idx=2,
+        ui_mode="gameplay",
+        event_type="movement_std",
+        threat_level="T0",
+        audio_cue=False,
+        needs_thought=False,
+        thought="",
+    )
+    assert reflex.thought == ""
+    assert (
+        format_gemma4_thought_assistant(reflex.thought, "<|action_start|> 0 0 0 ; W ; W ; W ; W ; W ; W <|action_end|>")
+        == "<|channel>thought\n<channel|><|action_start|> 0 0 0 ; W ; W ; W ; W ; W ; W <|action_end|>"
+    )
+    t4 = TargetAnnotation(
+        window_idx=3,
+        ui_mode="gameplay",
+        event_type="state_hazard",
+        threat_level="T4",
+        audio_cue=False,
+        needs_thought=True,
+        thought="",
+    )
+    assert t4.needs_thought is False
+
+
+def test_clear_distill_work_dir_and_narration_interlock(tmp_path: Path) -> None:
+    from echosight.distillation import check_mic_narration_interlock, clear_distill_work_dir
+
+    # Build a synthetic session with recorded PTT narration
+    sdir = tmp_path / "raw_session"
+    sdir.mkdir()
+    (sdir / "mic_thinkaloud.wav").write_bytes(b"RIFFfake")
+    (sdir / "mic_ptt_events.jsonl").write_text('{"utterance_id":1,"t_start":1.0,"t_end":2.0}\n', encoding="utf-8")
+
+    # 1. Hard block when switch ON but manifest built WITHOUT narration
+    act, msg = check_mic_narration_interlock(
+        {"session_dir": str(sdir), "include_mic_narration": False, "mic_transcript_count": 0},
+        include_mic_enabled=True,
+    )
+    assert act == "block" and "WITHOUT transcripts" in msg
+
+    # 2. Confirm when switch ON, manifest True, but 0 transcripts on a narrated session
+    act2, _ = check_mic_narration_interlock(
+        {"session_dir": str(sdir), "include_mic_narration": True, "mic_transcript_count": 0},
+        include_mic_enabled=True,
+    )
+    assert act2 == "confirm"
+
+    # 3. Confirm when switch OFF on a narrated session
+    act3, _ = check_mic_narration_interlock(
+        {"session_dir": str(sdir), "include_mic_narration": False, "mic_transcript_count": 0},
+        include_mic_enabled=False,
+    )
+    assert act3 == "confirm"
+
+    # 4. OK when switch ON and transcripts are present
+    act4, _ = check_mic_narration_interlock(
+        {"session_dir": str(sdir), "include_mic_narration": True, "mic_transcript_count": 46},
+        include_mic_enabled=True,
+    )
+    assert act4 == "ok"
+
+    # 5. Clear work dir removes distill artifacts, backs up train_gemma4.jsonl, preserves unrelated files
+    wdir = tmp_path / "work"
+    (wdir / "chunks").mkdir(parents=True)
+    (wdir / "frames_720p").mkdir(parents=True)
+    (wdir / "chunks" / "chunk_000.mp4").write_bytes(b"mp4data")
+    (wdir / "frames_720p" / "000000.jpg").write_bytes(b"jpgdata")
+    (wdir / "chunks_manifest.json").write_text("{}", encoding="utf-8")
+    (wdir / "batch_requests.jsonl").write_text("{}", encoding="utf-8")
+    (wdir / "batch_state.json").write_text("{}", encoding="utf-8")
+    (wdir / "batch_output_abc.jsonl").write_text("{}", encoding="utf-8")
+    (wdir / "retry_chunks.txt").write_text("chunk_000\n", encoding="utf-8")
+    (wdir / "train_gemma4.jsonl").write_text('{"row":1}\n', encoding="utf-8")
+    (wdir / "notes.txt").write_text("keep me", encoding="utf-8")
+
+    res = clear_distill_work_dir(wdir, backup_train_jsonl=True)
+    assert res["removed_files"] == 7
+    assert len(res["backups"]) == 1
+    assert (wdir / res["backups"][0]).read_text(encoding="utf-8") == '{"row":1}\n'
+    assert not (wdir / "chunks").exists()
+    assert not (wdir / "frames_720p").exists()
+    assert not (wdir / "batch_state.json").exists()
+    assert (wdir / "notes.txt").read_text(encoding="utf-8") == "keep me"
 
 
 def test_f08_default_local_post_cancels_midflight(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1717,3 +1807,29 @@ def test_f13_format_session_cleans_orphan_history_only_jpeg_on_rejected_target(t
     assert (out_frames / "000000.jpg").exists()
     assert not (out_frames / "000001.jpg").exists()
     assert (out_frames / "000002.jpg").exists()
+
+
+def test_validate_distill_work_dir_blocks_raw_and_frames(tmp_path: Path) -> None:
+    from echosight.distillation import validate_distill_work_dir
+
+    raw_root = tmp_path / "raw"
+    session = raw_root / "Palworld" / "freeplay_01"
+    frames = session / "frames"
+    frames.mkdir(parents=True)
+    (session / "meta.json").write_text("{}", encoding="utf-8")
+
+    ok_frames, msg_frames = validate_distill_work_dir(frames, raw_data_root=raw_root, session_dir=session)
+    assert not ok_frames and "frames" in msg_frames.lower()
+
+    ok_sess, _ = validate_distill_work_dir(session)
+    assert not ok_sess
+
+    ok_nested, _ = validate_distill_work_dir(raw_root / "other" / "work", raw_data_root=raw_root)
+    assert not ok_nested
+
+    ok_good, _ = validate_distill_work_dir(
+        tmp_path / "formatted" / "distill" / "freeplay_01",
+        raw_data_root=raw_root,
+        session_dir=session,
+    )
+    assert ok_good

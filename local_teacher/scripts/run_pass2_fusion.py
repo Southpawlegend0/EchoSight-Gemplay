@@ -137,6 +137,10 @@ def _build_fusion_system_prompt(strict_tags: bool, *, has_mic_narration: bool = 
         + ".\n"
         "- `threat_level` must be one of: T0 (safe), T1 (alert), T2 (recent threat), "
         "T3 (active combat), T4 (actively taking damage / imminent danger), or T? (ambiguous).\n"
+        "- `needs_thought` must be false for routine steady-state reflex windows (`movement_std` or `none` "
+        "with no decision/transition) and ALWAYS false when `threat_level` is `T4` (taking damage forces "
+        "L0 reflex lockout); set true for non-T4 combat, transitions, UI/menu entry, building, audio cues, "
+        "hazards, or recovery.\n"
         "- `thought` must be 1-2 short first-person agent sentences (<=35 words, Observation -> Intent) "
         "grounded in visuals/audio at or before `t`.\n"
         "- Set `hero` to true ONLY if the clip satisfies one or more of the provided `hero_criteria`.\n"
@@ -195,9 +199,10 @@ def build_fusion_response_schema(strict_tags: bool = False) -> dict[str, Any]:
                                 "src": {"type": "string", "enum": sorted(VALID_SRC_VALUES)},
                                 "ui_mode": {"type": "string", "enum": list(UI_MODE_TAGS)},
                                 "threat_level": {"type": "string", "enum": ["T0", "T1", "T2", "T3", "T4", "T?"]},
+                                "needs_thought": {"type": "boolean"},
                                 "thought": {"type": "string"},
                             },
-                            "required": ["t", "a", "src", "ui_mode", "threat_level", "thought"],
+                            "required": ["t", "a", "src", "ui_mode", "threat_level", "needs_thought", "thought"],
                             "additionalProperties": False,
                         },
                     },
@@ -403,6 +408,7 @@ def parse_and_validate_fusion_output(
         ui_mode = raw_ui if raw_ui in UI_MODE_SET else "gameplay"
         raw_th = str(item.get("threat_level") or "T?").strip().upper()
         threat_level = raw_th if raw_th in ("T0", "T1", "T2", "T3", "T4", "T?") else "T?"
+        needs_thought = bool(item.get("needs_thought", True)) and threat_level != "T4"
         thought = str(item.get("thought") or "").strip()
         step_entry: dict[str, Any] = {
             "t": t_val,
@@ -410,6 +416,7 @@ def parse_and_validate_fusion_output(
             "src": src,
             "_ui_mode": ui_mode,
             "_threat_level": threat_level,
+            "_needs_thought": needs_thought,
         }
         if thought:
             step_entry["_thought"] = thought
@@ -637,6 +644,8 @@ def export_gemma4_sft_rows(
             )
             verbatim_token = str(matched_inp["action_token"])
 
+            threat_level = str(step.get("_threat_level") or "T?")
+            needs_thought = bool(step.get("_needs_thought", True)) and threat_level != "T4"
             sft_rows.append(
                 {
                     "system": f"You are EchoSight, an autonomous {game} agent.",
@@ -649,9 +658,9 @@ def export_gemma4_sft_rows(
                         "ui_mode": ui_mode,
                         "event_type": event_type,
                         "event_category": _event_category(event_type),
-                        "threat_level": str(step.get("_threat_level") or "T?"),
+                        "threat_level": threat_level,
                         "audio_cue": "a" in modalities.split("+"),
-                        "needs_thought": True,
+                        "needs_thought": needs_thought,
                         "teacher_model": teacher_model,
                         "game": game,
                         "tag": tag,
@@ -659,7 +668,7 @@ def export_gemma4_sft_rows(
                         "frame_t": matched_inp.get("frame_t"),
                         "t_start": matched_inp.get("abs_t_start", matched_inp.get("t_start")),
                         "t_end": matched_inp.get("abs_t_end", matched_inp.get("t_end")),
-                        "enable_thinking": True,
+                        "enable_thinking": needs_thought,
                     },
                 }
             )

@@ -353,3 +353,114 @@ def test_isolated_mic_narration_worker_and_discover_clips_separation(tmp_path: P
     assert bad == 0 and len(rows) == 1
     assert rows[0]["text"] == "rotating around the cliff to avoid aggro"
     assert rows[0]["t_start"] == 1.0 and rows[0]["t_end"] == 2.0
+
+
+def test_transcribe_session_mic_falls_back_to_docker_qwen(tmp_path: Path, monkeypatch) -> None:
+    import io
+    import struct
+
+    import echosight.mic_transcribe as mt
+
+    sr = 16000
+    pcm = np.full(sr, 4000, dtype=np.int16)
+    _write_wav(tmp_path / MIC_WAV_FILENAME, pcm, sr=sr, channels=1)
+    (tmp_path / MIC_PTT_EVENTS_FILENAME).write_text(
+        json.dumps(
+            {
+                "utterance_id": 7,
+                "ptt_down_t": 0.0,
+                "ptt_up_t": 1.0,
+                "audio_start_sample": 0,
+                "audio_end_sample": sr,
+                "anchor_window_idx": 3,
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr(mt, "_try_get_inprocess_asr", lambda: None)
+    monkeypatch.setattr(mt, "_find_docker_asr_container", lambda: "echosight-worker")
+    monkeypatch.setattr(mt, "_find_docker_bin", lambda: "docker")
+
+    class _FakeStdin(io.BytesIO):
+        def __init__(self) -> None:
+            super().__init__()
+            self.captured = b""
+
+        def close(self) -> None:
+            if not self.closed:
+                self.captured = self.getvalue()
+            super().close()
+
+    sent_buf = _FakeStdin()
+
+    class _FakeProc:
+        def __init__(self) -> None:
+            self.stdin = sent_buf
+            self.stdout = io.BytesIO(
+                b"Loading weights warning\n"
+                + (mt._DOCKER_ASR_PREFIX + json.dumps({"idx": 0, "text": "catching a foxspark"}) + "\n").encode("utf-8")
+            )
+            self.stderr = io.BytesIO(b"progress noise\n")
+
+        def wait(self, timeout: int | None = None) -> int:
+            return 0
+
+        def poll(self) -> int:
+            return 0
+
+    fake_proc = _FakeProc()
+    captured_cmd: list[str] = []
+
+    def _fake_popen(cmd, **_kwargs):
+        captured_cmd.extend(cmd)
+        return fake_proc
+
+    monkeypatch.setattr(mt.subprocess, "Popen", _fake_popen)
+
+    progress_msgs: list[str] = []
+    records = transcribe_session_mic(tmp_path, on_progress=progress_msgs.append)
+    assert captured_cmd[:4] == ["docker", "exec", "-i", "echosight-worker"]
+    assert len(records) == 1
+    assert records[0]["utterance_id"] == 7
+    assert records[0]["text"] == "catching a foxspark"
+    assert records[0]["asr_backend"].startswith("docker-qwen3-asr:")
+    assert any("Qwen3-ASR Docker [1/1]" in m for m in progress_msgs)
+
+    # Confirm framing: uint32 len (sr*2 bytes) + PCM bytes + uint32 0 sentinel
+    raw = sent_buf.captured
+    (n_bytes,) = struct.unpack("<I", raw[:4])
+    assert n_bytes == sr * 2
+    assert len(raw) == 4 + n_bytes + 4
+    assert struct.unpack("<I", raw[-4:])[0] == 0
+
+
+def test_media_fingerprint_ignores_mic_narration_toggle() -> None:
+    from echosight.distillation import _media_fingerprint
+
+    fp_off = {
+        "session_dir": "D:/raw/s1",
+        "ticks_size": 1000,
+        "chunk_duration_s": 60,
+        "include_mic_narration": False,
+    }
+    fp_on = {
+        "session_dir": "D:/raw/s1",
+        "ticks_size": 1000,
+        "chunk_duration_s": 60,
+        "include_mic_narration": True,
+    }
+    fp_none = {
+        "session_dir": "D:/raw/s1",
+        "ticks_size": 1000,
+        "chunk_duration_s": 60,
+    }
+    fp_changed = {
+        "session_dir": "D:/raw/s1",
+        "ticks_size": 1001,
+        "chunk_duration_s": 60,
+        "include_mic_narration": True,
+    }
+    assert _media_fingerprint(fp_off) == _media_fingerprint(fp_on) == _media_fingerprint(fp_none)
+    assert _media_fingerprint(fp_off) != _media_fingerprint(fp_changed)

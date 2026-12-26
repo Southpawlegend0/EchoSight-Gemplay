@@ -54,8 +54,10 @@ VISION_SYSTEM_PROMPT = (
     "You are a precise gameplay visual analyst for EchoSight Pass 1 distillation. "
     "Given ordered gameplay frames with timestamps (seconds from t=0.0), output ONLY valid JSON "
     "describing observable visual state at each timestamp: crosshair/target alignment, combat VFX "
-    "(muzzle flash, hit markers, explosions), HUD/UI overlays, OCR of key alerts/counters, and "
-    "spatial hazards. Be factual and concise; never invent unseen events."
+    "(muzzle flash, hit markers, explosions), player-damage indicators (HP drop, red vignette/screen "
+    "flash, shield break, hit-direction arc), HUD/UI overlays and menu/inventory cursor visibility "
+    "(free cursor vs locked 3D camera), OCR of key alerts/counters, and spatial hazards. "
+    "Be factual and concise; never invent unseen events."
 )
 
 # Strict OpenAI/GBNF schema: every property is listed in `required` (P1-4)

@@ -273,6 +273,18 @@ class DistillTab(ctk.CTkFrame):
             hover_color=t.bg_btn_secondary_hover,
             command=self._open_work_dir,
         )
+        self.btn_clear_chunks = ctk.CTkButton(
+            self.btn_bar,
+            text="Clear Chunks",
+            width=92,
+            height=32,
+            fg_color=t.bg_btn_secondary,
+            hover_color=t.danger_bg,
+            text_color=t.danger_soft_text,
+            border_width=1,
+            border_color=t.danger,
+            command=self._clear_work_chunks,
+        )
         self.btn_send_fmt = ctk.CTkButton(
             self.btn_bar,
             text="Formatter →",
@@ -963,6 +975,12 @@ class DistillTab(ctk.CTkFrame):
             self.btn_hopper_send_fmt,
         ):
             btn.configure(fg_color=t.bg_btn_secondary, hover_color=t.bg_btn_secondary_hover)
+        self.btn_clear_chunks.configure(
+            fg_color=t.bg_btn_secondary,
+            hover_color=t.danger_bg,
+            text_color=t.danger_soft_text,
+            border_color=t.danger,
+        )
 
         self._apply_backend_mode_ui()
         self._refresh_env_pills()
@@ -1036,6 +1054,7 @@ class DistillTab(ctk.CTkFrame):
             self.btn_collect,
             self.btn_cancel,
             self.btn_open_work,
+            self.btn_clear_chunks,
             self.btn_send_fmt,
         ):
             btn.pack_forget()
@@ -1049,6 +1068,7 @@ class DistillTab(ctk.CTkFrame):
         self.btn_cancel.pack(side="left", padx=(0, 6), pady=7)
         self.btn_open_work.pack(side="right", padx=(0, 8), pady=7)
         self.btn_send_fmt.pack(side="right", padx=(0, 6), pady=7)
+        self.btn_clear_chunks.pack(side="right", padx=(0, 6), pady=7)
 
         # Scope Pipeline Settings rows to active backend (progressive disclosure)
         self.local_cfg_frame.pack_forget()
@@ -1578,6 +1598,7 @@ class DistillTab(ctk.CTkFrame):
         state = "disabled" if busy else "normal"
         self.btn_prepare.configure(state=state)
         self.btn_collect.configure(state=state)
+        self.btn_clear_chunks.configure(state=state)
         self.btn_send_hopper.configure(state=state)
         self.btn_cancel.configure(state="normal" if busy else "disabled")
         self.btn_hopper_cancel.configure(state="normal" if busy else "disabled")
@@ -1748,6 +1769,22 @@ class DistillTab(ctk.CTkFrame):
             raise ValueError(f"{name} must be between {lo} and {hi}.")
         return val
 
+    def _validate_work_dir_guard(self, work_dir: Path) -> bool:
+        from echosight.distillation import validate_distill_work_dir
+
+        raw_root_str = (self.ctx.settings.raw_data_root or "").strip()
+        sdir_str = self.session_dir_var.get().strip()
+        ok, msg = validate_distill_work_dir(
+            work_dir,
+            raw_data_root=Path(raw_root_str) if raw_root_str else None,
+            session_dir=Path(sdir_str) if sdir_str else None,
+        )
+        if not ok:
+            messagebox.showwarning("Unsafe Work Directory", msg)
+            self.ctx.log(f"[DISTILL] Blocked unsafe Work Directory: {work_dir}")
+            return False
+        return True
+
     def _start_prepare(self) -> None:
         sdir_str = self.session_dir_var.get().strip()
         wdir_str = self.work_dir_var.get().strip()
@@ -1756,6 +1793,8 @@ class DistillTab(ctk.CTkFrame):
             return
         if not wdir_str:
             messagebox.showwarning("Missing Work Dir", "Select a working directory for output chunks.")
+            return
+        if not self._validate_work_dir_guard(Path(wdir_str)):
             return
         try:
             max_targets = self._parse_int_field(self.max_targets_var, "Targets/Chunk") or 36
@@ -1856,6 +1895,90 @@ class DistillTab(ctk.CTkFrame):
             is_hopper=True,
         )
 
+    def _clear_work_chunks(self) -> None:
+        if self._running:
+            return
+        wdir_str = self.work_dir_var.get().strip()
+        if not wdir_str:
+            messagebox.showwarning("No Work Directory", "Select a Work Directory first.")
+            return
+        work_dir = Path(wdir_str)
+        if not self._validate_work_dir_guard(work_dir):
+            return
+        if not work_dir.is_dir():
+            messagebox.showinfo("Nothing to Clear", f"Work directory does not exist yet:\n{work_dir}")
+            return
+
+        mp4s = list((work_dir / "chunks").glob("*.mp4")) if (work_dir / "chunks").is_dir() else []
+        has_state = (work_dir / "batch_state.json").is_file()
+        has_train = (work_dir / "train_gemma4.jsonl").is_file() or (work_dir / "train_gemma4_local.jsonl").is_file()
+        if (
+            not mp4s
+            and not has_state
+            and not has_train
+            and not (work_dir / "chunks_manifest.json").is_file()
+            and not (work_dir / "batch_requests.jsonl").is_file()
+            and not list(work_dir.glob("batch_output_*.jsonl"))
+            and not (work_dir / "frames_720p").is_dir()
+        ):
+            messagebox.showinfo("Nothing to Clear", "No prepared chunks or batch artifacts found in this Work Directory.")
+            return
+
+        backup_note = (
+            "\n\nExisting train_gemma4.jsonl files will be backed up as *.backup_<timestamp>.jsonl."
+            if has_train
+            else ""
+        )
+        ok = messagebox.askyesno(
+            "Clear Prepared Chunks & Submission",
+            f"Clear prepared chunks and batch state from:\n{work_dir}\n\n"
+            f"  • Chunk MP4s: {len(mp4s)}\n"
+            f"  • Batch state present: {'Yes' if has_state else 'No'}\n\n"
+            "Your raw gameplay session will NOT be touched."
+            f"{backup_note}",
+        )
+        if not ok:
+            return
+
+        from echosight.distillation import clear_distill_work_dir
+
+        try:
+            res = clear_distill_work_dir(work_dir, backup_train_jsonl=True)
+        except Exception as exc:
+            messagebox.showerror("Clear Chunks Failed", str(exc))
+            return
+
+        self.retry_only_var.set(False)
+        bak_txt = f" (backed up: {', '.join(res['backups'])})" if res["backups"] else ""
+        msg = f"Cleared {res['removed_files']} file(s) ({res['freed_mb']:.1f} MB){bak_txt}."
+        self.status_lbl.configure(text=msg)
+        self.ctx.log(f"[DISTILL] {msg}")
+        self._refresh_work_status()
+
+    def _passes_narration_interlock(self, work_dir: Path) -> bool:
+        from echosight.distillation import check_mic_narration_interlock
+
+        manifest_path = work_dir / "chunks_manifest.json"
+        if not manifest_path.is_file():
+            return True
+        try:
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except Exception:
+            return True
+        action, msg = check_mic_narration_interlock(
+            manifest if isinstance(manifest, dict) else None,
+            include_mic_enabled=bool(self.include_mic_narration_var.get()),
+        )
+        if action == "block":
+            messagebox.showwarning("Think-Aloud Narration Mismatch", msg)
+            self.ctx.log("[DISTILL] Submission blocked by Think-Aloud narration safety interlock.")
+            return False
+        if action == "confirm":
+            if not messagebox.askyesno("Think-Aloud Narration Warning", msg):
+                self.ctx.log("[DISTILL] Submission cancelled by Think-Aloud narration warning.")
+                return False
+        return True
+
     def _start_run_local(self) -> None:
         t = self.ctx.theme
         if self._current_mode() not in ("local", "both"):
@@ -1864,6 +1987,10 @@ class DistillTab(ctk.CTkFrame):
         wdir_str = self.work_dir_var.get().strip()
         if not wdir_str or not (Path(wdir_str) / "chunks_manifest.json").exists():
             messagebox.showwarning("Not Prepared", "Run '1. Prepare Chunks' first.")
+            return
+        if not self._validate_work_dir_guard(Path(wdir_str)):
+            return
+        if not self._passes_narration_interlock(Path(wdir_str)):
             return
         try:
             max_chunks = self._parse_int_field(self.max_chunks_var, "Max Chunks", allow_blank=True)
@@ -1920,6 +2047,10 @@ class DistillTab(ctk.CTkFrame):
         wdir_str = self.work_dir_var.get().strip()
         if not wdir_str or not (Path(wdir_str) / "chunks_manifest.json").exists():
             messagebox.showwarning("Not Prepared", "Run '1. Prepare Chunks' first.")
+            return
+        if not self._validate_work_dir_guard(Path(wdir_str)):
+            return
+        if not self._passes_narration_interlock(Path(wdir_str)):
             return
         try:
             max_chunks = self._parse_int_field(self.max_chunks_var, "Max Chunks", allow_blank=True)

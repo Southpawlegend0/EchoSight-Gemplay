@@ -123,14 +123,18 @@ def test_format_stateful_dataset_packs_trajectories_with_parity(tmp_path: Path):
     assert turns[-1]["action_history_masked"] is False
     assert any(t["action_history_masked"] for t in turns[:-1])
 
-    # Gameplay frame resized to 864x480
-    img0 = cv2.imread(str(out_dir / turns[0]["image"]))
+    # Gameplay frame resized to 864x480 with 4:4:4 chroma (no subsampling)
+    img0_path = out_dir / turns[0]["image"]
+    img0 = cv2.imread(str(img0_path))
     assert img0 is not None and (img0.shape[1], img0.shape[0]) == (864, 480)
+    assert _jpeg_sampling_factors(img0_path.read_bytes()) == [(1, 1), (1, 1), (1, 1)]
 
-    # Menu frame (tick 10, CUR:FREE, safe T0) resized to 1056x576 hi-res with cursor painted
+    # Menu frame (tick 10, CUR:FREE, safe T0) resized to 1056x576 hi-res with cursor painted & 4:4:4 chroma
     assert turns[10]["hi_res"] is True
-    img_menu = cv2.imread(str(out_dir / turns[10]["image"]))
+    img_menu_path = out_dir / turns[10]["image"]
+    img_menu = cv2.imread(str(img_menu_path))
     assert img_menu is not None and (img_menu.shape[1], img_menu.shape[0]) == (1056, 576)
+    assert _jpeg_sampling_factors(img_menu_path.read_bytes()) == [(1, 1), (1, 1), (1, 1)]
 
     # Tick 4 has distilled thought; tick 0 has empty L0 prefill; tick 15 (T4 lockout!) forces L0!
     assert turns[0]["has_thought"] is False
@@ -286,3 +290,50 @@ def test_swa_runner_config_defaults_and_prepare_frame_validation():
     except ValueError:
         raised = True
     assert raised is True
+
+
+def _jpeg_sampling_factors(jpeg_bytes: bytes) -> list[tuple[int, int]] | None:
+    """Parse JPEG SOF0/SOF2 marker to return component (H, V) sampling factors."""
+    i = 2
+    n = len(jpeg_bytes)
+    while i + 9 < n:
+        if jpeg_bytes[i] != 0xFF:
+            i += 1
+            continue
+        marker = jpeg_bytes[i + 1]
+        if marker in (0xC0, 0xC2):
+            n_comp = jpeg_bytes[i + 9]
+            if i + 10 + 3 * n_comp > n:
+                return None
+            return [
+                (jpeg_bytes[i + 10 + 3 * k + 1] >> 4, jpeg_bytes[i + 10 + 3 * k + 1] & 0x0F)
+                for k in range(n_comp)
+            ]
+        if marker in (0xD8, 0xD9) or (0xD0 <= marker <= 0xD7) or marker == 0x01:
+            i += 2
+            continue
+        seg_len = int.from_bytes(jpeg_bytes[i + 2 : i + 4], "big")
+        if seg_len < 2:
+            return None
+        i += 2 + seg_len
+    return None
+
+
+def test_jpeg_encode_uses_444_chroma(tmp_path: Path):
+    from echosight.capture_video import AsyncFrameWriter
+    from echosight.config import jpeg_encode_params
+
+    params = jpeg_encode_params(cv2, 90)
+    img = np.zeros((64, 64, 3), dtype=np.uint8)
+    img[:, :, 2] = 255
+    ok, buf = cv2.imencode(".jpg", img, params)
+    assert ok
+    assert _jpeg_sampling_factors(buf.tobytes()) == [(1, 1), (1, 1), (1, 1)]
+
+    dst = tmp_path / "captured.jpg"
+    writer = AsyncFrameWriter(jpeg_quality=90)
+    writer.start()
+    assert writer.enqueue(dst, img) is True
+    writer.stop(timeout=5.0)
+    assert dst.exists()
+    assert _jpeg_sampling_factors(dst.read_bytes()) == [(1, 1), (1, 1), (1, 1)]

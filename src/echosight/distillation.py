@@ -26,14 +26,21 @@ import threading
 import time
 import uuid
 from collections.abc import Callable, Iterable, Sequence
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
-from pydantic import BaseModel, Field, ValidationError, field_validator
+from pydantic import BaseModel, Field, ValidationError, field_validator, model_validator
 
-from echosight.config import find_ffmpeg, is_non_game_fg_window, redact_url, validate_endpoint_url
+from echosight.config import (
+    find_ffmpeg,
+    is_non_game_fg_window,
+    jpeg_encode_params,
+    redact_url,
+    validate_endpoint_url,
+)
 
 # ---------------------------------------------------------------------------
 # Constants & Key Classifications (aligned with echosight.win32_input)
@@ -44,6 +51,10 @@ DEFAULT_LOCAL_BASE_URL = "http://127.0.0.1:8080/v1"
 DEFAULT_LOCAL_MODEL = "gemma-4-12b-unified"
 DEFAULT_LOCAL_BATCH_SIZE = 2
 DEFAULT_VIDEO_FPS = 5.0  # Strict causal frame alignment (5.0 Hz matches capture; 1.0 available for low-cost drafts)
+DEFAULT_MUX_WORKERS = max(1, min(6, (os.cpu_count() or 4) // 2))
+DEFAULT_UPLOAD_WORKERS = 4
+_FFMPEG_PRESET = "veryfast"
+_FFMPEG_THREADS_PER_WORKER = max(2, (os.cpu_count() or 4) // max(1, DEFAULT_MUX_WORKERS))
 UPLOAD_MAX_AGE_HOURS = 40.0  # Gemini Files API TTL is ~48h; re-upload before expiry
 CHUNK_DURATION_SECONDS = 60  # 60 s = 300 frames at 5 Hz (keeps 5.0 fps token cost bounded)
 MAX_TARGETS_PER_CHUNK = 36
@@ -210,8 +221,8 @@ class TargetAnnotation(BaseModel):
     needs_thought: bool = Field(
         default=True,
         description=(
-            "True for decision, combat, UI, building, audio, hazard, or transition windows needing reasoning; "
-            "False for routine reflex/steady-state movement or idle."
+            "True for decision, combat (non-T4), UI, building, audio, hazard, or transition windows needing "
+            "reasoning; False for routine reflex/steady-state movement, idle, or ANY T4 (taking damage) window."
         ),
     )
     thought: str = Field(
@@ -221,12 +232,22 @@ class TargetAnnotation(BaseModel):
         )
     )
 
-    @field_validator("ui_mode", "event_type", "thought")
+    @field_validator("ui_mode", "event_type")
     @classmethod
     def _reject_blank(cls, v: str) -> str:
         if not v or not v.strip():
             raise ValueError("Field must not be empty or whitespace-only.")
         return v
+
+    @model_validator(mode="after")
+    def _validate_thought_and_t4_lockout(self) -> TargetAnnotation:
+        if self.threat_level == "T4":
+            self.needs_thought = False
+        cleaned = (self.thought or "").strip()
+        if self.needs_thought and not cleaned:
+            raise ValueError("Field 'thought' must not be empty or whitespace-only when needs_thought is True.")
+        self.thought = cleaned
+        return self
 
     @field_validator("ui_mode")
     @classmethod
@@ -374,6 +395,8 @@ def _replace_with_retry(src: Path, dst: Path, *, retries: int = 5, delay_s: floa
 def format_gemma4_thought_assistant(thought: str, action_token: str) -> str:
     """Format an assistant reasoning + action turn using native Gemma 4 channel tags."""
     clean = thought.strip()
+    if not clean:
+        return f"{GEMMA4_THOUGHT_START}<channel|>{action_token}"
     return f"{GEMMA4_THOUGHT_START}{clean}{GEMMA4_THOUGHT_END}{action_token}"
 
 
@@ -1163,6 +1186,10 @@ def mux_chunk_mp4(
                 f"{expected_duration_s:.6f}",
                 "-c:v",
                 "libx264",
+                "-preset",
+                _FFMPEG_PRESET,
+                "-threads",
+                str(_FFMPEG_THREADS_PER_WORKER),
                 "-crf",
                 "24",
                 "-pix_fmt",
@@ -1235,6 +1262,13 @@ def mux_chunk_mp4(
 # ---------------------------------------------------------------------------
 
 
+def _media_fingerprint(fp: Any) -> Any:
+    """Return *fp* without narration-only toggle keys so MP4s and uploads stay reusable."""
+    if isinstance(fp, dict):
+        return {k: v for k, v in fp.items() if k != "include_mic_narration"}
+    return fp
+
+
 def prepare_session(
     session_dir: Path,
     work_dir: Path,
@@ -1244,6 +1278,7 @@ def prepare_session(
     chunk_duration_s: int = CHUNK_DURATION_SECONDS,
     include_mic_narration: bool = False,
     ffmpeg_bin: str | None = None,
+    mux_workers: int = DEFAULT_MUX_WORKERS,
     on_progress: ProgressCallback | None = None,
     cancel_event: threading.Event | None = None,
 ) -> dict[str, Any]:
@@ -1294,7 +1329,6 @@ def prepare_session(
 
     fingerprint = _session_fingerprint(session_dir)
     fingerprint["chunk_duration_s"] = int(chunk_duration_s)
-    fingerprint["include_mic_narration"] = bool(include_mic_narration)
     mic_transcripts: list[dict[str, Any]] = []
     if include_mic_narration:
         from echosight.mic_transcribe import transcribe_session_mic
@@ -1304,7 +1338,9 @@ def prepare_session(
             on_progress=lambda msg: _emit(msg, on_progress),
         )
     prev_manifest = _load_json(work_dir / "chunks_manifest.json")
-    same_session = isinstance(prev_manifest, dict) and prev_manifest.get("session_fingerprint") == fingerprint
+    same_session = isinstance(prev_manifest, dict) and (
+        _media_fingerprint(prev_manifest.get("session_fingerprint")) == _media_fingerprint(fingerprint)
+    )
     prev_chunk_bounds: dict[str, tuple[int, int]] = {}
     if same_session:
         for prev_c in prev_manifest.get("chunks", []):
@@ -1329,6 +1365,7 @@ def prepare_session(
     raw_chunks = split_into_chunks(records, video_hz=video_hz, chunk_duration_s=chunk_duration_s)
     active_chunks: list[dict[str, Any]] = []
     skipped_chunks: list[dict[str, Any]] = []
+    mux_jobs: list[tuple[int, str, Sequence[TickRecord], Path, str]] = []
     reused_mp4s = 0
     muxed_mp4s = 0
 
@@ -1382,20 +1419,7 @@ def prepare_session(
             reused_mp4s += 1
             _emit(f"[{idx + 1}/{len(raw_chunks)}] Reusing {chunk_id}.mp4 ({media_resolution})", on_progress)
         else:
-            _emit(f"[{idx + 1}/{len(raw_chunks)}] Muxing {chunk_id}.mp4 ({len(chunk)} frames, {media_resolution})...", on_progress)
-            mux_chunk_mp4(
-                ffmpeg_bin=resolved_ffmpeg,
-                session_dir=session_dir,
-                chunk=chunk,
-                video_hz=video_hz,
-                audio_path=audio_path,
-                audio_sample_rate=audio_sample_rate,
-                out_mp4=mp4_path,
-                frame_shape=frame_shape if isinstance(frame_shape, list) else None,
-                meta=meta,
-                cancel_event=cancel_event,
-            )
-            muxed_mp4s += 1
+            mux_jobs.append((idx, chunk_id, chunk, mp4_path, media_resolution))
 
         frame_step_s = 1.0 / max(1, video_hz)
         pos_by_window = {r.window_idx: pos for pos, r in enumerate(chunk)}
@@ -1451,6 +1475,66 @@ def prepare_session(
             if chunk_narr:
                 chunk_entry["mic_narration"] = chunk_narr
         active_chunks.append(chunk_entry)
+
+    if mux_jobs:
+        workers = min(len(mux_jobs), max(1, int(mux_workers)))
+        total_mux = len(mux_jobs)
+        if workers == 1:
+            for done_i, (_idx, chunk_id, chunk, mp4_path, media_resolution) in enumerate(mux_jobs, start=1):
+                _check_cancelled(cancel_event)
+                _emit(
+                    f"[{done_i}/{total_mux}] Muxing {chunk_id}.mp4 ({len(chunk)} frames, {media_resolution})...",
+                    on_progress,
+                )
+                mux_chunk_mp4(
+                    ffmpeg_bin=resolved_ffmpeg,
+                    session_dir=session_dir,
+                    chunk=chunk,
+                    video_hz=video_hz,
+                    audio_path=audio_path,
+                    audio_sample_rate=audio_sample_rate,
+                    out_mp4=mp4_path,
+                    frame_shape=frame_shape if isinstance(frame_shape, list) else None,
+                    meta=meta,
+                    cancel_event=cancel_event,
+                )
+                muxed_mp4s += 1
+        else:
+            _emit(
+                f"Muxing {total_mux} chunk(s) in parallel ({workers} ffmpeg workers, preset={_FFMPEG_PRESET})...",
+                on_progress,
+            )
+            done_count = 0
+
+            def _run_mux(job: tuple[int, str, Sequence[TickRecord], Path, str]) -> tuple[str, str]:
+                _check_cancelled(cancel_event)
+                _idx, cid, ch, mp, mres = job
+                mux_chunk_mp4(
+                    ffmpeg_bin=resolved_ffmpeg,
+                    session_dir=session_dir,
+                    chunk=ch,
+                    video_hz=video_hz,
+                    audio_path=audio_path,
+                    audio_sample_rate=audio_sample_rate,
+                    out_mp4=mp,
+                    frame_shape=frame_shape if isinstance(frame_shape, list) else None,
+                    meta=meta,
+                    cancel_event=cancel_event,
+                )
+                return cid, mres
+
+            with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="EchoSightMux") as pool:
+                futures = [pool.submit(_run_mux, job) for job in mux_jobs]
+                try:
+                    for fut in as_completed(futures):
+                        cid, mres = fut.result()
+                        muxed_mp4s += 1
+                        done_count += 1
+                        _emit(f"[{done_count}/{total_mux}] Muxed {cid}.mp4 ({mres})", on_progress)
+                except BaseException:
+                    for fut in futures:
+                        fut.cancel()
+                    raise
 
     # Prune any leftover MP4s from previous runs when chunk count shrinks (P2-4 / H5)
     active_mp4_names = {Path(c["mp4_rel"]).name for c in active_chunks}
@@ -1512,6 +1596,7 @@ def prepare_multi_session(
     chunk_duration_s: int = CHUNK_DURATION_SECONDS,
     include_mic_narration: bool = False,
     ffmpeg_bin: str | None = None,
+    mux_workers: int = DEFAULT_MUX_WORKERS,
     on_progress: ProgressCallback | None = None,
     cancel_event: threading.Event | None = None,
 ) -> dict[str, Any]:
@@ -1528,6 +1613,7 @@ def prepare_multi_session(
             chunk_duration_s=chunk_duration_s,
             include_mic_narration=include_mic_narration,
             ffmpeg_bin=ffmpeg_bin,
+            mux_workers=mux_workers,
             on_progress=on_progress,
             cancel_event=cancel_event,
         )
@@ -1545,11 +1631,12 @@ def prepare_multi_session(
     combined_fp = {
         "multi_session": True,
         "chunk_duration_s": int(chunk_duration_s),
-        "include_mic_narration": bool(include_mic_narration),
         "sessions": [_session_fingerprint(s) for s in resolved_sessions],
     }
     prev_manifest = _load_json(work_dir / "chunks_manifest.json")
-    same_batch = isinstance(prev_manifest, dict) and prev_manifest.get("session_fingerprint") == combined_fp
+    same_batch = isinstance(prev_manifest, dict) and (
+        _media_fingerprint(prev_manifest.get("session_fingerprint")) == _media_fingerprint(combined_fp)
+    )
     if isinstance(prev_manifest, dict) and not same_batch:
         _emit("Detected changed multi-session batch in work_dir; invalidating stale artifacts.", on_progress)
         for old_mp4 in chunks_dir.glob("*.mp4"):
@@ -1561,9 +1648,11 @@ def prepare_multi_session(
 
     all_chunks: list[dict[str, Any]] = []
     all_skipped: list[dict[str, Any]] = []
+    multi_mux_jobs: list[tuple[Path, str, Sequence[TickRecord], int, Path | None, int, Path, list[Any] | None, dict[str, Any], str]] = []
     session_entries: list[dict[str, Any]] = []
     total_windows = 0
     total_stale = 0
+    total_mic_tx = 0
     games_seen: list[str] = []
 
     for s_idx, sdir in enumerate(resolved_sessions):
@@ -1617,6 +1706,7 @@ def prepare_multi_session(
                 sdir,
                 on_progress=lambda msg: _emit(msg, on_progress),
             )
+            total_mic_tx += len(session_mic_tx)
 
         raw_chunks = split_into_chunks(records, video_hz=video_hz, chunk_duration_s=chunk_duration_s)
         for c_idx, chunk in enumerate(raw_chunks):
@@ -1655,18 +1745,19 @@ def prepare_multi_session(
             mp4_rel = f"chunks/{chunk_id}.mp4"
             mp4_path = work_dir / mp4_rel
             if not (same_batch and mp4_path.exists() and mp4_path.stat().st_size > 0):
-                _emit(f"[{s_idx + 1}/{len(resolved_sessions)}] Muxing {chunk_id}.mp4 ({media_resolution})...", on_progress)
-                mux_chunk_mp4(
-                    ffmpeg_bin=resolved_ffmpeg,
-                    session_dir=sdir,
-                    chunk=chunk,
-                    video_hz=video_hz,
-                    audio_path=audio_path,
-                    audio_sample_rate=audio_sample_rate,
-                    out_mp4=mp4_path,
-                    frame_shape=frame_shape if isinstance(frame_shape, list) else None,
-                    meta=meta,
-                    cancel_event=cancel_event,
+                multi_mux_jobs.append(
+                    (
+                        sdir,
+                        chunk_id,
+                        chunk,
+                        video_hz,
+                        audio_path,
+                        audio_sample_rate,
+                        mp4_path,
+                        frame_shape if isinstance(frame_shape, list) else None,
+                        meta,
+                        media_resolution,
+                    )
                 )
 
             frame_step_s = 1.0 / max(1, video_hz)
@@ -1722,6 +1813,64 @@ def prepare_multi_session(
                     chunk_entry["mic_narration"] = chunk_narr
             all_chunks.append(chunk_entry)
 
+    if multi_mux_jobs:
+        workers = min(len(multi_mux_jobs), max(1, int(mux_workers)))
+        total_mux = len(multi_mux_jobs)
+        if workers == 1:
+            for done_i, job in enumerate(multi_mux_jobs, start=1):
+                _check_cancelled(cancel_event)
+                j_sdir, j_cid, j_chunk, j_vhz, j_aud, j_sr, j_mp4, j_shape, j_meta, j_res = job
+                _emit(f"[{done_i}/{total_mux}] Muxing {j_cid}.mp4 ({j_res})...", on_progress)
+                mux_chunk_mp4(
+                    ffmpeg_bin=resolved_ffmpeg,
+                    session_dir=j_sdir,
+                    chunk=j_chunk,
+                    video_hz=j_vhz,
+                    audio_path=j_aud,
+                    audio_sample_rate=j_sr,
+                    out_mp4=j_mp4,
+                    frame_shape=j_shape,
+                    meta=j_meta,
+                    cancel_event=cancel_event,
+                )
+        else:
+            _emit(
+                f"Muxing {total_mux} multi-session chunk(s) in parallel ({workers} ffmpeg workers, preset={_FFMPEG_PRESET})...",
+                on_progress,
+            )
+            done_count = 0
+
+            def _run_multi_mux(
+                job: tuple[Path, str, Sequence[TickRecord], int, Path | None, int, Path, list[Any] | None, dict[str, Any], str],
+            ) -> tuple[str, str]:
+                _check_cancelled(cancel_event)
+                j_sdir, j_cid, j_chunk, j_vhz, j_aud, j_sr, j_mp4, j_shape, j_meta, j_res = job
+                mux_chunk_mp4(
+                    ffmpeg_bin=resolved_ffmpeg,
+                    session_dir=j_sdir,
+                    chunk=j_chunk,
+                    video_hz=j_vhz,
+                    audio_path=j_aud,
+                    audio_sample_rate=j_sr,
+                    out_mp4=j_mp4,
+                    frame_shape=j_shape,
+                    meta=j_meta,
+                    cancel_event=cancel_event,
+                )
+                return j_cid, j_res
+
+            with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="EchoSightMux") as pool:
+                futures = [pool.submit(_run_multi_mux, job) for job in multi_mux_jobs]
+                try:
+                    for fut in as_completed(futures):
+                        cid, mres = fut.result()
+                        done_count += 1
+                        _emit(f"[{done_count}/{total_mux}] Muxed {cid}.mp4 ({mres})", on_progress)
+                except BaseException:
+                    for fut in futures:
+                        fut.cancel()
+                    raise
+
     primary_game = games_seen[0] if len(games_seen) == 1 else "multi_game"
     manifest = {
         "schema_version": 3,
@@ -1736,6 +1885,8 @@ def prepare_multi_session(
         "video_hz": 5,
         "input_hz": 30,
         "chunk_duration_s": int(chunk_duration_s),
+        "include_mic_narration": bool(include_mic_narration),
+        "mic_transcript_count": total_mic_tx,
         "total_windows": total_windows,
         "total_stale_dxgi": total_stale,
         "chunks": all_chunks,
@@ -1821,8 +1972,9 @@ def build_teacher_system_instruction(
         "   Classify `threat_level` as T0 (safe), T1 (alert/possible threat), T2 (recent threat), "
         "T3 (active combat), T4 (actively taking damage / imminent lethal danger), or T? (ambiguous).\n"
         "   Set `needs_thought: false` for routine steady-state reflex windows (`movement_std` or `none` "
-        "with no decision/transition), and `needs_thought: true` for combat, transitions, UI, building, "
-        "audio cues, hazards, or recovery.\n"
+        "with no decision/transition) and ALWAYS `false` when `threat_level` is `T4` (taking damage forces "
+        "L0 reflex lockout); `thought` may be `\"\"` when `needs_thought: false`. Set `needs_thought: true` "
+        "for non-T4 combat, transitions, UI, building, audio cues, hazards, or recovery.\n"
         "6. Return valid JSON matching the provided schema with exactly one annotation per requested "
         "window_idx, echoing chunk_id verbatim."
         + (
@@ -1955,6 +2107,34 @@ def _enum_name(val: Any) -> str:
     return str(val)
 
 
+def _upload_file_only(
+    client: Any,
+    file_path: Path,
+    mime_type: str,
+    display_name: str,
+    *,
+    on_progress: ProgressCallback | None = None,
+) -> tuple[dict[str, str], str]:
+    """Upload a file via Files API and return `(file_rec, initial_state_name)` immediately."""
+    _emit(f"Uploading {file_path.name} ({file_path.stat().st_size / (1024 * 1024):.1f} MB)...", on_progress)
+    try:
+        from google.genai import types
+
+        upload_cfg: Any = types.UploadFileConfig(display_name=display_name, mime_type=mime_type)
+    except ImportError:
+        upload_cfg = {"display_name": display_name, "mime_type": mime_type}
+
+    uploaded = client.files.upload(file=str(file_path), config=upload_cfg)
+    state_name = _enum_name(getattr(uploaded, "state", None))
+    rec = {
+        "name": str(uploaded.name),
+        "uri": str(uploaded.uri),
+        "mime_type": str(getattr(uploaded, "mime_type", None) or mime_type),
+        "uploaded_utc": _utc_now_iso(),
+    }
+    return rec, state_name
+
+
 def _upload_and_wait_active(
     client: Any,
     file_path: Path,
@@ -1965,31 +2145,27 @@ def _upload_and_wait_active(
     cancel_event: threading.Event | None = None,
 ) -> dict[str, str]:
     """Upload a file via Files API and poll until state is ACTIVE."""
-    _emit(f"Uploading {file_path.name} ({file_path.stat().st_size / (1024 * 1024):.1f} MB)...", on_progress)
-    try:
-        from google.genai import types
+    rec, state_name = _upload_file_only(
+        client,
+        file_path,
+        mime_type=mime_type,
+        display_name=display_name,
+        on_progress=on_progress,
+    )
 
-        upload_cfg: Any = types.UploadFileConfig(display_name=display_name, mime_type=mime_type)
-    except ImportError:
-        upload_cfg = {"display_name": display_name, "mime_type": mime_type}
-
-    uploaded = client.files.upload(file=str(file_path), config=upload_cfg)
-
-    state_name = _enum_name(getattr(uploaded, "state", None))
+    poll_s = 1.0
     while state_name and state_name not in ("ACTIVE", "FAILED"):
-        _sleep_interruptible(5.0, cancel_event)
-        uploaded = client.files.get(name=uploaded.name)
+        _sleep_interruptible(poll_s, cancel_event)
+        poll_s = min(3.0, poll_s + 0.5)
+        uploaded = client.files.get(name=rec["name"])
         state_name = _enum_name(getattr(uploaded, "state", None))
+        if getattr(uploaded, "uri", None):
+            rec["uri"] = str(uploaded.uri)
 
     if state_name == "FAILED":
-        raise RuntimeError(f"Uploaded file {file_path.name} entered FAILED state ({uploaded.name}).")
+        raise RuntimeError(f"Uploaded file {file_path.name} entered FAILED state ({rec['name']}).")
 
-    return {
-        "name": str(uploaded.name),
-        "uri": str(uploaded.uri),
-        "mime_type": str(getattr(uploaded, "mime_type", None) or mime_type),
-        "uploaded_utc": _utc_now_iso(),
-    }
+    return rec
 
 
 # ---------------------------------------------------------------------------
@@ -2081,6 +2257,7 @@ def submit_batch(
     allow_cloud: bool = True,
     api_key: str | None = None,
     client: Any | None = None,
+    upload_workers: int = DEFAULT_UPLOAD_WORKERS,
     on_progress: ProgressCallback | None = None,
     cancel_event: threading.Event | None = None,
 ) -> dict[str, Any]:
@@ -2122,7 +2299,11 @@ def submit_batch(
     state_path = work_dir / "batch_state.json"
     state: dict[str, Any] = _load_json(state_path, default={}) or {}
     manifest_fp = manifest.get("session_fingerprint")
-    if manifest_fp and state.get("session_fingerprint") and state.get("session_fingerprint") != manifest_fp:
+    if (
+        manifest_fp
+        and state.get("session_fingerprint")
+        and _media_fingerprint(state.get("session_fingerprint")) != _media_fingerprint(manifest_fp)
+    ):
         state = {}
     if manifest_fp:
         state["session_fingerprint"] = manifest_fp
@@ -2160,8 +2341,7 @@ def submit_batch(
             safe_err = _sanitize_error_text(exc, secret=api_key)
             raise RuntimeError(f"Pre-flight model check failed for {model!r}: {safe_err}") from None
 
-    request_lines: list[str] = []
-    submitted_chunk_ids: list[str] = []
+    to_upload: list[tuple[str, list[int], Path, str]] = []
     for chunk_info in candidates:
         _check_cancelled(cancel_event)
         chunk_id = chunk_info["chunk_id"]
@@ -2177,21 +2357,89 @@ def submit_batch(
             mp4_path = _ensure_contained(work_dir / chunk_info["mp4_rel"], work_dir, label="mp4_rel")
             if not mp4_path.is_file():
                 raise FileNotFoundError(f"Missing chunk MP4: {mp4_path}; re-run 'prepare'.")
-            file_rec = _upload_and_wait_active(
-                api,
-                mp4_path,
-                mime_type="video/mp4",
-                display_name=f"{manifest['game_slug']}_{chunk_id}",
-                on_progress=on_progress,
-                cancel_event=cancel_event,
-            )
-            file_rec["window_bounds"] = chunk_bounds
-            uploaded_files[chunk_id] = file_rec
-            _write_json_atomic(state_path, state)
+            to_upload.append((chunk_id, chunk_bounds, mp4_path, f"{manifest['game_slug']}_{chunk_id}"))
         else:
             reused_name = file_rec.get("name", chunk_id) if file_rec is not None else chunk_id
             _emit(f"Reusing uploaded file for {chunk_id}: {reused_name}", on_progress)
 
+    # Phase A: Upload all uncached MP4s concurrently so Google transcodes them in parallel
+    pending_active: dict[str, tuple[list[int], Path, dict[str, Any]]] = {}
+    state_lock = threading.Lock()
+    if to_upload:
+        workers = min(len(to_upload), max(1, int(upload_workers)))
+        if workers > 1:
+            _emit(f"Uploading {len(to_upload)} chunk(s) in parallel ({workers} workers)...", on_progress)
+
+        def _upload_one(item: tuple[str, list[int], Path, str]) -> tuple[str, list[int], Path, dict[str, Any], str]:
+            _check_cancelled(cancel_event)
+            cid, bounds, mp4_p, disp = item
+            rec, st_name = _upload_file_only(
+                api,
+                mp4_p,
+                mime_type="video/mp4",
+                display_name=disp,
+                on_progress=on_progress,
+            )
+            return cid, bounds, mp4_p, rec, st_name
+
+        def _record_uploaded(cid: str, bounds: list[int], mp4_p: Path, rec: dict[str, Any], st_name: str) -> None:
+            if st_name == "FAILED":
+                raise RuntimeError(f"Uploaded file {mp4_p.name} entered FAILED state ({rec['name']}).")
+            rec["window_bounds"] = bounds
+            with state_lock:
+                if not st_name or st_name == "ACTIVE":
+                    uploaded_files[cid] = rec
+                    _write_json_atomic(state_path, state)
+                else:
+                    pending_active[cid] = (bounds, mp4_p, rec)
+
+        if workers == 1:
+            for item in to_upload:
+                _record_uploaded(*_upload_one(item))
+        else:
+            with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="EchoSightUpload") as pool:
+                futures = [pool.submit(_upload_one, item) for item in to_upload]
+                try:
+                    for fut in as_completed(futures):
+                        _record_uploaded(*fut.result())
+                except BaseException:
+                    for fut in futures:
+                        fut.cancel()
+                    raise
+
+    # Phase B: Batch-poll all PROCESSING files together instead of waiting 5 s per file serially
+    poll_s = 1.0
+    while pending_active:
+        _sleep_interruptible(poll_s, cancel_event)
+        poll_s = min(3.0, poll_s + 0.5)
+        newly_active: list[str] = []
+        for cid, (bounds, mp4_p, rec) in list(pending_active.items()):
+            _check_cancelled(cancel_event)
+            updated = api.files.get(name=rec["name"])
+            st_name = _enum_name(getattr(updated, "state", None))
+            if getattr(updated, "uri", None):
+                rec["uri"] = str(updated.uri)
+            if st_name == "FAILED":
+                raise RuntimeError(f"Uploaded file {mp4_p.name} entered FAILED state ({rec['name']}).")
+            if not st_name or st_name == "ACTIVE":
+                rec["window_bounds"] = bounds
+                uploaded_files[cid] = rec
+                newly_active.append(cid)
+        if newly_active:
+            for cid in newly_active:
+                pending_active.pop(cid, None)
+            _write_json_atomic(state_path, state)
+            if pending_active:
+                _emit(
+                    f"Activated {len(newly_active)} file(s); {len(pending_active)} still processing...",
+                    on_progress,
+                )
+
+    request_lines: list[str] = []
+    submitted_chunk_ids: list[str] = []
+    for chunk_info in candidates:
+        chunk_id = chunk_info["chunk_id"]
+        file_rec = uploaded_files[chunk_id]
         req_obj = build_batch_request_line(
             chunk_info=chunk_info,
             manifest=manifest,
@@ -2341,7 +2589,7 @@ def _downscale_referenced_frames(
 
     out_dir = _ensure_contained(work_dir / out_subdir, work_dir, label="frames_720p")
     out_dir.mkdir(parents=True, exist_ok=True)
-    encode_params = [int(cv2.IMWRITE_JPEG_QUALITY), 90]
+    encode_params = jpeg_encode_params(cv2, 90)
     written = 0
 
     for idx in sorted(set(referenced_indices)):
@@ -2441,6 +2689,189 @@ def _cleanup_remote_files(
     if state.get("batch_input_file_name") in seen:
         state["batch_input_file_name"] = None
     return deleted
+
+
+def validate_distill_work_dir(
+    work_dir: Path,
+    *,
+    raw_data_root: Path | None = None,
+    session_dir: Path | None = None,
+) -> tuple[bool, str]:
+    """Return ``(is_safe, reason)`` ensuring *work_dir* is not inside a raw session or ``frames/`` folder."""
+    resolved = work_dir.resolve()
+    if resolved == resolved.parent:
+        return False, f"Work Directory cannot be a filesystem root:\n{resolved}"
+    if resolved.name.lower() == "frames":
+        return (
+            False,
+            f"Work Directory cannot be a 'frames' folder:\n{resolved}\n\n"
+            "Choose a separate folder under your formatted/distill directory.",
+        )
+    for marker in ("meta.json", "ticks.jsonl"):
+        if (resolved / marker).is_file():
+            return (
+                False,
+                f"Work Directory appears to be a raw session folder (found {marker}):\n{resolved}\n\n"
+                "Choose a separate folder under your formatted/distill directory.",
+            )
+    if session_dir is not None:
+        s_res = session_dir.resolve()
+        if resolved == s_res or resolved.is_relative_to(s_res):
+            return (
+                False,
+                f"Work Directory cannot be inside the raw Session Directory:\n{resolved}\n\n"
+                "Choose a separate folder under your formatted/distill directory.",
+            )
+    if raw_data_root is not None:
+        r_res = raw_data_root.resolve()
+        if resolved == r_res or resolved.is_relative_to(r_res):
+            return (
+                False,
+                f"Work Directory cannot be inside your raw data root ({r_res}):\n{resolved}\n\n"
+                "Choose a separate folder under your formatted/distill directory.",
+            )
+    return True, ""
+
+
+def clear_distill_work_dir(
+    work_dir: Path,
+    *,
+    backup_train_jsonl: bool = True,
+) -> dict[str, Any]:
+    """Remove prepared chunks and batch state from *work_dir* without touching raw sessions.
+
+    Non-empty ``train_gemma4.jsonl`` / ``train_gemma4_local.jsonl`` files are backed up with a
+    timestamped ``.backup_*.jsonl`` suffix when *backup_train_jsonl* is True so paid annotations
+    cannot be wiped accidentally.
+    """
+    resolved = work_dir.resolve()
+    if not resolved.exists() or not resolved.is_dir():
+        return {"removed_files": 0, "freed_mb": 0.0, "backups": []}
+    if resolved == resolved.parent:
+        raise ValueError(f"Refusing to clear filesystem root: {resolved}")
+
+    stamp = dt.datetime.now().strftime("%Y%m%d_%H%M%S")
+    removed_files = 0
+    freed_bytes = 0
+    backups: list[str] = []
+
+    def _remove_file(p: Path) -> None:
+        nonlocal removed_files, freed_bytes
+        if not p.is_file():
+            return
+        try:
+            sz = p.stat().st_size
+            p.unlink()
+            removed_files += 1
+            freed_bytes += sz
+        except OSError:
+            pass
+
+    chunks_dir = resolved / "chunks"
+    if chunks_dir.is_dir():
+        for mp4 in list(chunks_dir.glob("*.mp4")):
+            _remove_file(mp4)
+        try:
+            if not any(chunks_dir.iterdir()):
+                chunks_dir.rmdir()
+        except OSError:
+            pass
+
+    frames_720p = resolved / "frames_720p"
+    if frames_720p.is_dir():
+        for fp in list(frames_720p.rglob("*")):
+            if fp.is_file():
+                try:
+                    freed_bytes += fp.stat().st_size
+                    removed_files += 1
+                except OSError:
+                    pass
+        shutil.rmtree(frames_720p, ignore_errors=True)
+
+    for fname in ("chunks_manifest.json", "batch_requests.jsonl", "batch_state.json", "retry_chunks.txt"):
+        _remove_file(resolved / fname)
+    for out_f in list(resolved.glob("batch_output_*.jsonl")):
+        _remove_file(out_f)
+
+    for train_name in ("train_gemma4.jsonl", "train_gemma4_local.jsonl"):
+        tp = resolved / train_name
+        if not tp.is_file():
+            continue
+        try:
+            sz = tp.stat().st_size
+        except OSError:
+            continue
+        if backup_train_jsonl and sz > 0:
+            stem = train_name[:-6] if train_name.endswith(".jsonl") else train_name
+            bak = resolved / f"{stem}.backup_{stamp}.jsonl"
+            counter = 1
+            while bak.exists():
+                bak = resolved / f"{stem}.backup_{stamp}_{counter}.jsonl"
+                counter += 1
+            _replace_with_retry(tp, bak)
+            backups.append(bak.name)
+        else:
+            _remove_file(tp)
+
+    return {
+        "removed_files": removed_files,
+        "freed_mb": round(freed_bytes / (1024.0 * 1024.0), 2),
+        "backups": backups,
+    }
+
+
+def check_mic_narration_interlock(
+    manifest: dict[str, Any] | None,
+    *,
+    include_mic_enabled: bool,
+) -> tuple[str, str]:
+    """Validate Think-Aloud mic narration toggle vs prepared ``chunks_manifest.json``.
+
+    Returns ``(action, message)`` where *action* is ``"ok"``, ``"block"``, or ``"confirm"``.
+    """
+    if not isinstance(manifest, dict):
+        return "ok", ""
+
+    from echosight.mic_transcribe import has_mic_narration_source
+
+    manifest_has_mic = bool(manifest.get("include_mic_narration", False))
+    tx_count = int(manifest.get("mic_transcript_count", 0) or 0)
+
+    session_dirs: list[Path] = []
+    raw_multi = manifest.get("session_dirs")
+    if isinstance(raw_multi, list):
+        for item in raw_multi:
+            if item:
+                session_dirs.append(Path(str(item)))
+    raw_single = manifest.get("session_dir")
+    if raw_single:
+        p = Path(str(raw_single))
+        if p not in session_dirs:
+            session_dirs.append(p)
+
+    source_has_mic = any(s.is_dir() and has_mic_narration_source(s) for s in session_dirs)
+
+    if include_mic_enabled and not manifest_has_mic:
+        return (
+            "block",
+            "Think-Aloud narration is enabled, but these chunks were prepared WITHOUT transcripts.\n\n"
+            "Click 'Clear Chunks' and re-run '1. Prepare Chunks' (or turn the Think-Aloud switch OFF "
+            "to submit without narration).",
+        )
+    if include_mic_enabled and manifest_has_mic and tx_count == 0 and source_has_mic:
+        return (
+            "confirm",
+            "This session has recorded Think-Aloud PTT audio, but chunks_manifest.json has 0 transcripts "
+            "(local ASR may be unavailable or returned no text).\n\n"
+            "Submit WITHOUT narration hints anyway?",
+        )
+    if not include_mic_enabled and source_has_mic:
+        return (
+            "confirm",
+            "This session has recorded Think-Aloud PTT audio, but the Think-Aloud switch is currently OFF.\n\n"
+            "Submit WITHOUT narration hints anyway?",
+        )
+    return "ok", ""
 
 
 def collect_batch(
@@ -2809,7 +3240,7 @@ def collect_batch(
                         "event_category": event_category,
                         "threat_level": ann.threat_level.strip().upper(),
                         "audio_cue": bool(ann.audio_cue),
-                        "needs_thought": bool(ann.needs_thought),
+                        "needs_thought": bool(ann.needs_thought) and ann.threat_level.strip().upper() != "T4",
                         "teacher_model": teacher_model,
                         "game": game,
                         "tag": tag,
@@ -2952,7 +3383,7 @@ def _encode_frame_data_url(jpeg_path: Path, *, max_width: int = TARGET_STUDENT_W
                 if w > max_width:
                     scale = max_width / float(w)
                     resized = cv2.resize(img, (max_width, max(1, int(round(h * scale)))), interpolation=cv2.INTER_AREA)
-                    ok, enc = cv2.imencode(".jpg", resized, [int(cv2.IMWRITE_JPEG_QUALITY), 85])
+                    ok, enc = cv2.imencode(".jpg", resized, jpeg_encode_params(cv2, 85))
                     if ok:
                         raw_bytes = enc.tobytes()
         except Exception:
@@ -3367,7 +3798,11 @@ def distill_local(
     state_path = work_dir / "batch_state.json"
     state: dict[str, Any] = _load_json(state_path, default={}) or {}
     manifest_fp = manifest.get("session_fingerprint")
-    if manifest_fp and state.get("session_fingerprint") and state.get("session_fingerprint") != manifest_fp:
+    if (
+        manifest_fp
+        and state.get("session_fingerprint")
+        and _media_fingerprint(state.get("session_fingerprint")) != _media_fingerprint(manifest_fp)
+    ):
         state = {}
     if manifest_fp:
         state["session_fingerprint"] = manifest_fp
