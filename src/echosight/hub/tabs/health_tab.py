@@ -18,6 +18,7 @@ from echosight.win32_input import (
     CAPTURE_PROBE_LOCK,
     INPUT,
     RawMouseListener,
+    get_display_hdr_state,
     get_display_scaling_percent,
     is_capture_exclusion_supported,
     is_enhance_pointer_precision_enabled,
@@ -98,6 +99,41 @@ class HealthTab(ctk.CTkFrame):
                     "Target: 100% for consistent 1440p capture",
                 )
             )
+
+            # 1b. Windows Display HDR state
+            hdr_info = get_display_hdr_state(monitor_idx=int(self.ctx.settings.monitor_idx))
+            hdr_enabled = hdr_info.get("hdr_enabled")
+            any_hdr = hdr_info.get("any_hdr_enabled")
+            if hdr_enabled is True:
+                results.append(
+                    (
+                        "WARN",
+                        "Windows Display HDR",
+                        "ON on capture display (disable HDR / run SDR)",
+                        "DXGI 8-bit capture washes out HDR frames — run games in SDR during capture & live play",
+                    )
+                )
+            elif hdr_enabled is False:
+                detail_hdr = "OFF (SDR)"
+                if any_hdr:
+                    detail_hdr = "OFF on capture display (HDR active on another monitor)"
+                results.append(
+                    (
+                        "PASS",
+                        "Windows Display HDR",
+                        detail_hdr,
+                        "Continue running games in SDR during capture & live play",
+                    )
+                )
+            else:
+                results.append(
+                    (
+                        "WARN",
+                        "Windows Display HDR",
+                        "Unavailable (could not query DisplayConfig)",
+                        "Ensure Windows HDR is OFF and games run in SDR during capture & live play",
+                    )
+                )
 
             # 2. Enhance pointer precision
             epp = is_enhance_pointer_precision_enabled()

@@ -752,7 +752,13 @@ class RecorderService:
 
             scaling_pct = get_display_scaling_percent()
             epp_enabled = is_enhance_pointer_precision_enabled()
-            os_cal = get_os_calibration_meta()
+            os_cal = get_os_calibration_meta(monitor_idx=cfg.monitor_idx)
+            display_hdr_enabled = os_cal.get("hdr_enabled")
+            if display_hdr_enabled is True:
+                self._on_log(
+                    "[WARN] Windows HDR is ON on the capture display — DXGI 8-bit capture washes out HDR colors. "
+                    "Switch Windows/game to SDR for capture & live play."
+                )
 
             meta = {
                 "echosight_version": __version__,
@@ -768,6 +774,7 @@ class RecorderService:
                 "device_idx": cfg.device_idx,
                 "monitor_idx": cfg.monitor_idx,
                 "display_scaling_pct": scaling_pct,
+                "display_hdr_enabled": display_hdr_enabled,
                 "enhance_pointer_precision": epp_enabled,
                 "os_calibration": os_cal,
                 "audio_device": audio_info.name,

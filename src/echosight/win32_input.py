@@ -1403,8 +1403,290 @@ def get_cursor_state() -> dict[str, int | bool]:
     return {"cursor_x": 0, "cursor_y": 0, "cursor_visible": False}
 
 
-def get_foreground_window_info(pid_to_exe: dict[int, str] | None = None) -> dict[str, str]:
+_QDC_ONLY_ACTIVE_PATHS = 0x00000002
+_DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO = 9
+_DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO_2 = 15
+
+
+class _LUID(ctypes.Structure):
+    _fields_ = [("LowPart", wintypes.DWORD), ("HighPart", wintypes.LONG)]
+
+
+class _DISPLAYCONFIG_RATIONAL(ctypes.Structure):
+    _fields_ = [("Numerator", ctypes.c_uint32), ("Denominator", ctypes.c_uint32)]
+
+
+class _DISPLAYCONFIG_PATH_SOURCE_INFO(ctypes.Structure):
+    _fields_ = [
+        ("adapterId", _LUID),
+        ("id", ctypes.c_uint32),
+        ("modeInfoIdx", ctypes.c_uint32),
+        ("statusFlags", ctypes.c_uint32),
+    ]
+
+
+class _DISPLAYCONFIG_PATH_TARGET_INFO(ctypes.Structure):
+    _fields_ = [
+        ("adapterId", _LUID),
+        ("id", ctypes.c_uint32),
+        ("modeInfoIdx", ctypes.c_uint32),
+        ("outputTechnology", ctypes.c_uint32),
+        ("rotation", ctypes.c_uint32),
+        ("scaling", ctypes.c_uint32),
+        ("refreshRate", _DISPLAYCONFIG_RATIONAL),
+        ("scanLineOrdering", ctypes.c_uint32),
+        ("targetAvailable", wintypes.BOOL),
+        ("statusFlags", ctypes.c_uint32),
+    ]
+
+
+class _DISPLAYCONFIG_PATH_INFO(ctypes.Structure):
+    _fields_ = [
+        ("sourceInfo", _DISPLAYCONFIG_PATH_SOURCE_INFO),
+        ("targetInfo", _DISPLAYCONFIG_PATH_TARGET_INFO),
+        ("flags", ctypes.c_uint32),
+    ]
+
+
+class _DISPLAYCONFIG_MODE_INFO_RAW(ctypes.Structure):
+    _fields_ = [("raw", ctypes.c_byte * 64)]
+
+
+class _DISPLAYCONFIG_DEVICE_INFO_HEADER(ctypes.Structure):
+    _fields_ = [
+        ("type", ctypes.c_uint32),
+        ("size", ctypes.c_uint32),
+        ("adapterId", _LUID),
+        ("id", ctypes.c_uint32),
+    ]
+
+
+class _DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO(ctypes.Structure):
+    _fields_ = [
+        ("header", _DISPLAYCONFIG_DEVICE_INFO_HEADER),
+        ("value", ctypes.c_uint32),
+        ("colorEncoding", ctypes.c_uint32),
+        ("bitsPerColorChannel", ctypes.c_uint32),
+    ]
+
+
+class _DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO_2(ctypes.Structure):
+    _fields_ = [
+        ("header", _DISPLAYCONFIG_DEVICE_INFO_HEADER),
+        ("value", ctypes.c_uint32),
+        ("colorEncoding", ctypes.c_uint32),
+        ("bitsPerColorChannel", ctypes.c_uint32),
+        ("activeColorMode", ctypes.c_uint32),  # 0=SDR, 1=WCG/ACM, 2=HDR
+    ]
+
+
+if hasattr(user32, "GetDisplayConfigBufferSizes"):
+    user32.GetDisplayConfigBufferSizes.argtypes = [
+        ctypes.c_uint32,
+        ctypes.POINTER(ctypes.c_uint32),
+        ctypes.POINTER(ctypes.c_uint32),
+    ]
+    user32.GetDisplayConfigBufferSizes.restype = wintypes.LONG
+
+if hasattr(user32, "QueryDisplayConfig"):
+    user32.QueryDisplayConfig.argtypes = [
+        ctypes.c_uint32,
+        ctypes.POINTER(ctypes.c_uint32),
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_uint32),
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+    ]
+    user32.QueryDisplayConfig.restype = wintypes.LONG
+
+if hasattr(user32, "DisplayConfigGetDeviceInfo"):
+    user32.DisplayConfigGetDeviceInfo.argtypes = [ctypes.c_void_p]
+    user32.DisplayConfigGetDeviceInfo.restype = wintypes.LONG
+
+
+def get_display_hdr_state(monitor_idx: int = 0) -> dict[str, object]:
+    """Query active Windows display HDR state via read-only DisplayConfig user-mode APIs.
+
+    Returns a JSON-serializable dict with `hdr_enabled`, `any_hdr_enabled`, `hdr_supported`,
+    `bits_per_channel`, and per-monitor entries. Returns `hdr_enabled=None` if unavailable.
+    """
+    unknown: dict[str, object] = {
+        "hdr_enabled": None,
+        "any_hdr_enabled": None,
+        "hdr_supported": None,
+        "bits_per_channel": None,
+        "monitor_idx": int(monitor_idx),
+        "monitors": [],
+    }
+    if sys.platform != "win32":
+        return unknown
+    try:
+        n_paths = ctypes.c_uint32(0)
+        n_modes = ctypes.c_uint32(0)
+        rc = user32.GetDisplayConfigBufferSizes(
+            _QDC_ONLY_ACTIVE_PATHS, ctypes.byref(n_paths), ctypes.byref(n_modes)
+        )
+        if rc != 0 or n_paths.value == 0:
+            return unknown
+
+        paths = (_DISPLAYCONFIG_PATH_INFO * n_paths.value)()
+        modes = (_DISPLAYCONFIG_MODE_INFO_RAW * max(1, n_modes.value))()
+        rc = user32.QueryDisplayConfig(
+            _QDC_ONLY_ACTIVE_PATHS,
+            ctypes.byref(n_paths),
+            paths,
+            ctypes.byref(n_modes),
+            modes,
+            None,
+        )
+        if rc != 0 or n_paths.value == 0:
+            return unknown
+
+        monitors: list[dict[str, object]] = []
+        for idx in range(int(n_paths.value)):
+            target = paths[idx].targetInfo
+            # Prefer Win11 24H2+ GET_ADVANCED_COLOR_INFO_2 (distinguishes HDR from WCG/ACM)
+            info2 = _DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO_2()
+            info2.header.type = _DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO_2
+            info2.header.size = ctypes.sizeof(info2)
+            info2.header.adapterId = target.adapterId
+            info2.header.id = target.id
+            if user32.DisplayConfigGetDeviceInfo(ctypes.byref(info2)) == 0:
+                val2 = int(info2.value)
+                mode = int(info2.activeColorMode)
+                monitors.append(
+                    {
+                        "index": idx,
+                        "hdr_enabled": mode == 2,
+                        "hdr_supported": bool(val2 & (1 << 4)) or bool(val2 & 1),
+                        "wide_color_active": mode == 1,
+                        "bits_per_channel": int(info2.bitsPerColorChannel),
+                        "active_color_mode": ("SDR", "WCG", "HDR")[mode] if mode in (0, 1, 2) else str(mode),
+                    }
+                )
+                continue
+
+            # Fallback for Win10 / pre-24H2 Win11
+            info1 = _DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO()
+            info1.header.type = _DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO
+            info1.header.size = ctypes.sizeof(info1)
+            info1.header.adapterId = target.adapterId
+            info1.header.id = target.id
+            if user32.DisplayConfigGetDeviceInfo(ctypes.byref(info1)) == 0:
+                val1 = int(info1.value)
+                hdr_en = bool(val1 & 2) and not bool(val1 & 8)
+                monitors.append(
+                    {
+                        "index": idx,
+                        "hdr_enabled": hdr_en,
+                        "hdr_supported": bool(val1 & 1),
+                        "wide_color_active": bool(val1 & 4),
+                        "bits_per_channel": int(info1.bitsPerColorChannel),
+                        "active_color_mode": "HDR" if hdr_en else "SDR",
+                    }
+                )
+
+        if not monitors:
+            return unknown
+
+        sel_idx = int(monitor_idx) if 0 <= int(monitor_idx) < len(monitors) else 0
+        sel = monitors[sel_idx]
+        return {
+            "hdr_enabled": bool(sel["hdr_enabled"]),
+            "any_hdr_enabled": any(bool(m["hdr_enabled"]) for m in monitors),
+            "hdr_supported": bool(sel["hdr_supported"]),
+            "bits_per_channel": int(sel["bits_per_channel"]),
+            "monitor_idx": sel_idx,
+            "monitors": monitors,
+        }
+    except Exception:
+        return unknown
+
+
+class ForegroundWindowCache:
+    """Thread-safe HWND/PID cache for `get_foreground_window_info()` avoiding per-tick process snapshots.
+
+    Caches `(hwnd, pid) -> exe` for `refresh_ttl_s` seconds (default 10 s for PID-recycle safety)
+    while still reading `GetForegroundWindow`, `GetWindowThreadProcessId`, and `GetWindowTextW`
+    directly (~5 us) so alt-tabs and window title changes are detected immediately.
+    """
+
+    def __init__(
+        self,
+        *,
+        refresh_ttl_s: float = 10.0,
+        process_map_fn: Callable[[], dict[int, str]] | None = None,
+    ) -> None:
+        self.refresh_ttl_s = max(0.5, float(refresh_ttl_s))
+        self._process_map_fn = process_map_fn
+        self._lock = threading.Lock()
+        self._cached_hwnd: int = 0
+        self._cached_pid: int = 0
+        self._cached_exe: str = ""
+        self._cached_ts: float = 0.0
+
+    def invalidate(self) -> None:
+        with self._lock:
+            self._cached_hwnd = 0
+            self._cached_pid = 0
+            self._cached_exe = ""
+            self._cached_ts = 0.0
+
+    def _lookup_exe(self, pid_val: int) -> str:
+        if self._process_map_fn is not None:
+            return self._process_map_fn().get(pid_val, "")
+        from echosight.safety_guard import _list_running_process_map
+
+        return _list_running_process_map().get(pid_val, "")
+
+    def get(self, pid_to_exe: dict[int, str] | None = None) -> dict[str, str]:
+        title = ""
+        exe = ""
+        try:
+            hwnd = user32.GetForegroundWindow()
+            hwnd_int = int(hwnd) if hwnd else 0
+            if hwnd_int:
+                buf = ctypes.create_unicode_buffer(256)
+                length = user32.GetWindowTextW(hwnd, buf, 256)
+                if length > 0:
+                    title = buf.value.strip()
+                pid = wintypes.DWORD(0)
+                user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+                pid_val = int(pid.value)
+                if pid_val > 0:
+                    if pid_to_exe is not None and pid_val in pid_to_exe:
+                        exe = pid_to_exe[pid_val]
+                    else:
+                        now = time.perf_counter()
+                        with self._lock:
+                            if (
+                                hwnd_int == self._cached_hwnd
+                                and pid_val == self._cached_pid
+                                and (now - self._cached_ts) < self.refresh_ttl_s
+                            ):
+                                return {"title": title, "exe": self._cached_exe}
+                        exe = self._lookup_exe(pid_val)
+                        with self._lock:
+                            self._cached_hwnd = hwnd_int
+                            self._cached_pid = pid_val
+                            self._cached_exe = exe
+                            self._cached_ts = now
+        except Exception:
+            pass
+        return {"title": title, "exe": exe}
+
+
+_DEFAULT_FG_WINDOW_CACHE = ForegroundWindowCache()
+
+
+def get_foreground_window_info(
+    pid_to_exe: dict[int, str] | None = None,
+    *,
+    use_cache: bool = True,
+) -> dict[str, str]:
     """Return foreground window title and process exe name using read-only Win32 APIs (zero OpenProcess)."""
+    if use_cache and pid_to_exe is None:
+        return _DEFAULT_FG_WINDOW_CACHE.get()
     title = ""
     exe = ""
     try:
@@ -1429,8 +1711,8 @@ def get_foreground_window_info(pid_to_exe: dict[int, str] | None = None) -> dict
     return {"title": title, "exe": exe}
 
 
-def get_os_calibration_meta() -> dict[str, object]:
-    """Capture OS pointer speed, wheel lines, EPP status, and system DPI for session meta.json."""
+def get_os_calibration_meta(monitor_idx: int = 0) -> dict[str, object]:
+    """Capture OS pointer speed, wheel lines, EPP status, system DPI, and HDR state for session meta.json."""
     mouse_speed = 10
     wheel_lines = 3
     try:
@@ -1455,9 +1737,12 @@ def get_os_calibration_meta() -> dict[str, object]:
         epp = bool(is_enhance_pointer_precision_enabled())
     except Exception:
         pass
+    hdr_state = get_display_hdr_state(monitor_idx=monitor_idx)
     return {
         "mouse_speed": mouse_speed,
         "wheel_scroll_lines": wheel_lines,
         "enhance_pointer_precision": epp,
         "dpi_scale_pct": dpi_pct,
+        "hdr_enabled": hdr_state.get("hdr_enabled"),
+        "display_hdr": hdr_state,
     }

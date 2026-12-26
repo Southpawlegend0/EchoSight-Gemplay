@@ -57,23 +57,26 @@ from echosight.safety_guard import (
     scan_for_protected_activity,
 )
 from echosight.services.telemetry import TelemetryBus, TelemetrySnapshot
-from echosight.swa_runner import EchoSightSWARunner, SWARunnerConfig, prepare_frame_rgb
+from echosight.swa_runner import EchoSightSWARunner, SWARunnerConfig, target_resolution_for_tokens
 from echosight.win32_input import (
     VK_F9,
     VK_F10,
+    ForegroundWindowCache,
     HotkeyWatcher,
     InputInjector,
     get_cursor_state,
-    get_foreground_window_info,
     play_chime,
     release_all_active_injectors,
-    sleep_until,
 )
 
 logger = logging.getLogger(__name__)
 
 _SUBTICKS = 6
 _SUBTICK_PERIOD_S = 1.0 / 30.0
+_LIVE_CAPTURE_FPS = 30
+_LOG_FLUSH_INTERVAL_TICKS = 10
+_SAFETY_SCAN_INTERVAL_S = 1.0
+_PLAYER_IDLE_POLL_S = 0.025
 DEFAULT_BLOCKED_KEYS: frozenset[str] = frozenset(
     {
         "Alt",
@@ -232,7 +235,8 @@ class AgentRunConfig:
     allow_esc: bool = False
     max_delta: int = 120
     max_wheel: int = 3
-    max_tokens: int = 32
+    max_tokens: int = 24
+    capture_fps: int = _LIVE_CAPTURE_FPS
     gameplay_img_tokens: int = 192
     hires_menu_tokens: int = 266
     no_audio: bool = False
@@ -412,6 +416,194 @@ class LiveAudioRing:
             self._pa = None
 
 
+class _ActionChunkPlayer:
+    """Dedicated 30 Hz action chunk worker overlapping SendInput playback with GPU inference.
+
+    Safety invariants:
+      - `cancel_and_release()` acquires `_dispatch_lock`, advances `_generation`, clears any pending
+        chunk, and calls `injector.release_all()` atomically so no stale slice can fire afterward.
+      - Polls F9/F10 hotkeys and target foreground window on every 33 ms slice AND periodically
+        while idle (during ~260 ms inference ticks) so pause, kill, and alt-tab release keys
+        immediately without waiting for GPU completion.
+    """
+
+    def __init__(
+        self,
+        *,
+        injector: Any,
+        hotkeys: Any,
+        hotkey_lock: threading.Lock,
+        stop_requested: threading.Event,
+        is_fg_ok_fn: Callable[[], bool],
+    ) -> None:
+        self._injector = injector
+        self._hotkeys = hotkeys
+        self._hotkey_lock = hotkey_lock
+        self._stop_requested = stop_requested
+        self._is_fg_ok_fn = is_fg_ok_fn
+
+        self._cond = threading.Condition()
+        self._dispatch_lock = threading.Lock()
+        self._generation = 0
+        self._pending_win: ActionWindow | None = None
+        self._armed = False
+        self._stopped = False
+
+        self._pause_event = threading.Event()
+        self._kill_event = threading.Event()
+        self._alt_tab_event = threading.Event()
+        self._worker = threading.Thread(
+            target=self._run, name="EchoSightActionPlayer", daemon=True
+        )
+        self._worker.start()
+
+    @property
+    def kill_triggered(self) -> bool:
+        return self._kill_event.is_set()
+
+    def consume_pause_triggered(self) -> bool:
+        if self._pause_event.is_set():
+            self._pause_event.clear()
+            return True
+        return False
+
+    def consume_alt_tab_triggered(self) -> bool:
+        if self._alt_tab_event.is_set():
+            self._alt_tab_event.clear()
+            return True
+        return False
+
+    def set_armed(self, armed: bool) -> None:
+        with self._cond:
+            self._armed = bool(armed)
+            if not armed:
+                self._generation += 1
+                self._pending_win = None
+            self._cond.notify_all()
+        if not armed:
+            self.cancel_and_release()
+
+    def submit(self, win: ActionWindow) -> None:
+        """Queue/preempt the latest ActionWindow for immediate 30 Hz slice execution."""
+        with self._cond:
+            if self._stopped or not self._armed or self._stop_requested.is_set():
+                return
+            self._generation += 1
+            self._pending_win = win
+            self._cond.notify_all()
+
+    def cancel_and_release(self) -> None:
+        """Immediately abort active/pending chunk and release all held keys atomically."""
+        with self._dispatch_lock:
+            with self._cond:
+                self._generation += 1
+                self._pending_win = None
+                self._cond.notify_all()
+            self._injector.release_all()
+
+    def stop(self, timeout: float = 2.0) -> None:
+        with self._dispatch_lock:
+            with self._cond:
+                self._stopped = True
+                self._armed = False
+                self._generation += 1
+                self._pending_win = None
+                self._cond.notify_all()
+            try:
+                self._injector.release_all()
+            except Exception:
+                pass
+        self._worker.join(timeout=timeout)
+
+    def _poll_safety_controls(self) -> bool:
+        """Poll F9/F10 and target fg window; return False and release keys on any trip."""
+        if self._stop_requested.is_set():
+            self.cancel_and_release()
+            return False
+        with self._hotkey_lock:
+            toggle_edge, kill_down = self._hotkeys.poll()
+        if kill_down:
+            self._kill_event.set()
+            self._stop_requested.set()
+            self.cancel_and_release()
+            return False
+        if toggle_edge:
+            self._pause_event.set()
+            with self._cond:
+                self._armed = False
+            self.cancel_and_release()
+            return False
+        if not self._is_fg_ok_fn():
+            self._alt_tab_event.set()
+            self.cancel_and_release()
+            return False
+        return True
+
+    def _cancellable_wait_until(self, target_mono: float, my_gen: int) -> bool:
+        """Wait until `target_mono`, aborting immediately on generation change or stop."""
+        while True:
+            rem = target_mono - time.perf_counter()
+            if rem <= 0.0:
+                return True
+            if self._stop_requested.is_set():
+                return False
+            if rem > 0.004:
+                with self._cond:
+                    if self._stopped or not self._armed or self._generation != my_gen:
+                        return False
+                    self._cond.wait(timeout=rem - 0.002)
+                    if self._stopped or not self._armed or self._generation != my_gen:
+                        return False
+            else:
+                # Short precision spin (<4 ms) with cancellation check
+                while time.perf_counter() < target_mono:
+                    if self._stopped or not self._armed or self._generation != my_gen or self._stop_requested.is_set():
+                        return False
+                return True
+
+    def _run(self) -> None:
+        while True:
+            with self._cond:
+                while not self._stopped and self._pending_win is None:
+                    wait_s = _PLAYER_IDLE_POLL_S if self._armed else 0.05
+                    self._cond.wait(timeout=wait_s)
+                    if self._stopped:
+                        return
+                    if self._pending_win is None and self._armed:
+                        break
+                if self._stopped:
+                    return
+                win = self._pending_win
+                self._pending_win = None
+                my_gen = self._generation
+                is_armed = self._armed
+
+            if win is None:
+                if is_armed:
+                    self._poll_safety_controls()
+                continue
+
+            dxs = split_delta_across_slices(win.dx, _SUBTICKS)
+            dys = split_delta_across_slices(win.dy, _SUBTICKS)
+            t0 = time.perf_counter()
+            for i in range(_SUBTICKS):
+                if not self._poll_safety_controls():
+                    break
+                with self._dispatch_lock:
+                    if (
+                        self._stopped
+                        or not self._armed
+                        or self._generation != my_gen
+                        or self._stop_requested.is_set()
+                    ):
+                        break
+                    dz_i = win.dz if i == 0 else 0
+                    self._injector.apply_tick(dxs[i], dys[i], dz_i, win.slices[i])
+                if i < _SUBTICKS - 1:
+                    if not self._cancellable_wait_until(t0 + (i + 1) * _SUBTICK_PERIOD_S, my_gen):
+                        break
+
+
 class AgentService:
     """Thread-safe closed-loop GemPlay agent service with TelemetryBus integration."""
 
@@ -442,7 +634,8 @@ class AgentService:
         )
         self._injector_factory = injector_factory or (lambda dry_run: InputInjector(dry_run=dry_run))
         self._hotkey_factory = hotkey_factory or HotkeyWatcher
-        self._fg_window_fn = fg_window_fn or get_foreground_window_info
+        self._fg_cache = ForegroundWindowCache(refresh_ttl_s=10.0)
+        self._fg_window_fn = fg_window_fn or self._fg_cache.get
         self._cursor_fn = cursor_fn or get_cursor_state
         self._safety_scan_fn = safety_scan_fn or scan_for_protected_activity
 
@@ -450,6 +643,7 @@ class AgentService:
         self._running = False
         self._stop_requested = threading.Event()
         self._worker: threading.Thread | None = None
+        self._active_player: _ActionChunkPlayer | None = None
         self._status = AgentStatus()
 
     @property
@@ -496,37 +690,17 @@ class AgentService:
 
     def stop(self) -> None:
         self._stop_requested.set()
+        with self._lock:
+            player = self._active_player
+        if player is not None:
+            try:
+                player.cancel_and_release()
+            except Exception:
+                pass
 
     def join(self, timeout: float | None = 5.0) -> None:
         if self._worker is not None:
             self._worker.join(timeout=timeout)
-
-    def _play_action_chunk(
-        self,
-        injector: Any,
-        win: ActionWindow,
-        hotkeys: Any,
-    ) -> tuple[bool, bool, bool]:
-        """Execute 6 x 33.33 ms slices while checking stop/F9/F10 on every slice.
-
-        Returns `(toggle_pressed, kill_pressed, stopped)`.
-        """
-        dxs = split_delta_across_slices(win.dx, _SUBTICKS)
-        dys = split_delta_across_slices(win.dy, _SUBTICKS)
-        t0 = time.perf_counter()
-        for i in range(_SUBTICKS):
-            if self._stop_requested.is_set():
-                injector.release_all()
-                return False, False, True
-            toggle_edge, kill_down = hotkeys.poll()
-            if kill_down or toggle_edge:
-                injector.release_all()
-                return toggle_edge, kill_down, False
-            dz_i = win.dz if i == 0 else 0
-            injector.apply_tick(dxs[i], dys[i], dz_i, win.slices[i])
-            if i < _SUBTICKS - 1:
-                sleep_until(t0 + (i + 1) * _SUBTICK_PERIOD_S)
-        return False, False, False
 
     def _run(
         self,
@@ -550,15 +724,39 @@ class AgentService:
             kill_vk=cfg.kill_hotkey_vk,
             debounce_s=0.35,
         )
+        hotkey_lock = threading.Lock()
         arbiter = DeterministicArbiter(ArbiterConfig())
-        capturer = self._capturer_factory(cfg.monitor_idx, 5, cfg.device_idx)
+        live_fps = max(1, int(cfg.capture_fps))
+        capturer = self._capturer_factory(cfg.monitor_idx, live_fps, cfg.device_idx)
         audio = self._audio_factory(cfg.audio_device_name)
 
         runner: Any | None = None
         owns_runner = False
         log_fp = None
+        log_writes_since_flush = 0
         error_note: str | None = None
         safety_tripped = False
+        player: _ActionChunkPlayer | None = None
+        safety_stop = threading.Event()
+        safety_hit_event = threading.Event()
+        safety_hits_lock = threading.Lock()
+        safety_hits_box: list[SafetyMatch] = []
+        safety_thread: threading.Thread | None = None
+
+        def _release_now() -> None:
+            if player is not None:
+                player.cancel_and_release()
+            else:
+                injector.release_all()
+
+        def _flush_log() -> None:
+            nonlocal log_writes_since_flush
+            if log_fp is not None and log_writes_since_flush > 0:
+                try:
+                    log_fp.flush()
+                except Exception:
+                    pass
+                log_writes_since_flush = 0
 
         try:
             if cfg.online_safety_guard_enabled:
@@ -635,9 +833,51 @@ class AgentService:
             if not init_res.get("ok"):
                 raise RuntimeError(f"Zone A INIT failed: {init_res.get('error', 'unknown')}")
 
+            if is_live:
+                player = _ActionChunkPlayer(
+                    injector=injector,
+                    hotkeys=hotkeys,
+                    hotkey_lock=hotkey_lock,
+                    stop_requested=self._stop_requested,
+                    is_fg_ok_fn=lambda: is_target_game_fg(
+                        self._fg_window_fn(),
+                        target_window,
+                        game_name,
+                        allow_any_game_window=cfg.allow_any_game_window,
+                    ),
+                )
+                with self._lock:
+                    self._active_player = player
+
+            if cfg.online_safety_guard_enabled:
+                def _safety_monitor() -> None:
+                    while not safety_stop.wait(_SAFETY_SCAN_INTERVAL_S):
+                        if self._stop_requested.is_set():
+                            return
+                        try:
+                            hits = self._safety_scan_fn(
+                                custom_blocklist=cfg.online_safety_custom_blocklist,
+                                ignored_entries=cfg.online_safety_ignored_entries,
+                            )
+                        except Exception:
+                            continue
+                        if hits:
+                            with safety_hits_lock:
+                                safety_hits_box.extend(hits)
+                            safety_hit_event.set()
+                            self._stop_requested.set()
+                            _release_now()
+                            return
+
+                safety_thread = threading.Thread(
+                    target=_safety_monitor, name="EchoSightAgentSafetyGuard", daemon=True
+                )
+                safety_thread.start()
+
             mode_label = "LIVE (SendInput)" if is_live else "DRY-RUN (log only)"
             self._on_log(
-                f"[GEMPLAY] Ready — {game_name} | {mode_label} | max_delta=±{cfg.max_delta} | "
+                f"[GEMPLAY] Ready — {game_name} | {mode_label} | cap={live_fps}fps | "
+                f"max_delta=±{cfg.max_delta} | max_tok={cfg.max_tokens} | "
                 f"zone_a_pos={init_res.get('zone_a_pos')}"
             )
             if is_live:
@@ -655,10 +895,10 @@ class AgentService:
             last_threat: str | None = None
             last_n_past = int(init_res.get("zone_a_pos", 0))
             last_dxgi_ts: float | None = None
-            last_safety_t = start_mono
             last_pause_note = ""
             stats = {"strict": 0, "relaxed": 0, "miss": 0}
-            hotkeys.reset()
+            with hotkey_lock:
+                hotkeys.reset()
 
             if is_live:
                 self._set_status(armed=False, phase="PAUSED", note="Paused — press F9 in-game")
@@ -673,54 +913,64 @@ class AgentService:
             else:
                 self._set_status(armed=True, phase="DRY_RUN", note="Dry-run active")
 
+            def _apply_pause(now_t: float, source: str) -> None:
+                nonlocal armed
+                armed = False
+                if player is not None:
+                    player.set_armed(False)
+                else:
+                    injector.release_all()
+                _flush_log()
+                if cfg.audio_chimes_enabled and is_live:
+                    play_chime("stop")
+                self._on_log(f"[GEMPLAY] F9 pressed{source} — PAUSED & released all keys.")
+                self._set_status(armed=False, phase="PAUSED", note="Paused — F9 arm")
+                self.telemetry.publish(
+                    TelemetrySnapshot(
+                        state="AGENT_LIVE",
+                        health="OK",
+                        health_note="Paused — F9 arm",
+                        game=game_name,
+                        elapsed_s=now_t - start_mono,
+                        windows=tick_idx,
+                    )
+                )
+
             while not self._stop_requested.is_set():
                 now = time.perf_counter()
-                toggle_edge, kill_down = hotkeys.poll()
+                if safety_hit_event.is_set():
+                    break
+                if player is not None and player.kill_triggered:
+                    _release_now()
+                    if cfg.audio_chimes_enabled and is_live:
+                        play_chime("kill")
+                    self._on_log("[GEMPLAY] F10 emergency kill-switch — released all keys & stopped.")
+                    break
+                if player is not None and player.consume_pause_triggered():
+                    _apply_pause(now, " during chunk")
+
+                with hotkey_lock:
+                    toggle_edge, kill_down = hotkeys.poll()
                 if kill_down:
-                    injector.release_all()
+                    _release_now()
                     if cfg.audio_chimes_enabled and is_live:
                         play_chime("kill")
                     self._on_log("[GEMPLAY] F10 emergency kill-switch — released all keys & stopped.")
                     break
 
                 if toggle_edge:
-                    armed = not armed
-                    if not armed:
-                        injector.release_all()
-                        if cfg.audio_chimes_enabled and is_live:
-                            play_chime("stop")
-                        self._on_log("[GEMPLAY] F9 pressed — PAUSED & released all keys.")
-                        self._set_status(armed=False, phase="PAUSED", note="Paused — F9 arm")
-                        self.telemetry.publish(
-                            TelemetrySnapshot(
-                                state="AGENT_LIVE",
-                                health="OK",
-                                health_note="Paused — F9 arm",
-                                game=game_name,
-                                elapsed_s=now - start_mono,
-                                windows=tick_idx,
-                            )
-                        )
+                    if armed:
+                        _apply_pause(now, "")
                     else:
+                        armed = True
+                        if player is not None:
+                            player.set_armed(True)
                         if cfg.audio_chimes_enabled and is_live:
                             play_chime("start")
                         last_pause_note = ""
                         phase = "RUNNING" if is_live else "DRY_RUN"
                         self._on_log(f"[GEMPLAY] F9 pressed — {'ARMED' if is_live else 'RESUMED'}.")
                         self._set_status(armed=True, phase=phase, note="Armed" if is_live else "Dry-run active")
-
-                if cfg.online_safety_guard_enabled and (now - last_safety_t) >= 1.0:
-                    last_safety_t = now
-                    hits = self._safety_scan_fn(
-                        custom_blocklist=cfg.online_safety_custom_blocklist,
-                        ignored_entries=cfg.online_safety_ignored_entries,
-                    )
-                    if hits:
-                        safety_tripped = True
-                        injector.release_all()
-                        msg = "; ".join(m.detail for m in hits[:3])
-                        self._on_log(f"[GEMPLAY] Safety Guard emergency stop: {msg}")
-                        break
 
                 if not armed:
                     time.sleep(0.03)
@@ -733,7 +983,7 @@ class AgentService:
                     game_name,
                     allow_any_game_window=cfg.allow_any_game_window,
                 ):
-                    injector.release_all()
+                    _release_now()
                     note = f"{fg_window.get('exe') or '?'} | {fg_window.get('title') or '?'}"
                     if note != last_pause_note:
                         last_pause_note = note
@@ -764,9 +1014,20 @@ class AgentService:
                 cursor = self._cursor_fn()
                 stereo_i16, mono_f32, meter_l, meter_r, has_aud = audio.snapshot()
 
+                # P1-4: Resize BGR first to predicted model input resolution before
+                # grayscale downsampling, BGR->RGB conversion, and cursor overlay paint.
+                predicted_tok = (
+                    cfg.hires_menu_tokens if bool(cursor["cursor_visible"]) else cfg.gameplay_img_tokens
+                )
+                pred_w, pred_h = target_resolution_for_tokens(predicted_tok)
+                if native_w != pred_w or native_h != pred_h:
+                    small_bgr = cv2.resize(frame_bgr, (pred_w, pred_h), interpolation=cv2.INTER_AREA)
+                else:
+                    small_bgr = frame_bgr
+
                 obs = TickObservation(
                     t_s=now,
-                    frame_gray_small=downsample_gray(frame_bgr),
+                    frame_gray_small=downsample_gray(small_bgr),
                     audio_stereo=stereo_i16,
                     cursor_visible=bool(cursor["cursor_visible"]),
                     cursor_x=int(cursor["cursor_x"]),
@@ -785,17 +1046,26 @@ class AgentService:
                 dec = arbiter.safe_step(obs)
                 header = dec.format_header(think_override="L0")
 
-                frame_rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
+                if is_live and dec.flush_action_chunk:
+                    _release_now()
+
+                img_tok_target = cfg.hires_menu_tokens if dec.allow_inspect_hi_res else cfg.gameplay_img_tokens
+                target_w, target_h = target_resolution_for_tokens(img_tok_target)
+                cur_h, cur_w = small_bgr.shape[:2]
+                if cur_w != target_w or cur_h != target_h:
+                    src_for_resize = small_bgr if (cur_w >= target_w and cur_h >= target_h) else frame_bgr
+                    small_bgr = cv2.resize(src_for_resize, (target_w, target_h), interpolation=cv2.INTER_AREA)
+
+                frame_in = cv2.cvtColor(small_bgr, cv2.COLOR_BGR2RGB)
                 if dec.paint_cursor:
-                    frame_rgb = paint_high_contrast_cursor(
-                        frame_rgb,
+                    frame_in = paint_high_contrast_cursor(
+                        frame_in,
                         int(cursor["cursor_x"]),
                         int(cursor["cursor_y"]),
                         src_width=native_w,
                         src_height=native_h,
                     )
-                img_tok_target = cfg.hires_menu_tokens if dec.allow_inspect_hi_res else cfg.gameplay_img_tokens
-                frame_in = prepare_frame_rgb(frame_rgb, image_max_tokens=img_tok_target)
+                frame_in = np.ascontiguousarray(frame_in, dtype=np.uint8)
 
                 res = runner.tick(
                     [frame_in],
@@ -806,11 +1076,19 @@ class AgentService:
                     reset_first=(dec.kv_action == "RESET_ZONE_B"),
                     stop_str="<|action_end|>",
                 )
-                if self._stop_requested.is_set():
-                    injector.release_all()
+                if safety_hit_event.is_set() or self._stop_requested.is_set():
+                    _release_now()
+                    if player is not None and player.kill_triggered:
+                        if cfg.audio_chimes_enabled and is_live:
+                            play_chime("kill")
+                        self._on_log("[GEMPLAY] F10 emergency kill-switch during tick — stopped.")
                     break
+                if player is not None and player.consume_pause_triggered():
+                    _apply_pause(time.perf_counter(), " during tick")
+                    continue
                 if not res.get("ok"):
-                    injector.release_all()
+                    _release_now()
+                    _flush_log()
                     self._on_log(f"[GEMPLAY] T{tick_idx:04d} runner error: {res}")
                     time.sleep(0.1)
                     continue
@@ -819,6 +1097,7 @@ class AgentService:
                 ttft_ms = float(res.get("ttft_ms", 0.0))
                 e2e_ms = float(res.get("e2e_ms", 0.0))
                 tok_s = float(res.get("tok_s", 0.0))
+                prompt_tok = int(res.get("prompt_tok", 0))
                 last_n_past = int(res.get("n_past", last_n_past))
 
                 parsed_threat, win, parse_mode = parse_and_sanitize_action(
@@ -833,7 +1112,7 @@ class AgentService:
 
                 compact = ""
                 if win is None or dec.flush_action_chunk:
-                    injector.release_all()
+                    _release_now()
                     last_dx, last_dy, last_keys, last_sig = 0, 0, (), ""
                     reason = "FLUSH" if (win is not None and dec.flush_action_chunk) else "MISS"
                     compact = f"{reason}: {raw_text.replace(chr(10), ' ')[:52]}"
@@ -851,19 +1130,17 @@ class AgentService:
                     last_dx, last_dy = win.dx, win.dy
                     last_keys = tuple(dict.fromkeys(k for sl in win.slices for k in sl))
                     last_sig = f"{win.dx},{win.dy};" + "|".join(" ".join(s) for s in win.slices)
-                    if is_live:
-                        toggle_mid, kill_mid, stopped_mid = self._play_action_chunk(injector, win, hotkeys)
-                        if stopped_mid:
-                            break
-                        if kill_mid:
-                            play_chime("kill") if cfg.audio_chimes_enabled else None
-                            self._on_log("[GEMPLAY] F10 emergency kill-switch during chunk — stopped.")
-                            break
-                        if toggle_mid:
-                            armed = False
-                            play_chime("stop") if cfg.audio_chimes_enabled else None
-                            self._on_log("[GEMPLAY] F9 pressed during chunk — PAUSED & released keys.")
-                            self._set_status(armed=False, phase="PAUSED", note="Paused — F9 arm")
+                    if is_live and player is not None:
+                        # Re-verify focus before dispatching in case user alt-tabbed during GPU tick
+                        if not is_target_game_fg(
+                            self._fg_window_fn(),
+                            target_window,
+                            game_name,
+                            allow_any_game_window=cfg.allow_any_game_window,
+                        ):
+                            _release_now()
+                        else:
+                            player.submit(win)
 
                 if log_fp is not None:
                     log_fp.write(
@@ -878,6 +1155,7 @@ class AgentService:
                                 "ttft_ms": ttft_ms,
                                 "e2e_ms": e2e_ms,
                                 "tok_s": tok_s,
+                                "prompt_tok": prompt_tok,
                                 "n_past": last_n_past,
                                 "img_tokens": img_tok_target,
                             },
@@ -885,7 +1163,9 @@ class AgentService:
                         )
                         + "\n"
                     )
-                    log_fp.flush()
+                    log_writes_since_flush += 1
+                    if log_writes_since_flush >= _LOG_FLUSH_INTERVAL_TICKS:
+                        _flush_log()
 
                 tick_idx += 1
                 phase_now = ("RUNNING" if is_live else "DRY_RUN") if armed else "PAUSED"
@@ -924,6 +1204,14 @@ class AgentService:
                     )
                 )
 
+            if safety_hit_event.is_set():
+                safety_tripped = True
+                _release_now()
+                with safety_hits_lock:
+                    hits_copy = list(safety_hits_box)
+                msg = "; ".join(m.detail for m in hits_copy[:3])
+                self._on_log(f"[GEMPLAY] Safety Guard emergency stop: {msg}")
+
             total = sum(stats.values())
             if total > 0:
                 self._on_log(
@@ -934,6 +1222,17 @@ class AgentService:
             error_note = str(exc)[:64] or "GemPlay failed"
             self._on_log(f"[ERROR] GemPlay failed: {exc}")
         finally:
+            safety_stop.set()
+            if safety_thread is not None:
+                safety_thread.join(timeout=1.5)
+            with self._lock:
+                self._active_player = None
+            if player is not None:
+                try:
+                    player.stop(timeout=2.0)
+                except Exception:
+                    pass
+            _flush_log()
             if log_fp is not None:
                 try:
                     log_fp.close()

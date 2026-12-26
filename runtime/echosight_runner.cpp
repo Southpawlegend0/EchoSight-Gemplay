@@ -335,8 +335,17 @@ int main(int argc, char ** argv) {
     }
 
     const char * env_async = std::getenv("ECHOSIGHT_ASYNC_MTP");
-    const bool async_mtp = (env_async != nullptr && std::strcmp(env_async, "1") == 0);
-    const bool mtp_overlap = (spec != nullptr && async_mtp && common_speculative_can_overlap_target(spec));
+    const bool async_mtp_requested = (env_async != nullptr && std::strcmp(env_async, "1") == 0);
+    const bool can_mtp_overlap = (spec != nullptr && common_speculative_can_overlap_target(spec));
+    const bool async_mtp = async_mtp_requested && can_mtp_overlap;
+    const bool mtp_overlap = async_mtp;
+    if (async_mtp_requested && !can_mtp_overlap) {
+        std::fprintf(
+            stderr,
+            "[echosight_runner] ECHOSIGHT_ASYNC_MTP=1 requested but target/draft overlap is unsupported; "
+            "disabling async_mtp to avoid fallback sync overhead\n"
+        );
+    }
 
     const double load_ms = ms_since(t_load0);
     std::printf(
@@ -742,30 +751,38 @@ int main(int argc, char ** argv) {
             const double decode_ms = ms_since(t_dec0);
             const double e2e_ms    = ms_since(t_start);
 
+            llama_tokens post_toks;
             if (!ok) {
                 rollback_kv(saved_n_past);
             } else {
+                post_toks.reserve(1 + thought_close_toks.size() + turn_close_toks.size());
                 // Commit last token ONLY if it is not already in KV
                 if (!gen_toks.empty() && !cur_tok_in_kv && !llama_vocab_is_eog(vocab, cur_tok)) {
-                    eval_tokens(ctx, spec, &cur_tok, 1, n_past, n_batch, false, async_mtp);
+                    post_toks.push_back(cur_tok);
                 }
                 // Close an unclosed thought block if L1/L2 hit max_tokens mid-thought
                 if (!l0_prefill
                     && generated.find("<|channel>thought") != std::string::npos
                     && generated.find("<channel|>") == std::string::npos
                     && !thought_close_toks.empty()) {
-                    eval_tokens(ctx, spec, thought_close_toks.data(), thought_close_toks.size(), n_past, n_batch, false, async_mtp);
+                    post_toks.insert(post_toks.end(), thought_close_toks.begin(), thought_close_toks.end());
                 }
                 // Close model turn so next TICK appends cleanly
                 if (!turn_close_toks.empty()) {
-                    eval_tokens(ctx, spec, turn_close_toks.data(), turn_close_toks.size(), n_past, n_batch, false, async_mtp);
+                    post_toks.insert(post_toks.end(), turn_close_toks.begin(), turn_close_toks.end());
                 }
             }
+
+            const llama_pos reported_n_past = ok
+                ? (n_past + static_cast<llama_pos>(post_toks.size()))
+                : n_past;
 
             const double tok_s = (decode_ms > 0.01 && gen_toks.size() > 1)
                 ? (static_cast<double>(gen_toks.size() - 1) * 1000.0 / decode_ms)
                 : 0.0;
 
+            // Emit and flush JSON reply immediately after decoding so Python can start
+            // executing the 30 Hz action chunk while we commit closing tokens to KV.
             std::printf(
                 "{\"ok\":%s,\"text\":\"%s\",\"ttft_ms\":%.2f,\"decode_ms\":%.2f,\"e2e_ms\":%.2f,"
                 "\"prompt_tok\":%d,\"n_past\":%d,\"comp_tok\":%zu,\"tok_s\":%.1f,\"draft_acc\":%d,\"draft_tot\":%d}\n",
@@ -775,13 +792,20 @@ int main(int argc, char ** argv) {
                 decode_ms,
                 e2e_ms,
                 prompt_tok,
-                n_past,
+                reported_n_past,
                 gen_toks.size(),
                 tok_s,
                 draft_acc_total,
                 draft_tot_total
             );
             std::fflush(stdout);
+
+            if (ok && !post_toks.empty()) {
+                if (!eval_tokens(ctx, spec, post_toks.data(), post_toks.size(), n_past, n_batch, false, async_mtp)) {
+                    std::fprintf(stderr, "[echosight_runner] post-tick KV commit failed; rolling back tick KV\n");
+                    rollback_kv(saved_n_past);
+                }
+            }
             continue;
         }
 
