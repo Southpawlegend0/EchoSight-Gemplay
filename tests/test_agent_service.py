@@ -243,7 +243,7 @@ def test_agent_service_dry_run_reuses_runner_and_logs(tmp_path: Path) -> None:
         audio_chimes_enabled=False,
         swa_config=SWARunnerConfig(),
     )
-    assert cfg.max_tokens == 24
+    assert cfg.max_tokens == 44
     assert cfg.capture_fps == 30
     assert svc.start(cfg, existing_runner=runner, on_stopped=stopped.set)
     assert stopped.wait(timeout=5.0)
@@ -254,7 +254,7 @@ def test_agent_service_dry_run_reuses_runner_and_logs(tmp_path: Path) -> None:
     assert not runner.closed
     assert runner.init_prompts and "<game_name>Palworld</game_name>" in runner.init_prompts[0]
     assert runner.tick_calls == 1
-    assert runner.received_max_tokens == [24]
+    assert runner.received_max_tokens == [44]
     assert runner.received_shapes == [(480, 864, 3)]
     assert injector.calls == []
     assert svc.status().strict == 1

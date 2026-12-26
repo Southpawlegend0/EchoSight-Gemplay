@@ -268,7 +268,7 @@ class EchoSightSWARunner:
         audio_f32: np.ndarray | None,
         user_text: str,
         *,
-        max_tokens: int = 24,
+        max_tokens: int = 44,
         l0_prefill: bool = True,
         reset_first: bool = False,
         stop_str: str = "<|action_end|>",

@@ -235,7 +235,7 @@ class AgentRunConfig:
     allow_esc: bool = False
     max_delta: int = 120
     max_wheel: int = 3
-    max_tokens: int = 24
+    max_tokens: int = 44
     capture_fps: int = _LIVE_CAPTURE_FPS
     gameplay_img_tokens: int = 192
     hires_menu_tokens: int = 266
