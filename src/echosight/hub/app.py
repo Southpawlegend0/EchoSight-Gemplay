@@ -603,7 +603,12 @@ class EchoSightHubApp:
     def _periodic_safety_check(self) -> None:
         if self._closing or not self._safety_monitor_enabled:
             return
-        if self.settings.online_safety_guard_enabled and not self._safety_scan_in_flight:
+        # AgentService runs its own EchoSightAgentSafetyGuard daemon thread; avoid duplicate 1 Hz OS scans
+        if (
+            self.settings.online_safety_guard_enabled
+            and not self._safety_scan_in_flight
+            and not self.agent.is_running
+        ):
             self._safety_scan_in_flight = True
             blocklist = list(self.settings.online_safety_custom_blocklist)
             ignored = list(self.settings.online_safety_ignored_entries)
@@ -815,6 +820,8 @@ class EchoSightHubApp:
     def _poll_ui_queue(self) -> None:
         if self._closing:
             return
+        log_batch: list[str] = []
+        latest_snap: TelemetrySnapshot | None = None
         while True:
             try:
                 kind, payload = self._ui_queue.get_nowait()
@@ -823,20 +830,33 @@ class EchoSightHubApp:
 
             try:
                 if kind == "log":
-                    self._append_log(str(payload))
+                    log_batch.append(str(payload))
                 elif kind == "telemetry":
-                    snap: TelemetrySnapshot = payload  # type: ignore[assignment]
-                    self._apply_telemetry(snap)
+                    latest_snap = payload  # type: ignore[assignment]
                 elif kind == "session_saved":
                     self.recorder_tab.refresh_sessions()
                     self._refresh_disk_info()
                     self._idle_hotkeys.reset()
                 elif kind == "call" and callable(payload):
+                    if log_batch:
+                        self._append_logs(log_batch)
+                        log_batch.clear()
                     payload()
             except tk.TclError:
                 pass
             except Exception as exc:
                 logger.exception("UI queue callback error: %s", exc)
+
+        if log_batch:
+            try:
+                self._append_logs(log_batch)
+            except tk.TclError:
+                pass
+        if latest_snap is not None:
+            try:
+                self._apply_telemetry(latest_snap)
+            except tk.TclError:
+                pass
 
         if not self._closing:
             self.root.after(50, self._poll_ui_queue)
@@ -857,12 +877,12 @@ class EchoSightHubApp:
 
         if snap.state == "AGENT_LIVE":
             self.gemplay_badge.configure(fg_color=t.accent_soft_bg, text_color=t.accent)
+            self.agent_tab.update_telemetry(snap)
         else:
             self.gemplay_badge.configure(fg_color=t.bg_card, text_color=t.text_muted)
-
-        self.recorder_tab.update_telemetry(snap)
-        self.replay_tab.update_telemetry(snap)
-        self.agent_tab.update_telemetry(snap)
+            self.recorder_tab.update_telemetry(snap)
+            self.replay_tab.update_telemetry(snap)
+            self.agent_tab.update_telemetry(snap)
         self.overlay.update_telemetry(snap)
         if snap.state == "IDLE":
             # Prevent F9 that just stopped replay or recording from re-triggering a new recording
@@ -913,9 +933,15 @@ class EchoSightHubApp:
         self._ui_queue.put(("log", msg))
 
     def _append_log(self, msg: str) -> None:
+        self._append_logs([msg])
+
+    def _append_logs(self, msgs: list[str]) -> None:
+        if not msgs:
+            return
         ts = dt.datetime.now().strftime("%H:%M:%S")
+        block = "".join(f"[{ts}] {m}\n" for m in msgs)
         self.log_box.configure(state="normal")
-        self.log_box.insert("end", f"[{ts}] {msg}\n")
+        self.log_box.insert("end", block)
         try:
             line_count = int(self.log_box.index("end-1c").split(".")[0])
             if line_count > _MAX_LOG_LINES:
@@ -923,7 +949,8 @@ class EchoSightHubApp:
                 self.log_box.delete("1.0", f"{excess + 1}.0")
         except Exception:
             pass
-        self.log_box.see("end")
+        if not self._log_collapsed:
+            self.log_box.see("end")
         self.log_box.configure(state="disabled")
 
     def _clear_log(self) -> None:

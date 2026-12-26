@@ -7,6 +7,7 @@ No kernel drivers, no game hooks, strictly standard Win32 user-space APIs.
 from __future__ import annotations
 
 import atexit
+import contextlib
 import ctypes
 import itertools
 import logging
@@ -15,7 +16,7 @@ import sys
 import threading
 import time
 from collections import deque
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from ctypes import wintypes
 
 from echosight.keys import KEY_BY_NAME, KEY_BY_VK, TRACKED_KEYS, KeySpec
@@ -297,6 +298,10 @@ try:
     shcore = ctypes.WinDLL("shcore", use_last_error=True)
 except OSError:
     shcore = None  # type: ignore[assignment]
+try:
+    winmm = ctypes.WinDLL("winmm", use_last_error=True)
+except OSError:
+    winmm = None  # type: ignore[assignment]
 
 HANDLER_ROUTINE = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.DWORD)
 
@@ -440,6 +445,55 @@ if dwmapi is not None and hasattr(dwmapi, "DwmSetWindowAttribute"):
 if shcore is not None and hasattr(shcore, "SetProcessDpiAwareness"):
     shcore.SetProcessDpiAwareness.argtypes = [ctypes.c_int]
     shcore.SetProcessDpiAwareness.restype = ctypes.c_long
+
+if winmm is not None and hasattr(winmm, "timeBeginPeriod"):
+    winmm.timeBeginPeriod.argtypes = [wintypes.UINT]
+    winmm.timeBeginPeriod.restype = wintypes.UINT
+    winmm.timeEndPeriod.argtypes = [wintypes.UINT]
+    winmm.timeEndPeriod.restype = wintypes.UINT
+
+
+_HIGH_RES_TIMER_LOCK = threading.Lock()
+_HIGH_RES_TIMER_REFS: dict[int, int] = {}
+
+
+@contextlib.contextmanager
+def high_res_timer(period_ms: int = 1) -> Iterator[bool]:
+    """Request Windows 1 ms multimedia timer resolution (`timeBeginPeriod`) for low-jitter 30 Hz loops.
+
+    Ref-counted per period so concurrent services share a single `timeBeginPeriod`/`timeEndPeriod` pair.
+    """
+    period = max(1, int(period_ms))
+    if sys.platform != "win32" or winmm is None or not hasattr(winmm, "timeBeginPeriod"):
+        yield False
+        return
+    acquired = False
+    with _HIGH_RES_TIMER_LOCK:
+        count = _HIGH_RES_TIMER_REFS.get(period, 0)
+        if count == 0:
+            try:
+                if int(winmm.timeBeginPeriod(period)) == 0:
+                    _HIGH_RES_TIMER_REFS[period] = 1
+                    acquired = True
+            except Exception:
+                acquired = False
+        else:
+            _HIGH_RES_TIMER_REFS[period] = count + 1
+            acquired = True
+    try:
+        yield acquired
+    finally:
+        if acquired:
+            with _HIGH_RES_TIMER_LOCK:
+                rem = _HIGH_RES_TIMER_REFS.get(period, 0) - 1
+                if rem <= 0:
+                    _HIGH_RES_TIMER_REFS.pop(period, None)
+                    try:
+                        winmm.timeEndPeriod(period)
+                    except Exception:
+                        pass
+                else:
+                    _HIGH_RES_TIMER_REFS[period] = rem
 
 
 # ---------------------------------------------------------------------------

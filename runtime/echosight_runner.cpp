@@ -21,6 +21,10 @@
 #include <memory>
 #include <string>
 #include <vector>
+#ifdef __AVX2__
+#include <immintrin.h>
+#include <intrin.h>
+#endif
 
 using Clock = std::chrono::steady_clock;
 
@@ -93,6 +97,48 @@ static std::string json_escape(const std::string & s) {
 }
 
 static llama_token argmax_logits(const float * logits, int32_t n_vocab) {
+    if (n_vocab <= 0) return 0;
+#ifdef __AVX2__
+    int32_t i = 0;
+    __m256 vmax0 = _mm256_set1_ps(logits[0]);
+    __m256 vmax1 = vmax0;
+    __m256 vmax2 = vmax0;
+    __m256 vmax3 = vmax0;
+    for (; i + 32 <= n_vocab; i += 32) {
+        vmax0 = _mm256_max_ps(vmax0, _mm256_loadu_ps(logits + i));
+        vmax1 = _mm256_max_ps(vmax1, _mm256_loadu_ps(logits + i + 8));
+        vmax2 = _mm256_max_ps(vmax2, _mm256_loadu_ps(logits + i + 16));
+        vmax3 = _mm256_max_ps(vmax3, _mm256_loadu_ps(logits + i + 24));
+    }
+    __m256 vmax = _mm256_max_ps(_mm256_max_ps(vmax0, vmax1), _mm256_max_ps(vmax2, vmax3));
+    for (; i + 8 <= n_vocab; i += 8) {
+        vmax = _mm256_max_ps(vmax, _mm256_loadu_ps(logits + i));
+    }
+    alignas(32) float lanes[8];
+    _mm256_store_ps(lanes, vmax);
+    float max_v = lanes[0];
+    for (int k = 1; k < 8; ++k) {
+        if (lanes[k] > max_v) max_v = lanes[k];
+    }
+    for (; i < n_vocab; ++i) {
+        if (logits[i] > max_v) max_v = logits[i];
+    }
+    // Locate first index achieving max_v using fast AVX2 equality scan
+    const __m256 vtarget = _mm256_set1_ps(max_v);
+    int32_t j = 0;
+    for (; j + 8 <= n_vocab; j += 8) {
+        int mask = _mm256_movemask_ps(_mm256_cmp_ps(_mm256_loadu_ps(logits + j), vtarget, _CMP_EQ_OQ));
+        if (mask != 0) {
+            unsigned long bit_idx = 0;
+            _BitScanForward(&bit_idx, static_cast<unsigned long>(mask));
+            return static_cast<llama_token>(j + static_cast<int32_t>(bit_idx));
+        }
+    }
+    for (; j < n_vocab; ++j) {
+        if (logits[j] == max_v) return static_cast<llama_token>(j);
+    }
+    return 0;
+#else
     int32_t best = 0;
     float best_v = logits[0];
     for (int32_t i = 1; i < n_vocab; ++i) {
@@ -102,6 +148,7 @@ static llama_token argmax_logits(const float * logits, int32_t n_vocab) {
         }
     }
     return static_cast<llama_token>(best);
+#endif
 }
 
 static bool decode_batch_with_spec(
@@ -250,6 +297,7 @@ static bool eval_mtmd_chunks(
 
 int main(int argc, char ** argv) {
     _setmode(_fileno(stdin), _O_BINARY);
+    std::setvbuf(stdin, nullptr, _IOFBF, 2u * 1024u * 1024u);
 
     llama_log_set(log_to_stderr, nullptr);
     mtmd_helper_log_set(log_to_stderr, nullptr);
@@ -412,6 +460,8 @@ int main(int argc, char ** argv) {
 
     int exit_code = 0;
     char cmd[5] = {0};
+    std::vector<uint8_t> rgb_scratch;
+    std::vector<float> pcm_scratch;
     while (read_exact(cmd, 4)) {
         cmd[4] = '\0';
 
@@ -505,9 +555,12 @@ int main(int argc, char ** argv) {
                     io_ok = false;
                     break;
                 }
-                std::vector<uint8_t> rgb(static_cast<size_t>(w) * static_cast<size_t>(h) * 3u);
-                if (!read_exact(rgb.data(), rgb.size())) { io_ok = false; break; }
-                mtmd_bitmap * bmp = mtmd_bitmap_init(w, h, rgb.data());
+                const size_t rgb_bytes = static_cast<size_t>(w) * static_cast<size_t>(h) * 3u;
+                if (rgb_scratch.size() < rgb_bytes) {
+                    rgb_scratch.resize(rgb_bytes);
+                }
+                if (!read_exact(rgb_scratch.data(), rgb_bytes)) { io_ok = false; break; }
+                mtmd_bitmap * bmp = mtmd_bitmap_init(w, h, rgb_scratch.data());
                 if (!bmp) {
                     std::fprintf(stderr, "[echosight_runner] mtmd_bitmap_init returned null\n");
                     io_ok = false;
@@ -527,13 +580,15 @@ int main(int argc, char ** argv) {
                 break;
             }
             if (n_audio_samples > 0) {
-                std::vector<float> pcm(n_audio_samples);
-                if (!read_exact(pcm.data(), pcm.size() * sizeof(float))) {
+                if (pcm_scratch.size() < n_audio_samples) {
+                    pcm_scratch.resize(n_audio_samples);
+                }
+                if (!read_exact(pcm_scratch.data(), static_cast<size_t>(n_audio_samples) * sizeof(float))) {
                     for (auto * b : bitmaps) mtmd_bitmap_free(b);
                     exit_code = 1;
                     break;
                 }
-                mtmd_bitmap * abmp = mtmd_bitmap_init_from_audio(pcm.size(), pcm.data());
+                mtmd_bitmap * abmp = mtmd_bitmap_init_from_audio(n_audio_samples, pcm_scratch.data());
                 if (!abmp) {
                     std::fprintf(stderr, "[echosight_runner] mtmd_bitmap_init_from_audio returned null\n");
                     for (auto * b : bitmaps) mtmd_bitmap_free(b);

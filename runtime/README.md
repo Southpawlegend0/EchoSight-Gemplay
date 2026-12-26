@@ -53,7 +53,7 @@ From the repository root in PowerShell:
 ```powershell
 Copy-Item -Force "runtime\echosight_runner.cpp" "C:\EchoSight\runtime\src\echosight_runner.cpp"
 
-cmd.exe /c '"C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat" && cl.exe /nologo /std:c++17 /O2 /EHsc /MD /DNDEBUG /utf-8 /IC:\EchoSight\runtime\include /IC:\EchoSight\runtime\include\common /IC:\EchoSight\runtime\include\mtmd C:\EchoSight\runtime\src\echosight_runner.cpp /Fo:C:\EchoSight\runtime\src\echosight_runner.obj /Fe:C:\EchoSight\runtime\bin\echosight_runner.exe /link /LIBPATH:C:\EchoSight\runtime\lib llama.lib mtmd.lib llama-common.lib ggml.lib ggml-base.lib'
+cmd.exe /c '"C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat" && cl.exe /nologo /std:c++17 /O2 /arch:AVX2 /EHsc /MD /DNDEBUG /utf-8 /IC:\EchoSight\runtime\include /IC:\EchoSight\runtime\include\common /IC:\EchoSight\runtime\include\mtmd C:\EchoSight\runtime\src\echosight_runner.cpp /Fo:C:\EchoSight\runtime\src\echosight_runner.obj /Fe:C:\EchoSight\runtime\bin\echosight_runner.exe /link /LIBPATH:C:\EchoSight\runtime\lib llama.lib mtmd.lib llama-common.lib ggml.lib ggml-base.lib'
 ```
 
 *(If your `llama.cpp` build only ships DLLs without `.lib` import libraries, generate them from the DLL exports using `dumpbin /exports` + `lib /def:... /machine:x64`.)*

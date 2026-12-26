@@ -1040,6 +1040,12 @@ class _StatefulMonoResampler:
         self.in_sr = max(1, int(in_sr))
         self.out_sr = max(1, int(out_sr))
         self._step = self.in_sr / float(self.out_sr)
+        self._int_decim = (
+            self.in_sr // self.out_sr
+            if (self.in_sr > self.out_sr and self.in_sr % self.out_sr == 0)
+            else 0
+        )
+        self._decim_offset = 0
         self._phase = 0.0
         self._tail = np.zeros(0, dtype=np.float32)
         self._kernel: np.ndarray | None = None
@@ -1075,6 +1081,16 @@ class _StatefulMonoResampler:
             self._fir_state = buf[-(len(self._kernel) - 1) :].copy()
         else:
             filtered = mono_f
+
+        # Fast path for exact integer decimation ratios (e.g. 48 kHz -> 16 kHz = 3:1)
+        if self._int_decim > 1:
+            n_filt = len(filtered)
+            if n_filt <= self._decim_offset:
+                self._decim_offset -= n_filt
+                return np.zeros(0, dtype=np.int16)
+            out_f = filtered[self._decim_offset :: self._int_decim]
+            self._decim_offset = (self._decim_offset + len(out_f) * self._int_decim) - n_filt
+            return np.clip(np.round(out_f), -32768, 32767).astype(np.int16)
 
         combined = np.concatenate([self._tail, filtered]) if self._tail.size > 0 else filtered
         n_in = len(combined)

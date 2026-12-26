@@ -18,6 +18,7 @@ from echosight.win32_input import (
     HotkeyWatcher,
     InputInjector,
     get_foreground_hwnd,
+    high_res_timer,
     play_chime,
     release_all_active_injectors,
     sleep_until,
@@ -166,6 +167,8 @@ class ReplayService:
         )
         hotkeys.reset()
         error_note: str | None = None
+        timer_cm = high_res_timer(1)
+        timer_entered = False
 
         try:
             subticks = load_replay_subticks(session_dir, use_window_deltas=use_window_deltas)
@@ -215,6 +218,8 @@ class ReplayService:
             last_shortfall_log_t = -10.0
             last_stall_log_t = -10.0
 
+            timer_cm.__enter__()
+            timer_entered = True
             for st in subticks:
                 now_mono = time.perf_counter()
                 next_tick, stalled = advance_tick_deadline(
@@ -303,6 +308,11 @@ class ReplayService:
             error_note = str(exc)[:48] or "Replay failed"
             self._on_log(f"[ERROR] Replay failed: {exc}")
         finally:
+            if timer_entered:
+                try:
+                    timer_cm.__exit__(None, None, None)
+                except Exception:
+                    pass
             injector.close()
             with self._lock:
                 self._running = False

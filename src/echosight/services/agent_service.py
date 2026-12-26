@@ -23,7 +23,6 @@ import logging
 import queue
 import threading
 import time
-from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -65,6 +64,7 @@ from echosight.win32_input import (
     HotkeyWatcher,
     InputInjector,
     get_cursor_state,
+    high_res_timer,
     play_chime,
     release_all_active_injectors,
 )
@@ -275,10 +275,18 @@ class AgentStatus:
 class LiveAudioRing:
     """Non-recording rolling WASAPI loopback ring (raw stereo for Arbiter + 16 kHz mono F32 for runner)."""
 
-    def __init__(self, device_name: str, *, out_sr: int = 16000, window_ms: int = 200) -> None:
+    def __init__(
+        self,
+        device_name: str,
+        *,
+        out_sr: int = 16000,
+        window_ms: int = 200,
+        frames_per_buffer: int = 480,
+    ) -> None:
         self.device_name = device_name
         self.out_sr = out_sr
         self.window_ms = max(40, int(window_ms))
+        self.frames_per_buffer = max(128, int(frames_per_buffer))
         self.target_mono_len = int(round(self.out_sr * (self.window_ms / 1000.0)))
         self._pa: Any | None = None
         self._stream: Any | None = None
@@ -286,14 +294,42 @@ class LiveAudioRing:
         self._queue: queue.SimpleQueue[bytes | None] = queue.SimpleQueue()
         self._worker: threading.Thread | None = None
         self._lock = threading.Lock()
-        self._mono_buf: deque[np.ndarray] = deque()
-        self._mono_len = 0
-        self._stereo_buf: deque[np.ndarray] = deque()
-        self._stereo_len = 0
         self._in_sr = 48000
         self._target_stereo_len = int(round(48000 * 0.2))
+        self._mono_ring = np.zeros(self.target_mono_len, dtype=np.float32)
+        self._mono_pos = 0
+        self._stereo_ring = np.zeros((self._target_stereo_len, 2), dtype=np.int16)
+        self._stereo_pos = 0
+        self._zeros_mono = np.zeros(self.target_mono_len, dtype=np.float32)
+        self._zeros_stereo = np.zeros((max(1, self._target_stereo_len), 2), dtype=np.int16)
         self._last_audio_mono = 0.0
         self.active = False
+
+    def _write_ring_1d(self, ring: np.ndarray, pos: int, data: np.ndarray) -> int:
+        n = int(data.shape[0])
+        cap = int(ring.shape[0])
+        if n <= 0 or cap <= 0:
+            return pos
+        if n >= cap:
+            ring[:] = data[-cap:]
+            return 0
+        end = pos + n
+        if end <= cap:
+            ring[pos:end] = data
+            return 0 if end == cap else end
+        first = cap - pos
+        ring[pos:] = data[:first]
+        ring[: n - first] = data[first:]
+        return n - first
+
+    def _read_ring(self, ring: np.ndarray, pos: int) -> np.ndarray:
+        if pos == 0:
+            return ring.copy()
+        out = np.empty_like(ring)
+        tail = ring.shape[0] - pos
+        out[:tail] = ring[pos:]
+        out[tail:] = ring[:pos]
+        return out
 
     def start(self) -> str:
         import pyaudiowpatch as pyaudio
@@ -301,12 +337,19 @@ class LiveAudioRing:
         self._pa = pyaudio.PyAudio()
         info = resolve_loopback_device(self._pa, self.device_name)
         self._in_sr = max(1, int(info.sample_rate))
-        self._target_stereo_len = max(1, int(round(self._in_sr * 0.2)))
+        self._target_stereo_len = max(1, int(round(self._in_sr * (self.window_ms / 1000.0))))
+        with self._lock:
+            self._mono_ring = np.zeros(self.target_mono_len, dtype=np.float32)
+            self._mono_pos = 0
+            self._stereo_ring = np.zeros((self._target_stereo_len, 2), dtype=np.int16)
+            self._stereo_pos = 0
+            self._zeros_stereo = np.zeros((self._target_stereo_len, 2), dtype=np.int16)
         resampler = _StatefulMonoResampler(self._in_sr, self.out_sr)
         frame_bytes = max(1, info.channels * 2)
         self._stop.clear()
 
         def _consumer() -> None:
+            inv_scale = np.float32(1.0 / 32768.0)
             while True:
                 try:
                     raw = self._queue.get(timeout=0.1)
@@ -321,22 +364,15 @@ class LiveAudioRing:
                     continue
                 pcm = np.frombuffer(raw[:usable], dtype=np.int16)
                 stereo = fold_to_stereo_int16(pcm, info.channels)
-                mono = resampler.process(pcm, info.channels)
+                mono_i16 = resampler.process(pcm, info.channels)
+                mono_f32 = mono_i16.astype(np.float32) * inv_scale if mono_i16.size > 0 else None
                 now = time.perf_counter()
                 with self._lock:
                     self._last_audio_mono = now
                     if stereo.size > 0:
-                        self._stereo_buf.append(stereo)
-                        self._stereo_len += stereo.shape[0]
-                        while self._stereo_len > self._target_stereo_len and len(self._stereo_buf) > 1:
-                            dropped = self._stereo_buf.popleft()
-                            self._stereo_len -= dropped.shape[0]
-                    if mono.size > 0:
-                        self._mono_buf.append(mono)
-                        self._mono_len += mono.size
-                        while self._mono_len > self.target_mono_len and len(self._mono_buf) > 1:
-                            dropped = self._mono_buf.popleft()
-                            self._mono_len -= dropped.size
+                        self._stereo_pos = self._write_ring_1d(self._stereo_ring, self._stereo_pos, stereo)
+                    if mono_f32 is not None and mono_f32.size > 0:
+                        self._mono_pos = self._write_ring_1d(self._mono_ring, self._mono_pos, mono_f32)
 
         self._worker = threading.Thread(target=_consumer, name="EchoSightAgentAudio", daemon=True)
         self._worker.start()
@@ -351,7 +387,7 @@ class LiveAudioRing:
             rate=info.sample_rate,
             input=True,
             input_device_index=info.index,
-            frames_per_buffer=1024,
+            frames_per_buffer=self.frames_per_buffer,
             stream_callback=_callback,
         )
         self._stream.start_stream()
@@ -360,35 +396,19 @@ class LiveAudioRing:
 
     def snapshot(self) -> tuple[np.ndarray, np.ndarray, float, float, bool]:
         """Return `(stereo_int16, mono_f32, meter_l, meter_r, has_recent_audio)`."""
-        zeros_mono = np.zeros(self.target_mono_len, dtype=np.float32)
-        zeros_stereo = np.zeros((max(1, self._target_stereo_len), 2), dtype=np.int16)
         if not self.active:
-            return zeros_stereo, zeros_mono, 0.0, 0.0, False
+            return self._zeros_stereo, self._zeros_mono, 0.0, 0.0, False
 
         now = time.perf_counter()
         with self._lock:
             if self._last_audio_mono <= 0.0 or (now - self._last_audio_mono) > 0.35:
-                return zeros_stereo, zeros_mono, 0.0, 0.0, False
-            stereo_parts = list(self._stereo_buf)
-            mono_parts = list(self._mono_buf)
+                return self._zeros_stereo, self._zeros_mono, 0.0, 0.0, False
+            stereo = self._read_ring(self._stereo_ring, self._stereo_pos)
+            mono_f32 = self._read_ring(self._mono_ring, self._mono_pos)
 
-        if stereo_parts:
-            stereo = np.concatenate(stereo_parts, axis=0)[-self._target_stereo_len :]
-            rms_l, rms_r = compute_stereo_rms(stereo)
-            ml = rms_to_meter_level(rms_l)
-            mr = rms_to_meter_level(rms_r)
-        else:
-            stereo = zeros_stereo
-            ml, mr = 0.0, 0.0
-
-        if mono_parts:
-            mono_i16 = np.concatenate(mono_parts)[-self.target_mono_len :]
-            mono_f32 = mono_i16.astype(np.float32) / 32768.0
-            if mono_f32.size < self.target_mono_len:
-                pad = np.zeros(self.target_mono_len - mono_f32.size, dtype=np.float32)
-                mono_f32 = np.concatenate([pad, mono_f32])
-        else:
-            mono_f32 = zeros_mono
+        rms_l, rms_r = compute_stereo_rms(stereo)
+        ml = rms_to_meter_level(rms_l)
+        mr = rms_to_meter_level(rms_r)
         return stereo, mono_f32, ml, mr, True
 
     def stop(self) -> None:
@@ -626,7 +646,10 @@ class AgentService:
         self._runner_factory = runner_factory or EchoSightSWARunner
         self._capturer_factory = capturer_factory or (
             lambda monitor_idx, target_fps, device_idx: ScreenCapturer(
-                monitor_idx=monitor_idx, target_fps=target_fps, device_idx=device_idx
+                monitor_idx=monitor_idx,
+                target_fps=target_fps,
+                device_idx=device_idx,
+                output_color="RGB",
             )
         )
         self._audio_factory = audio_factory or (
@@ -742,6 +765,9 @@ class AgentService:
         safety_hits_lock = threading.Lock()
         safety_hits_box: list[SafetyMatch] = []
         safety_thread: threading.Thread | None = None
+        cap_is_rgb = getattr(capturer, "output_color", "BGR") == "RGB"
+        timer_cm = high_res_timer(1)
+        timer_entered = False
 
         def _release_now() -> None:
             if player is not None:
@@ -792,6 +818,8 @@ class AgentService:
             )
 
             capturer.start()
+            timer_cm.__enter__()
+            timer_entered = True
             if not cfg.no_audio:
                 try:
                     aud_desc = audio.start()
@@ -1014,20 +1042,20 @@ class AgentService:
                 cursor = self._cursor_fn()
                 stereo_i16, mono_f32, meter_l, meter_r, has_aud = audio.snapshot()
 
-                # P1-4: Resize BGR first to predicted model input resolution before
-                # grayscale downsampling, BGR->RGB conversion, and cursor overlay paint.
+                # P1-4: Resize first to predicted model input resolution before
+                # grayscale downsampling, optional BGR->RGB conversion, and cursor paint.
                 predicted_tok = (
                     cfg.hires_menu_tokens if bool(cursor["cursor_visible"]) else cfg.gameplay_img_tokens
                 )
                 pred_w, pred_h = target_resolution_for_tokens(predicted_tok)
                 if native_w != pred_w or native_h != pred_h:
-                    small_bgr = cv2.resize(frame_bgr, (pred_w, pred_h), interpolation=cv2.INTER_AREA)
+                    small_frame = cv2.resize(frame_bgr, (pred_w, pred_h), interpolation=cv2.INTER_AREA)
                 else:
-                    small_bgr = frame_bgr
+                    small_frame = frame_bgr
 
                 obs = TickObservation(
                     t_s=now,
-                    frame_gray_small=downsample_gray(small_bgr),
+                    frame_gray_small=downsample_gray(small_frame, is_rgb=cap_is_rgb),
                     audio_stereo=stereo_i16,
                     cursor_visible=bool(cursor["cursor_visible"]),
                     cursor_x=int(cursor["cursor_x"]),
@@ -1051,12 +1079,12 @@ class AgentService:
 
                 img_tok_target = cfg.hires_menu_tokens if dec.allow_inspect_hi_res else cfg.gameplay_img_tokens
                 target_w, target_h = target_resolution_for_tokens(img_tok_target)
-                cur_h, cur_w = small_bgr.shape[:2]
+                cur_h, cur_w = small_frame.shape[:2]
                 if cur_w != target_w or cur_h != target_h:
-                    src_for_resize = small_bgr if (cur_w >= target_w and cur_h >= target_h) else frame_bgr
-                    small_bgr = cv2.resize(src_for_resize, (target_w, target_h), interpolation=cv2.INTER_AREA)
+                    src_for_resize = small_frame if (cur_w >= target_w and cur_h >= target_h) else frame_bgr
+                    small_frame = cv2.resize(src_for_resize, (target_w, target_h), interpolation=cv2.INTER_AREA)
 
-                frame_in = cv2.cvtColor(small_bgr, cv2.COLOR_BGR2RGB)
+                frame_in = small_frame if cap_is_rgb else cv2.cvtColor(small_frame, cv2.COLOR_BGR2RGB)
                 if dec.paint_cursor:
                     frame_in = paint_high_contrast_cursor(
                         frame_in,
@@ -1222,6 +1250,11 @@ class AgentService:
             error_note = str(exc)[:64] or "GemPlay failed"
             self._on_log(f"[ERROR] GemPlay failed: {exc}")
         finally:
+            if timer_entered:
+                try:
+                    timer_cm.__exit__(None, None, None)
+                except Exception:
+                    pass
             safety_stop.set()
             if safety_thread is not None:
                 safety_thread.join(timeout=1.5)

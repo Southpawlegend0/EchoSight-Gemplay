@@ -10,6 +10,7 @@ uses minimal RAM even for multi-hour captures while producing:
 from __future__ import annotations
 
 import argparse
+import functools
 import hashlib
 import json
 import logging
@@ -40,7 +41,7 @@ from echosight.arbiter import (
     paint_high_contrast_cursor,
 )
 from echosight.capture_audio import fold_to_stereo_int16
-from echosight.config import CaptureConfig, is_non_game_fg_window, sanitize_slug
+from echosight.config import CaptureConfig, is_non_game_fg_window, jpeg_encode_params, sanitize_slug
 from echosight.wav_utils import _SegmentedWavReader, read_wav_int16, read_wav_slice_int16  # noqa: F401
 
 logger = logging.getLogger(__name__)
@@ -76,6 +77,17 @@ def _fir_tap_count(
     return max(63, int(round(63.0 * (src_sample_rate / 48000.0))) | 1)
 
 
+@functools.lru_cache(maxsize=32)
+def _build_lowpass_fir_kernel(src_sample_rate: int, target_sample_rate: int, taps: int) -> np.ndarray:
+    """Cached windowed-sinc Blackman low-pass FIR kernel (0.84 * Nyquist_target)."""
+    fc = 0.42 * (target_sample_rate / float(src_sample_rate))
+    n = np.arange(taps, dtype=np.float64) - (taps - 1) / 2.0
+    kernel = np.sinc(2.0 * fc * n) * np.blackman(taps)
+    kernel /= float(np.sum(kernel))
+    kernel.setflags(write=False)
+    return kernel
+
+
 def _lowpass_fir_antialias(
     signal: np.ndarray,
     src_sample_rate: int,
@@ -99,12 +111,7 @@ def _lowpass_fir_antialias(
         return signal[lc : len(signal) - rc if rc > 0 else len(signal)].astype(np.float32, copy=False)
 
     taps = _fir_tap_count(src_sample_rate, target_sample_rate, num_taps=num_taps)
-    # Cutoff at 0.84 * Nyquist_target (0.42 * target_sample_rate = 6.72 kHz for 16 kHz output)
-    # using a Blackman window in float64 for clean >55 dB stopband attenuation.
-    fc = 0.42 * (target_sample_rate / float(src_sample_rate))
-    n = np.arange(taps, dtype=np.float64) - (taps - 1) / 2.0
-    kernel = np.sinc(2.0 * fc * n) * np.blackman(taps)
-    kernel /= float(np.sum(kernel))
+    kernel = _build_lowpass_fir_kernel(int(src_sample_rate), int(target_sample_rate), int(taps))
     pad = taps // 2
 
     sig64 = signal.astype(np.float64, copy=False)
@@ -580,7 +587,7 @@ def format_session(
             except OSError:
                 pass
 
-    encode_params = [int(cv2.IMWRITE_JPEG_QUALITY), max(1, min(100, int(jpeg_quality)))]
+    encode_params = jpeg_encode_params(cv2, jpeg_quality)
     records: list[dict] = []
     skipped_rows = 0
     skipped_stale = 0
@@ -1001,7 +1008,7 @@ def format_stateful_session(
     out_frames_dir.mkdir(parents=True, exist_ok=True)
     out_audio_dir.mkdir(parents=True, exist_ok=True)
 
-    encode_params = [int(cv2.IMWRITE_JPEG_QUALITY), max(1, min(100, int(jpeg_quality)))]
+    encode_params = jpeg_encode_params(cv2, jpeg_quality)
     arb = DeterministicArbiter(ArbiterConfig())
     rng = random.Random(f"{seed}:{session_id}")  # noqa: S311
     audio_reader = _SegmentedWavReader(session_dir, meta)

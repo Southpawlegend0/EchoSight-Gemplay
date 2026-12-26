@@ -29,6 +29,7 @@ from echosight.win32_input import (
     get_display_scaling_percent,
     get_foreground_window_info,
     get_os_calibration_meta,
+    high_res_timer,
     is_enhance_pointer_precision_enabled,
     play_chime,
     poll_active_keys,
@@ -843,7 +844,7 @@ class RecorderService:
             cached_pid_map: dict[int, str] = {}
             cached_free_gb: float | None = None
             last_disk_check_mono = 0.0
-            with ticks_path.open("w", encoding="utf-8") as ticks_fp:
+            with high_res_timer(1), ticks_path.open("w", encoding="utf-8") as ticks_fp:
                 ticks_created = True
                 while not self._stop_requested.is_set() and not (
                     safety_tripped is not None and safety_tripped.is_set()

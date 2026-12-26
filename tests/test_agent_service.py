@@ -575,3 +575,33 @@ def test_agent_service_background_safety_guard_stops_and_releases(monkeypatch) -
     assert scan_count["n"] >= 2
     assert injector.released >= 1
     assert injector.closed
+
+
+def test_high_res_timer_audio_ring_and_int_decim_resampler() -> None:
+    from echosight.capture_audio import _StatefulMonoResampler
+    from echosight.services.agent_service import LiveAudioRing
+    from echosight.win32_input import high_res_timer
+
+    # Nested ref-counted Windows 1 ms timer enters & exits cleanly
+    with high_res_timer(1) as ok1:
+        with high_res_timer(1) as ok2:
+            assert isinstance(ok1, bool) and isinstance(ok2, bool)
+
+    # Exact 3:1 integer decimation path (48 kHz -> 16 kHz) produces exact length across callbacks
+    resamp = _StatefulMonoResampler(48000, 16000)
+    assert resamp._int_decim == 3
+    total_out = 0
+    for _ in range(10):
+        chunk = np.zeros(480 * 2, dtype=np.int16)  # 480 stereo frames = 10 ms @ 48 kHz
+        out = resamp.process(chunk, in_channels=2)
+        total_out += int(out.size)
+    assert total_out == 1600  # 100 ms @ 16 kHz
+
+    # Pre-allocated LiveAudioRing circular wrap-around preserves exact chronological order
+    ring = LiveAudioRing("default", out_sr=16000, window_ms=200)
+    assert ring.frames_per_buffer == 480
+    buf = np.zeros(8, dtype=np.float32)
+    pos = 0
+    pos = ring._write_ring_1d(buf, pos, np.array([1, 2, 3, 4, 5], dtype=np.float32))
+    pos = ring._write_ring_1d(buf, pos, np.array([6, 7, 8, 9, 10], dtype=np.float32))
+    assert np.array_equal(ring._read_ring(buf, pos), np.array([3, 4, 5, 6, 7, 8, 9, 10], dtype=np.float32))

@@ -273,9 +273,9 @@ class EchoSightSWARunner:
         reset_first: bool = False,
         stop_str: str = "<|action_end|>",
     ) -> dict[str, Any]:
-        # Validate all images and prepare contiguous buffers BEFORE writing to stdin
+        # Validate all images and prepare zero-copy contiguous views BEFORE writing to stdin
         # so ValueError never desynchronizes the binary IPC stream.
-        prepared_images: list[tuple[int, int, bytes]] = []
+        prepared_images: list[tuple[int, int, memoryview]] = []
         for img in images_rgb:
             arr = np.asarray(img)
             if arr.ndim != 3 or arr.shape[2] != 3:
@@ -284,27 +284,46 @@ class EchoSightSWARunner:
             h, w, _ = c_img.shape
             if w <= 0 or h <= 0:
                 raise ValueError(f"Expected non-empty HxWx3 RGB array, got {arr.shape}")
-            prepared_images.append((w, h, c_img.tobytes()))
+            prepared_images.append((w, h, memoryview(c_img).cast("B")))
 
-        c_aud: np.ndarray | None = None
+        c_aud_view: memoryview | None = None
+        c_aud_size = 0
         if audio_f32 is not None and audio_f32.size > 0:
             c_aud = np.ascontiguousarray(audio_f32.reshape(-1), dtype=np.float32)
+            c_aud_size = int(c_aud.size)
+            c_aud_view = memoryview(c_aud).cast("B")
+
+        user_bytes = user_text.encode("utf-8")
+        stop_bytes = stop_str.encode("utf-8")
+        tail_buf = bytearray()
+        tail_buf.extend(struct.pack("<I", len(user_bytes)))
+        if user_bytes:
+            tail_buf.extend(user_bytes)
+        tail_buf.extend(struct.pack("<I", len(stop_bytes)))
+        if stop_bytes:
+            tail_buf.extend(stop_bytes)
 
         with self._lock:
             stdin = self._stdin()
             flags = (1 if l0_prefill else 0) | (2 if reset_first else 0)
-            stdin.write(b"TICK")
-            stdin.write(struct.pack("<III", flags, int(max_tokens), len(prepared_images)))
-            for w, h, raw_bytes in prepared_images:
-                stdin.write(struct.pack("<II", w, h))
-                stdin.write(raw_bytes)
-            if c_aud is not None:
-                stdin.write(struct.pack("<I", c_aud.size))
-                stdin.write(c_aud.tobytes())
+            hdr = bytearray(b"TICK")
+            hdr.extend(struct.pack("<III", flags, int(max_tokens), len(prepared_images)))
+            if prepared_images:
+                w0, h0, view0 = prepared_images[0]
+                hdr.extend(struct.pack("<II", w0, h0))
+                stdin.write(hdr)
+                stdin.write(view0)
+                for w, h, view in prepared_images[1:]:
+                    stdin.write(struct.pack("<II", w, h))
+                    stdin.write(view)
             else:
-                stdin.write(struct.pack("<I", 0))
-            self._send_str(user_text)
-            self._send_str(stop_str)
+                stdin.write(hdr)
+            if c_aud_view is not None:
+                stdin.write(struct.pack("<I", c_aud_size))
+                stdin.write(c_aud_view)
+                stdin.write(tail_buf)
+            else:
+                stdin.write(struct.pack("<I", 0) + tail_buf)
             stdin.flush()
             return self._read_json()
 

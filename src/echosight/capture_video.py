@@ -12,6 +12,8 @@ from typing import Any
 import cv2
 import numpy as np
 
+from echosight.config import jpeg_encode_params
+
 logger = logging.getLogger(__name__)
 
 _MAX_STORED_ERRORS = 50
@@ -103,7 +105,7 @@ class AsyncFrameWriter:
             self._thread = None
 
     def _worker(self) -> None:
-        encode_params = [int(cv2.IMWRITE_JPEG_QUALITY), self.jpeg_quality]
+        encode_params = jpeg_encode_params(cv2, self.jpeg_quality)
         while True:
             try:
                 item = self._queue.get(timeout=0.1)
@@ -143,10 +145,17 @@ class ScreenCapturer:
     never blocks waiting for DXGI vertical sync or frame updates.
     """
 
-    def __init__(self, monitor_idx: int = 0, target_fps: int = 5, device_idx: int = 0) -> None:
+    def __init__(
+        self,
+        monitor_idx: int = 0,
+        target_fps: int = 5,
+        device_idx: int = 0,
+        output_color: str = "BGR",
+    ) -> None:
         self.device_idx = max(0, int(device_idx))
         self.monitor_idx = monitor_idx
         self.target_fps = target_fps
+        self.output_color = output_color if output_color in ("BGR", "RGB") else "BGR"
         self._camera: Any | None = None
         self._cam_lock = threading.Lock()
         self._running = False
@@ -204,7 +213,7 @@ class ScreenCapturer:
             self._camera = dxcam.create(
                 device_idx=self.device_idx,
                 output_idx=self.monitor_idx,
-                output_color="BGR",
+                output_color=self.output_color,
             )
             if self._camera is None:
                 raise RuntimeError(
@@ -317,7 +326,7 @@ class ScreenCapturer:
             new_cam = dxcam.create(
                 device_idx=self.device_idx,
                 output_idx=self.monitor_idx,
-                output_color="BGR",
+                output_color=self.output_color,
             )
             if new_cam is None:
                 return False

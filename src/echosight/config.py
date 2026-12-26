@@ -16,6 +16,7 @@ import time
 from ctypes import wintypes
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
+from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
 logger = logging.getLogger(__name__)
@@ -841,6 +842,21 @@ _SENSITIVE_WINDOW_TITLE_TOKENS = (
     "inbox -",
     "bank of",
 )
+
+
+def jpeg_encode_params(cv2_mod: Any, quality: int = 90) -> list[int]:
+    """Return OpenCV JPEG encode flags using 4:4:4 chroma (no subsampling) when supported."""
+    params = [int(cv2_mod.IMWRITE_JPEG_QUALITY), max(1, min(100, int(quality)))]
+    if hasattr(cv2_mod, "IMWRITE_JPEG_SAMPLING_FACTOR") and hasattr(
+        cv2_mod, "IMWRITE_JPEG_SAMPLING_FACTOR_444"
+    ):
+        params.extend(
+            [
+                int(cv2_mod.IMWRITE_JPEG_SAMPLING_FACTOR),
+                int(cv2_mod.IMWRITE_JPEG_SAMPLING_FACTOR_444),
+            ]
+        )
+    return params
 
 
 def is_non_game_fg_window(fg_window: object, expected_game: str = "") -> bool:

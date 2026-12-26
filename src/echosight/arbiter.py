@@ -177,10 +177,17 @@ class ArbiterDecision:
         )
 
 
-def downsample_gray(frame: np.ndarray, width: int = 160, height: int = 90) -> np.ndarray:
+def downsample_gray(
+    frame: np.ndarray,
+    width: int = 160,
+    height: int = 90,
+    *,
+    is_rgb: bool = False,
+) -> np.ndarray:
     """Fast CPU downsample to 160x90 uint8 grayscale for <0.5 ms optical-flow / MAD checks."""
     if frame.ndim == 3:
-        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        code = cv2.COLOR_RGB2GRAY if is_rgb else cv2.COLOR_BGR2GRAY
+        gray = cv2.cvtColor(frame, code)
     else:
         gray = frame
     if gray.shape[1] != width or gray.shape[0] != height:
@@ -268,10 +275,9 @@ def compute_spatial_audio_tag(
 
     arr = np.asarray(audio_stereo)
     if arr.dtype == np.int16:
-        f = arr.astype(np.float32) / 32768.0
+        f = arr.astype(np.float32) * (1.0 / 32768.0)
     else:
-        f = arr.astype(np.float32)
-    f = np.nan_to_num(f, nan=0.0, posinf=0.0, neginf=0.0)
+        f = np.nan_to_num(arr.astype(np.float32), nan=0.0, posinf=0.0, neginf=0.0)
 
     if f.ndim == 1:
         rms_l = rms_r = float(np.sqrt(np.mean(f * f)))
@@ -498,11 +504,11 @@ class DeterministicArbiter:
         is_black_or_flat = False
         if obs.frame_gray_small is not None and obs.frame_gray_small.size > 0:
             cur_gray = obs.frame_gray_small
-            mean_val = float(cur_gray.mean())
-            std_val = float(cur_gray.std())
+            mean_arr, std_arr = cv2.meanStdDev(cur_gray)
+            mean_val = float(mean_arr[0, 0])
+            std_val = float(std_arr[0, 0])
             if self._prev_gray is not None and self._prev_gray.shape == cur_gray.shape:
-                diff = np.abs(cur_gray.astype(np.int16) - self._prev_gray.astype(np.int16))
-                frame_mad = float(diff.mean())
+                frame_mad = float(cv2.absdiff(cur_gray, self._prev_gray).mean())
             else:
                 frame_mad = 10.0  # first frame assumed non-stalled
             self._prev_gray = cur_gray
