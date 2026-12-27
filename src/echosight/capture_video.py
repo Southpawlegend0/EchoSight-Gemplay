@@ -12,7 +12,7 @@ from typing import Any
 import cv2
 import numpy as np
 
-from echosight.config import jpeg_encode_params
+from echosight.config import jpeg_chroma_mode, jpeg_encode_params
 
 logger = logging.getLogger(__name__)
 
@@ -29,6 +29,7 @@ class AsyncFrameWriter:
         target_size: tuple[int, int] | None = None,
     ) -> None:
         self.jpeg_quality = max(1, min(100, int(jpeg_quality)))
+        self.jpeg_chroma = jpeg_chroma_mode(cv2)
         self.target_size = target_size
         self._queue: queue.Queue[tuple[Path, np.ndarray] | None] = queue.Queue(
             maxsize=max(1, int(max_queue_size))

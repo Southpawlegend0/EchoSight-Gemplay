@@ -464,3 +464,41 @@ def test_media_fingerprint_ignores_mic_narration_toggle() -> None:
     }
     assert _media_fingerprint(fp_off) == _media_fingerprint(fp_on) == _media_fingerprint(fp_none)
     assert _media_fingerprint(fp_off) != _media_fingerprint(fp_changed)
+
+
+def test_mic_ptt_auto_caps_stuck_utterance(tmp_path: Path) -> None:
+    from echosight.capture_audio import MicThinkAloudRecorder
+
+    wav_path = tmp_path / "mic_cap.wav"
+    sr = 16000
+    rec = MicThinkAloudRecorder(
+        wav_path,
+        target_sample_rate=sr,
+        preroll_ms=0,
+        postroll_ms=100,
+        max_ptt_duration_s=1.0,
+    )
+    rec.open_offline(session_start_mono=10.0)
+    block = np.full(1600, 1000, dtype=np.int16)  # 0.1 s per block
+    rec.set_ptt_active(True, event_mono=10.2, window_idx=1, frame_t=0.1)
+    assert rec.is_ptt_active
+
+    # Advance timeline to 11.5 s (1.3 s held > 1.0 s cap)
+    for i in range(1, 16):
+        rec.process_mono_block(block, block_end_mono=10.2 + i * 0.1)
+
+    assert not rec.is_ptt_active
+    assert rec.consume_auto_capped_count() == 1
+    assert rec.consume_auto_capped_count() == 0
+
+    # Late physical mouse-up is a harmless no-op; subsequent press starts utterance #2 cleanly
+    rec.set_ptt_active(False, event_mono=15.0, window_idx=25, frame_t=4.9)
+    rec.set_ptt_active(True, event_mono=15.5, window_idx=27, frame_t=5.4)
+    rec.set_ptt_active(False, event_mono=16.0, window_idx=30, frame_t=5.9)
+    rec.flush_and_close_offline(stop_mono=16.5)
+
+    events = rec.get_utterance_events()
+    assert len(events) == 2
+    assert events[0]["auto_capped"] is True
+    assert abs(events[0]["ptt_up_t"] - 1.2) <= 0.11
+    assert "auto_capped" not in events[1]

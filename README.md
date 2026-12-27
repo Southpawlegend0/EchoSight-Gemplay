@@ -6,7 +6,7 @@
 
   <p>
     <a href="https://github.com/Southpawlegend0/EchoSight-Gemplay/actions/workflows/ci.yml"><img src="https://github.com/Southpawlegend0/EchoSight-Gemplay/actions/workflows/ci.yml/badge.svg" alt="Windows CI" /></a>
-    <img src="https://img.shields.io/badge/Version-0.6.1-0ea5e9" alt="Version 0.6.1" />
+    <img src="https://img.shields.io/badge/Version-0.6.4-0ea5e9" alt="Version 0.6.4" />
     <img src="https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011-0078D6?logo=windows" alt="Windows 10 / 11" />
     <img src="https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white" alt="Python 3.11+" />
     <img src="https://img.shields.io/badge/Target-Gemma%204%2012B%20Unified-1fd4f4" alt="Gemma 4 12B Unified" />
@@ -129,8 +129,8 @@ Assistant: <|channel>thought
 * **Milestones:**
   * [x] **Harness &amp; Hub (`EchoSight // GemPlay`):** Modular desktop Control Hub, Guided Setup Wizard, selectable WASAPI audio + stereo fold-down, variable capture resolution (up to native 1440p), click-through `WDA_EXCLUDEFROMCAPTURE` HUD, DPAPI key encryption, CI lint &amp; unit tests.
   * [x] **Milestone 2 (Live Verified on *Palworld*):** Passive 5 Hz / 30 Hz recorder, 1:1 `SendInput` replay verification, and streaming `format_dataset.py` Control-baseline pipeline.
-  * [x] **v0.6.1+ Stateful Architecture, Live Latency Optimization &amp; SWA Runner (`RF-001`–`RF-008`):** Verified thin C++ SWA runner ([runtime/echosight_runner.cpp](runtime/echosight_runner.cpp)) with pre-commit replies, AVX2 SIMD `argmax_logits`, overlap-gated `ECHOSIGHT_ASYNC_MTP`, zero-copy `memoryview` IPC, overlapped 30 Hz background GemPlay execution, 30 fps direct-RGB live capture, Windows 1 ms timer pacing, HDR Health/meta.json diagnostics, parallel Distill chunk muxing &amp; pipelined cloud uploads, Colab stateful BF16 LoRA notebook ([notebooks/train_gemma4_stateful_lora.ipynb](notebooks/train_gemma4_stateful_lora.ipynb)), and **144 passing tests**.
-  * [ ] **Milestone 3 (In Progress):** Passively accumulate the 15–30 hour multi-game pilot corpus (11+ hrs raw recorded across *Palworld*, *Cyberpunk 2077*, *Dying Light: The Beast*, and *Schedule I*).
+  * [x] **v0.6.4 Stateful Architecture, Live Latency Optimization &amp; SWA Runner (`RF-001`–`RF-008`):** Verified thin C++ SWA runner ([runtime/echosight_runner.cpp](runtime/echosight_runner.cpp)) with pre-commit replies, AVX2 SIMD `argmax_logits`, overlap-gated `ECHOSIGHT_ASYNC_MTP`, zero-copy `memoryview` IPC, overlapped 30 Hz background GemPlay execution with smooth `>200 ms` overrun decay &amp; MTP telemetry logging, 30 fps direct-RGB live capture, `4:4:4` JPEG chroma capture/filtering, Windows 1 ms timer pacing, HDR Health/meta.json diagnostics, parallel Distill chunk muxing &amp; pipelined cloud uploads, byte-aligned `Zone A` &amp; whole-session holdout Colab BF16 LoRA notebook ([notebooks/train_gemma4_stateful_lora.ipynb](notebooks/train_gemma4_stateful_lora.ipynb)), and **151 passing tests**.
+  * [ ] **Milestone 3 (In Progress):** Passively accumulate the 15–30 hour multi-game pilot corpus (12+ hrs raw recorded across *Palworld*, *Cyberpunk 2077*, *Dying Light: The Beast*, *Schedule I*, and *Portal 2*).
   * [ ] **Milestone 4:** Unsloth BF16 LoRA (`r=64`/`128` via [notebooks/train_gemma4_stateful_lora.ipynb](notebooks/train_gemma4_stateful_lora.ipynb)) or local R9700 LoRA fine-tune &amp; GGUF export for Gemma 4 12B Unified (and optional Gemma 4 E4B reflex student).
   * [ ] **Milestone 5:** Closed-loop `GemPlay` 5 Hz streaming inference + one-key DAgger human-takeover logging *(plus slated CUDA-backed `llama.cpp` SWA runner option for NVIDIA users)*.
   * [ ] **Phase 2 A/B Experiments:** Log-scaled mouse buckets, transition oversampling, foveated dual-crop vision, and 8-px self-HUD telemetry strip.

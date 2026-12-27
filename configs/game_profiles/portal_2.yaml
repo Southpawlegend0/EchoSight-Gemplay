@@ -1,0 +1,8 @@
+slug: portal_2
+game_name: Portal 2
+goal: Solve Aperture Science test chambers using blue and orange portals, physics cubes, lasers, gels, and buttons to reach each chamber exit.
+key_description: |
+  Movement: W/A/S/D move, Space jump, Ctrl/Shift/C crouch or walk.
+  Portals & Tools: LMB fire blue portal, RMB fire orange portal, MMB zoom.
+  Interaction & Menus: E pick up/drop cube or press button/interact, Esc pause.
+notes: Single-player offline only. Keep Mouse5 (X2) unbound in-game when Think-Aloud PTT is enabled. Verify exact Ctrl/Shift/C crouch/walk bind if customized.

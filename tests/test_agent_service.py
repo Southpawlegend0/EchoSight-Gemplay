@@ -52,9 +52,12 @@ class _FakeRunner:
             "ok": True,
             "text": text,
             "ttft_ms": 140.0,
+            "decode_ms": 120.0,
             "e2e_ms": 260.0,
             "tok_s": 170.0,
             "prompt_tok": 216,
+            "draft_acc": 17,
+            "draft_tot": 18,
             "n_past": 300 + self.tick_calls * 220,
         }
 
@@ -263,6 +266,9 @@ def test_agent_service_dry_run_reuses_runner_and_logs(tmp_path: Path) -> None:
     assert rec["parse_mode"] == "strict"
     assert rec["threat"] == "T0"
     assert rec["prompt_tok"] == 216
+    assert rec["decode_ms"] == 120.0
+    assert rec["draft_acc"] == 17
+    assert rec["draft_tot"] == 18
     assert any(s.state == "AGENT_LIVE" for s in snapshots)
     assert snapshots[-1].state == "IDLE"
 
@@ -605,3 +611,43 @@ def test_high_res_timer_audio_ring_and_int_decim_resampler() -> None:
     pos = ring._write_ring_1d(buf, pos, np.array([1, 2, 3, 4, 5], dtype=np.float32))
     pos = ring._write_ring_1d(buf, pos, np.array([6, 7, 8, 9, 10], dtype=np.float32))
     assert np.array_equal(ring._read_ring(buf, pos), np.array([3, 4, 5, 6, 7, 8, 9, 10], dtype=np.float32))
+
+
+def test_action_chunk_player_overrun_smoothing() -> None:
+    """Verify >200 ms inference overrun holds sustained keys, releases k6 taps, and decays mouse deltas."""
+    from echosight.action_format import ActionWindow
+    from echosight.services.agent_service import _ActionChunkPlayer
+
+    hotkeys = _EventHotkeys()
+    injector = _FakeInjector(dry_run=False)
+    stop_ev = threading.Event()
+    player = _ActionChunkPlayer(
+        injector=injector,
+        hotkeys=hotkeys,
+        hotkey_lock=threading.Lock(),
+        stop_requested=stop_ev,
+        is_fg_ok_fn=lambda: True,
+        overrun_smooth_slices=3,
+    )
+    try:
+        player.set_armed(True)
+        # dx=48 -> 8 per slice; W sustained in k5 & k6, E tapped ONLY in k6
+        win = ActionWindow(
+            dx=48,
+            dy=0,
+            dz=0,
+            slices=(("W",), ("W",), ("W",), ("W",), ("W",), ("W", "E")),
+        )
+        player.submit(win)
+        deadline = time.perf_counter() + 2.0
+        while len(injector.calls) < 9 and time.perf_counter() < deadline:
+            time.sleep(0.01)
+        assert len(injector.calls) == 9
+        # First 6 slices: exact 48 px total, slice 5 has ("W", "E")
+        assert sum(c[0] for c in injector.calls[:6]) == 48
+        assert injector.calls[5][3] == ("W", "E")
+        # Overrun slices 6..8: smooth 0.5x decay (4, 2, 1) holding sustained ("W",) only (E released!)
+        assert [c[0] for c in injector.calls[6:9]] == [4, 2, 1]
+        assert all(c[3] == ("W",) for c in injector.calls[6:9])
+    finally:
+        player.stop()

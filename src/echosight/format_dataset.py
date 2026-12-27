@@ -41,14 +41,22 @@ from echosight.arbiter import (
     paint_high_contrast_cursor,
 )
 from echosight.capture_audio import fold_to_stereo_int16
-from echosight.config import CaptureConfig, is_non_game_fg_window, jpeg_encode_params, sanitize_slug
+from echosight.config import (
+    CaptureConfig,
+    detect_jpeg_chroma,
+    is_non_game_fg_window,
+    jpeg_encode_params,
+    normalize_jpeg_chroma,
+    sanitize_slug,
+)
+from echosight.game_profiles import build_stateful_zone_a_prompt, load_game_profile
 from echosight.wav_utils import _SegmentedWavReader, read_wav_int16, read_wav_slice_int16  # noqa: F401
 
 logger = logging.getLogger(__name__)
 
 _TRAILING_NUM_RE = re.compile(r"^(.*?)_(\d+)$")
 _DATE_EXACT_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
-_GEMMA4_THOUGHT_RE = re.compile(r"<\|channel>thought\n(.*?)\n<channel\|>", re.DOTALL)
+_GEMMA4_THOUGHT_RE = re.compile(r"<\|channel>thought\n(?:(.*?)\n)?<channel\|>", re.DOTALL)
 _LEGACY_THOUGHT_RE = re.compile(r"<thought>(.*?)</thought>", re.DOTALL)
 
 
@@ -260,7 +268,7 @@ def _extract_thought_text(assistant_text: str) -> str:
     """Extract inner text from native Gemma 4 (<|channel>thought...<channel|>) or legacy <thought> blocks."""
     match = _GEMMA4_THOUGHT_RE.search(assistant_text)
     if match:
-        return match.group(1).strip()
+        return (match.group(1) or "").strip()
     match = _LEGACY_THOUGHT_RE.search(assistant_text)
     return match.group(1).strip() if match else ""
 
@@ -825,6 +833,57 @@ def _commit_staged_sessions(staging_root: Path, out_dir: Path) -> None:
         shutil.move(str(staged_dir), str(target_dir))
 
 
+def _detect_session_jpeg_chroma(session_dir: Path) -> str | None:
+    """Return normalized session raw JPEG chroma ('444' or '420'), using meta.json then SOF fallback."""
+    meta_path = session_dir / "meta.json"
+    if meta_path.is_file():
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            if isinstance(meta, dict):
+                norm = normalize_jpeg_chroma(meta.get("jpeg_chroma"))
+                if norm is not None:
+                    return norm
+        except (OSError, json.JSONDecodeError):
+            pass
+
+    frames_dir = session_dir / "frames"
+    if frames_dir.is_dir():
+        try:
+            with os.scandir(frames_dir) as it:
+                jpgs = sorted(
+                    (Path(e.path) for e in it if e.is_file(follow_symlinks=False) and e.name.lower().endswith(".jpg")),
+                    key=lambda p: p.name,
+                )
+            if jpgs:
+                return normalize_jpeg_chroma(detect_jpeg_chroma(jpgs[0]))
+        except OSError:
+            pass
+    return None
+
+
+def _filter_sessions_by_chroma(sessions: list[Path], jpeg_chroma: str) -> list[Path]:
+    """Filter discovered raw sessions by chroma mode ('any', '444', or '420')."""
+    mode = str(jpeg_chroma or "any").strip().lower()
+    if mode == "any":
+        return sessions
+    target = normalize_jpeg_chroma(mode)
+    if target is None:
+        raise ValueError(f"Invalid jpeg_chroma filter {jpeg_chroma!r}; expected 'any', '444', or '420'.")
+    kept: list[Path] = []
+    skipped = 0
+    for sdir in sessions:
+        detected = _detect_session_jpeg_chroma(sdir)
+        if detected == target:
+            kept.append(sdir)
+        else:
+            skipped += 1
+    if skipped > 0:
+        logger.info("Filtered out %d session(s) not matching jpeg_chroma=%s (%d kept).", skipped, target, len(kept))
+    if not kept:
+        raise FileNotFoundError(f"No raw sessions matched jpeg_chroma={target!r}.")
+    return kept
+
+
 def format_dataset(
     raw_dir: Path,
     out_dir: Path,
@@ -836,6 +895,7 @@ def format_dataset(
     skip_stale_dxgi: bool = True,
     distill_dir: Path | None = None,
     distill_only: bool = False,
+    jpeg_chroma: str = "any",
 ) -> Path:
     if width < 160 or height < 90:
         raise ValueError(f"Invalid target dimensions {width}x{height}; minimum is 160x90.")
@@ -845,6 +905,7 @@ def format_dataset(
     sessions = discover_sessions(raw_dir)
     if not sessions:
         raise FileNotFoundError(f"No raw sessions (ticks.jsonl) found under {raw_dir}")
+    sessions = _filter_sessions_by_chroma(sessions, jpeg_chroma)
 
     distill_exact: dict[Path, Path] = {}
     distill_by_name: dict[str, list[Path]] = {}
@@ -945,13 +1006,70 @@ def format_dataset(
     return manifest_path
 
 
-def _build_stateful_zone_a_prompt(game: str) -> str:
-    return (
-        "<|think|>\n"
-        f"You are EchoSight, an autonomous single-player {game} agent.\n"
-        "Respond with threat level and one 30 Hz action chunk: "
-        "T0 <|action_start|> dX dY dZ ; k1 ; k2 ; k3 ; k4 ; k5 ; k6 <|action_end|>"
+def _build_stateful_zone_a_prompt(game: str, *, include_goal: bool = True) -> str:
+    """Build the canonical Zone A prompt matching live `agent_service.py` byte-for-byte."""
+    profile = load_game_profile(game)
+    return build_stateful_zone_a_prompt(
+        profile,
+        fallback_game=game,
+        include_zeroshot_examples=False,
+        include_goal=include_goal,
     )
+
+
+def _split_sessions_by_game(
+    sessions: list[Path],
+    *,
+    val_ratio: float = 0.0,
+    seed: int = 1337,
+) -> tuple[list[Path], list[Path]]:
+    """Deterministically split whole sessions into (train_sessions, val_sessions) stratified by game.
+
+    Never splits ticks within a session across train/val (prevents 5 Hz temporal leakage),
+    and always keeps at least 1 session in train for every game.
+    """
+    if val_ratio <= 0.0 or len(sessions) < 2:
+        return list(sessions), []
+
+    by_game: dict[str, list[Path]] = {}
+    for sdir in sessions:
+        meta: dict = {}
+        meta_path = sdir / "meta.json"
+        if meta_path.is_file():
+            try:
+                loaded = json.loads(meta_path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    meta = loaded
+            except Exception:
+                pass
+        game_name, _ = _infer_session_game_and_tag(sdir, meta)
+        key = sanitize_slug(game_name, "untitled").lower()
+        by_game.setdefault(key, []).append(sdir)
+
+    rng = random.Random(f"split:{seed}")  # noqa: S311
+    train_sessions: list[Path] = []
+    val_sessions: list[Path] = []
+    for game_key in sorted(by_game):
+        group = list(by_game[game_key])
+        if len(group) < 2:
+            logger.warning(
+                "Game %r has only 1 session (%s); keeping in train split (no val holdout for this game).",
+                game_key,
+                group[0].name,
+            )
+            train_sessions.extend(group)
+            continue
+        shuffled = list(group)
+        rng.shuffle(shuffled)
+        n_val = max(1, min(len(group) - 1, int(round(len(group) * val_ratio))))
+        val_set = set(shuffled[:n_val])
+        for sdir in group:
+            if sdir in val_set:
+                val_sessions.append(sdir)
+            else:
+                train_sessions.append(sdir)
+
+    return train_sessions, val_sessions
 
 
 def format_stateful_session(
@@ -1030,8 +1148,21 @@ def format_stateful_session(
     cur_turns: list[dict] = []
     prev_dxgi_ts: float | None = None
     prev_target_threat: str | None = None
+    prev_dx: int = 0
+    prev_dy: int = 0
+    prev_keys: tuple[str, ...] = ()
+    prev_action_sig: str = ""
     ticks_since_teacher_threat: int = 0
     traj_idx = 0
+
+    def _reset_causal_prev() -> None:
+        nonlocal prev_target_threat, prev_dx, prev_dy, prev_keys, prev_action_sig, ticks_since_teacher_threat
+        prev_target_threat = None
+        prev_dx = 0
+        prev_dy = 0
+        prev_keys = ()
+        prev_action_sig = ""
+        ticks_since_teacher_threat = 0
 
     def _flush_trajectory() -> None:
         nonlocal traj_idx, cur_turns
@@ -1046,10 +1177,16 @@ def format_stateful_session(
                             pass
             cur_turns = []
             return
-        # Mark 30-50% of non-final turns with action_history_masked=True for BC inertia dropout
+        # Mark 30-50% of non-final L0 turns with action_history_masked=True for BC inertia dropout.
+        # Never mask turns carrying distilled L1/L2 thoughts so scarce reasoning labels are preserved.
         n_turns = len(cur_turns)
         for i in range(n_turns - 1):
-            cur_turns[i]["action_history_masked"] = bool(action_dropout > 0.0 and rng.random() < action_dropout)
+            if cur_turns[i].get("has_thought"):
+                cur_turns[i]["action_history_masked"] = False
+            else:
+                cur_turns[i]["action_history_masked"] = bool(
+                    action_dropout > 0.0 and rng.random() < action_dropout
+                )
         cur_turns[-1]["action_history_masked"] = False
 
         traj_rec = {
@@ -1104,8 +1241,7 @@ def format_stateful_session(
                 if is_non_game_fg_window(row.get("fg_window"), display_game):
                     _flush_trajectory()
                     arb.reset()
-                    prev_target_threat = None
-                    ticks_since_teacher_threat = 0
+                    _reset_causal_prev()
                     continue
                 if skip_stale_dxgi and is_stale:
                     continue
@@ -1163,7 +1299,7 @@ def format_stateful_session(
                 except (TypeError, ValueError):
                     t_start_val = win_idx * 0.2
 
-                # Feed previous tick's target threat (t-1) into Arbiter for exact live inference parity (no leakage).
+                # Feed previous tick's action & target threat (t-1) into Arbiter for exact live inference parity (no causal leakage).
                 obs = TickObservation(
                     t_s=t_start_val,
                     frame_gray_small=downsample_gray(img_bgr),
@@ -1174,10 +1310,10 @@ def format_stateful_session(
                     fg_window=row.get("fg_window"),
                     target_game=display_game,
                     stale_dxgi=is_stale,
-                    last_dx=dx,
-                    last_dy=dy,
-                    last_keys=keys,
-                    last_action_sig=action_token,
+                    last_dx=prev_dx,
+                    last_dy=prev_dy,
+                    last_keys=prev_keys,
+                    last_action_sig=prev_action_sig,
                     model_threat=prev_target_threat,
                 )
                 dec = arb.step(obs)
@@ -1185,9 +1321,10 @@ def format_stateful_session(
                 if dec.ctrl == "LOADING":
                     _flush_trajectory()
                     arb.reset()
-                    prev_target_threat = None
-                    ticks_since_teacher_threat = 0
+                    _reset_causal_prev()
                     continue
+
+                prev_dx, prev_dy, prev_keys, prev_action_sig = dx, dy, keys, action_token
 
                 # Compute current tick's target threat without freezing T4/T3 across unannotated gaps.
                 if teacher_threat is not None:
@@ -1320,15 +1457,38 @@ def format_stateful_dataset(
     hi_res_menus: bool = True,
     skip_stale_dxgi: bool = True,
     distill_dir: Path | None = None,
+    jpeg_chroma: str = "any",
+    val_ratio: float = 0.0,
+    seed: int = 1337,
 ) -> Path:
-    """Format all raw sessions under `raw_dir` into packed stateful SWA trajectories (`stateful_trajectories.jsonl`)."""
+    """Format all raw sessions under `raw_dir` into packed stateful SWA trajectories.
+
+    When `val_ratio > 0.0`, performs a deterministic per-game whole-session holdout split and writes:
+      - `train_trajectories.jsonl`
+      - `val_trajectories.jsonl`
+      - `split_manifest.json`
+    Otherwise writes `stateful_trajectories.jsonl` containing all sessions (backwards-compatible default).
+    """
+    if not (0.0 <= val_ratio < 0.5):
+        raise ValueError(f"val_ratio must be in [0.0, 0.5), got {val_ratio!r}.")
+
     sessions = discover_sessions(raw_dir)
     if not sessions:
         raise FileNotFoundError(f"No raw sessions containing ticks.jsonl found under {raw_dir}")
+    sessions = _filter_sessions_by_chroma(sessions, jpeg_chroma)
+
+    use_split = val_ratio > 0.0
+    if use_split:
+        train_sessions, val_sessions = _split_sessions_by_game(sessions, val_ratio=val_ratio, seed=seed)
+    else:
+        train_sessions, val_sessions = sessions, []
 
     out_dir.mkdir(parents=True, exist_ok=True)
-    manifest_path = out_dir / "stateful_trajectories.jsonl"
-    manifest_tmp = out_dir / f".stateful_trajectories.{os.getpid()}.tmp"
+    train_manifest_path = out_dir / ("train_trajectories.jsonl" if use_split else "stateful_trajectories.jsonl")
+    train_manifest_tmp = out_dir / f".{train_manifest_path.name}.{os.getpid()}.tmp"
+    val_manifest_path = out_dir / "val_trajectories.jsonl"
+    val_manifest_tmp = out_dir / f".val_trajectories.{os.getpid()}.tmp"
+    split_meta_path = out_dir / "split_manifest.json"
     staging_root = Path(tempfile.mkdtemp(prefix=".staging_", dir=str(out_dir)))
 
     by_exact: dict[Path, Path] = {}
@@ -1340,52 +1500,130 @@ def format_stateful_dataset(
 
     used_session_ids: set[str] = set()
     completed = False
-    try:
-        with manifest_tmp.open("w", encoding="utf-8") as mf:
-            for sdir in sessions:
-                annotations: dict[int, dict[str, Any]] | None = None
-                if distill_dir is not None:
-                    train_path = _resolve_distill_train_path(
-                        sdir,
-                        by_exact,
-                        by_name,
-                        single_work_dir=distill_dir if len(sessions) == 1 else None,
-                    )
-                    annotations = load_distill_annotations(train_path, session_dir=sdir) if train_path else {}
-                format_stateful_session(
-                    session_dir=sdir,
-                    out_root=out_dir,
-                    gameplay_width=gameplay_width,
-                    gameplay_height=gameplay_height,
-                    hires_width=hires_width,
-                    hires_height=hires_height,
-                    jpeg_quality=jpeg_quality,
-                    pack_ticks=pack_ticks,
-                    min_pack_ticks=min_pack_ticks,
-                    telemetry_dropout=telemetry_dropout,
-                    action_dropout=action_dropout,
-                    hi_res_menus=hi_res_menus,
-                    skip_stale_dxgi=skip_stale_dxgi,
-                    annotations_by_window=annotations,
-                    manifest_fp=mf,
-                    used_session_ids=used_session_ids,
-                    staging_root=staging_root,
+
+    def _run_split(split_sessions: list[Path], fp: TextIO, *, is_val: bool) -> dict[str, Any]:
+        stats = {
+            "sessions": [],
+            "trajectories": 0,
+            "turns": 0,
+            "has_thought_turns": 0,
+            "unknown_threat_turns": 0,
+            "action_masked_turns": 0,
+        }
+        start_pos = fp.tell()
+        for sdir in split_sessions:
+            annotations: dict[int, dict[str, Any]] | None = None
+            if distill_dir is not None:
+                train_path = _resolve_distill_train_path(
+                    sdir,
+                    by_exact,
+                    by_name,
+                    single_work_dir=distill_dir if len(sessions) == 1 else None,
                 )
-            mf.flush()
-            os.fsync(mf.fileno())
-            completed = True
+                annotations = load_distill_annotations(train_path, session_dir=sdir) if train_path else {}
+            format_stateful_session(
+                session_dir=sdir,
+                out_root=out_dir,
+                gameplay_width=gameplay_width,
+                gameplay_height=gameplay_height,
+                hires_width=hires_width,
+                hires_height=hires_height,
+                jpeg_quality=jpeg_quality,
+                pack_ticks=pack_ticks,
+                min_pack_ticks=min_pack_ticks,
+                # Keep held-out validation clean (zero random dropout) for deterministic eval
+                telemetry_dropout=0.0 if is_val else telemetry_dropout,
+                action_dropout=0.0 if is_val else action_dropout,
+                hi_res_menus=hi_res_menus,
+                skip_stale_dxgi=skip_stale_dxgi,
+                annotations_by_window=annotations,
+                manifest_fp=fp,
+                used_session_ids=used_session_ids,
+                staging_root=staging_root,
+                seed=seed,
+            )
+            stats["sessions"].append(sdir.name)
+        fp.flush()
+        os.fsync(fp.fileno())
+        end_pos = fp.tell()
+        if end_pos > start_pos:
+            fp.seek(start_pos)
+            for line in fp:
+                line = line.strip()
+                if not line:
+                    continue
+                rec = json.loads(line)
+                turns = rec.get("turns") or []
+                stats["trajectories"] += 1
+                stats["turns"] += len(turns)
+                stats["has_thought_turns"] += sum(1 for t in turns if t.get("has_thought"))
+                stats["unknown_threat_turns"] += sum(1 for t in turns if t.get("threat") == "T?")
+                stats["action_masked_turns"] += sum(1 for t in turns if t.get("action_history_masked"))
+        return stats
+
+    train_stats: dict[str, Any] = {}
+    val_stats: dict[str, Any] = {}
+    try:
+        with train_manifest_tmp.open("w+", encoding="utf-8") as mf:
+            train_stats = _run_split(train_sessions, mf, is_val=False)
+        if use_split:
+            with val_manifest_tmp.open("w+", encoding="utf-8") as vf:
+                val_stats = _run_split(val_sessions, vf, is_val=True)
+        completed = True
         if completed:
             _commit_staged_sessions(staging_root, out_dir)
-            _replace_with_retry(manifest_tmp, manifest_path)
+            _replace_with_retry(train_manifest_tmp, train_manifest_path)
+            if use_split:
+                _replace_with_retry(val_manifest_tmp, val_manifest_path)
+                split_meta_path.write_text(
+                    json.dumps(
+                        {
+                            "val_ratio": val_ratio,
+                            "seed": seed,
+                            "train": train_stats,
+                            "val": val_stats,
+                        },
+                        indent=2,
+                    ),
+                    encoding="utf-8",
+                )
     finally:
         if staging_root.exists():
             shutil.rmtree(staging_root, ignore_errors=True)
-        if not completed and manifest_tmp.exists():
-            try:
-                manifest_tmp.unlink()
-            except OSError:
-                pass
-    return manifest_path
+        if not completed:
+            for tmp_p in (train_manifest_tmp, val_manifest_tmp):
+                if tmp_p.exists():
+                    try:
+                        tmp_p.unlink()
+                    except OSError:
+                        pass
+
+    def _fmt_pct(num: int, den: int) -> str:
+        return f"{(100.0 * num / den):.1f}%" if den > 0 else "0.0%"
+
+    tr_turns = int(train_stats.get("turns", 0))
+    logger.info(
+        "[STATEFUL] Train: %d sessions, %d trajs, %d turns | thought=%s | T?=%s | masked=%s -> %s",
+        len(train_stats.get("sessions", [])),
+        train_stats.get("trajectories", 0),
+        tr_turns,
+        _fmt_pct(int(train_stats.get("has_thought_turns", 0)), tr_turns),
+        _fmt_pct(int(train_stats.get("unknown_threat_turns", 0)), tr_turns),
+        _fmt_pct(int(train_stats.get("action_masked_turns", 0)), tr_turns),
+        train_manifest_path,
+    )
+    if use_split:
+        va_turns = int(val_stats.get("turns", 0))
+        logger.info(
+            "[STATEFUL] Val:   %d sessions, %d trajs, %d turns | thought=%s | T?=%s -> %s",
+            len(val_stats.get("sessions", [])),
+            val_stats.get("trajectories", 0),
+            va_turns,
+            _fmt_pct(int(val_stats.get("has_thought_turns", 0)), va_turns),
+            _fmt_pct(int(val_stats.get("unknown_threat_turns", 0)), va_turns),
+            val_manifest_path,
+        )
+    return train_manifest_path
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1408,6 +1646,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--width", type=int, default=cfg.model_width, help="Target image width (default: 1280)")
     parser.add_argument("--height", type=int, default=cfg.model_height, help="Target image height (default: 720)")
     parser.add_argument("--jpeg-quality", type=int, default=cfg.jpeg_quality, help="Output JPEG quality")
+    parser.add_argument(
+        "--jpeg-chroma",
+        choices=("any", "444", "420"),
+        default="any",
+        help="Optional raw-capture JPEG chroma filter ('any', '444', or '420'; checks meta.json then SOF header).",
+    )
     parser.add_argument(
         "--include-stale-dxgi",
         action="store_true",
@@ -1442,6 +1686,18 @@ def main(argv: list[str] | None = None) -> int:
         default=0.35,
         help="Action-history dropout probability on non-final turns in --stateful mode (default: 0.35).",
     )
+    parser.add_argument(
+        "--val-ratio",
+        type=float,
+        default=0.0,
+        help="Optional per-game whole-session holdout fraction in --stateful mode (e.g. 0.1 -> train/val_trajectories.jsonl).",
+    )
+    parser.add_argument(
+        "--seed",
+        type=int,
+        default=1337,
+        help="Deterministic seed for --stateful dropout and --val-ratio session splitting (default: 1337).",
+    )
     args = parser.parse_args(argv)
 
     if args.stateful:
@@ -1458,6 +1714,9 @@ def main(argv: list[str] | None = None) -> int:
             action_dropout=args.action_dropout,
             skip_stale_dxgi=not args.include_stale_dxgi,
             distill_dir=args.distill_dir,
+            jpeg_chroma=args.jpeg_chroma,
+            val_ratio=args.val_ratio,
+            seed=args.seed,
         )
         return 0
 
@@ -1470,6 +1729,7 @@ def main(argv: list[str] | None = None) -> int:
         skip_stale_dxgi=not args.include_stale_dxgi,
         distill_dir=args.distill_dir,
         distill_only=args.distill_only,
+        jpeg_chroma=args.jpeg_chroma,
     )
     return 0
 

@@ -48,7 +48,7 @@ from echosight.capture_audio import (
 )
 from echosight.capture_video import ScreenCapturer
 from echosight.config import DEFAULT_AUDIO_DEVICE, is_non_game_fg_window
-from echosight.game_profiles import GameProfile, load_game_profile
+from echosight.game_profiles import GameProfile, build_stateful_zone_a_prompt, load_game_profile
 from echosight.keys import KEY_BY_NAME, normalize_key_name
 from echosight.safety_guard import (
     SafetyMatch,
@@ -103,36 +103,11 @@ def _alnum_lower(text: str) -> str:
 
 
 def build_zeroshot_zone_a_prompt(profile: GameProfile | None, fallback_game: str = "Palworld") -> str:
-    """Build a descriptive zero-shot Zone A system prompt using the game's YAML profile."""
-    if profile is not None:
-        game_block = profile.format_prompt_block()
-        game_name = profile.game_name
-    else:
-        game_block = f"<game_name>{fallback_game}</game_name>"
-        game_name = fallback_game
-
-    return (
-        "<|think|>\n"
-        f"You are EchoSight, an autonomous single-player {game_name} agent running at ~5 Hz.\n"
-        f"{game_block}\n"
-        "Each turn gives you one game frame, 200 ms of game audio, and a compact status header:\n"
-        "[THREAT CTRL CUR AUD THINK]\n"
-        "  THREAT: T0=calm, T1=alert, T2=recovering, T3=combat, T4=taking damage, T?=unknown\n"
-        "  CTRL: OK, STALL, LOOP_WARN, RECOVERY_1, MENU_STUCK, LOADING\n"
-        "  CUR: LOCK=3D camera, FREE=menu cursor (sonar ring painted on cursor), ?=unknown\n"
-        "  AUD: L0..9/R0..9 stereo energy, SPK_L/R/C onset spike, N=silence, ?=unknown\n"
-        "Output ONLY ONE line and NO other text:\n"
-        "<T0..T4> <|action_start|> dX dY dZ ; k1 ; k2 ; k3 ; k4 ; k5 ; k6 <|action_end|>\n"
-        "Rules:\n"
-        "- dX, dY are relative mouse pixels for the next 200 ms (+X right, +Y down; 0 steady, "
-        "±15 small turn, ±60 fast turn). dZ is scroll wheel notches (-1, 0, or 1).\n"
-        "- k1..k6 are six 33 ms held-key snapshots separated by semicolons. Use `None` if no keys "
-        "are held. Valid key names include: W A S D Space Shift C E F Q R B Tab M V 1 2 3 LMB RMB.\n"
-        "- If you seem stuck against a wall or object, turn left/right (dX = ±70) and jump (Space).\n"
-        "Examples:\n"
-        "T0 <|action_start|> 0 0 0 ; W ; W ; W ; W ; W ; W <|action_end|>\n"
-        "T0 <|action_start|> 25 0 0 ; W Shift ; W Shift ; W ; LMB ; LMB ; None <|action_end|>\n"
-        "T3 <|action_start|> -35 5 0 ; A Shift ; A ; Space ; RMB ; LMB ; LMB <|action_end|>"
+    """Build the descriptive zero-shot Zone A system prompt (with header legend & 3 examples)."""
+    return build_stateful_zone_a_prompt(
+        profile,
+        fallback_game=fallback_game,
+        include_zeroshot_examples=True,
     )
 
 
@@ -240,6 +215,8 @@ class AgentRunConfig:
     gameplay_img_tokens: int = 192
     hires_menu_tokens: int = 266
     no_audio: bool = False
+    zeroshot_prompt: bool = False
+    overrun_smooth_slices: int = 6
     jsonl_log_path: Path | None = None
     monitor_idx: int = 0
     device_idx: int = 0
@@ -455,12 +432,14 @@ class _ActionChunkPlayer:
         hotkey_lock: threading.Lock,
         stop_requested: threading.Event,
         is_fg_ok_fn: Callable[[], bool],
+        overrun_smooth_slices: int = 6,
     ) -> None:
         self._injector = injector
         self._hotkeys = hotkeys
         self._hotkey_lock = hotkey_lock
         self._stop_requested = stop_requested
         self._is_fg_ok_fn = is_fg_ok_fn
+        self._overrun_smooth_slices = max(0, int(overrun_smooth_slices))
 
         self._cond = threading.Condition()
         self._dispatch_lock = threading.Lock()
@@ -606,8 +585,10 @@ class _ActionChunkPlayer:
             dxs = split_delta_across_slices(win.dx, _SUBTICKS)
             dys = split_delta_across_slices(win.dy, _SUBTICKS)
             t0 = time.perf_counter()
+            aborted = False
             for i in range(_SUBTICKS):
                 if not self._poll_safety_controls():
+                    aborted = True
                     break
                 with self._dispatch_lock:
                     if (
@@ -616,11 +597,41 @@ class _ActionChunkPlayer:
                         or self._generation != my_gen
                         or self._stop_requested.is_set()
                     ):
+                        aborted = True
                         break
                     dz_i = win.dz if i == 0 else 0
                     self._injector.apply_tick(dxs[i], dys[i], dz_i, win.slices[i])
                 if i < _SUBTICKS - 1:
                     if not self._cancellable_wait_until(t0 + (i + 1) * _SUBTICK_PERIOD_S, my_gen):
+                        aborted = True
+                        break
+
+            # Smooth >200 ms inference overruns (e.g. 12B @ ~3.2 Hz): if no new chunk arrives
+            # by the end of slice 5 (200 ms), hold only sustained keys (present in both k5 & k6
+            # so single-slice taps release cleanly) and decay mouse deltas 0.5x -> 0.
+            if not aborted and self._overrun_smooth_slices > 0:
+                sustained_keys = tuple(k for k in win.slices[-1] if k in win.slices[-2])
+                over_dx = dxs[-1]
+                over_dy = dys[-1]
+                for extra in range(self._overrun_smooth_slices):
+                    if not self._cancellable_wait_until(
+                        t0 + (_SUBTICKS + extra) * _SUBTICK_PERIOD_S, my_gen
+                    ):
+                        break
+                    if not self._poll_safety_controls():
+                        break
+                    over_dx = int(over_dx / 2)
+                    over_dy = int(over_dy / 2)
+                    with self._dispatch_lock:
+                        if (
+                            self._stopped
+                            or not self._armed
+                            or self._generation != my_gen
+                            or self._stop_requested.is_set()
+                        ):
+                            break
+                        self._injector.apply_tick(over_dx, over_dy, 0, sustained_keys)
+                    if over_dx == 0 and over_dy == 0 and not sustained_keys:
                         break
 
 
@@ -734,7 +745,11 @@ class AgentService:
         profile = load_game_profile(cfg.game)
         game_name = profile.game_name if profile is not None else cfg.game
         target_window = (cfg.target_window or (profile.slug if profile else cfg.game)).strip()
-        zone_a = build_zeroshot_zone_a_prompt(profile, fallback_game=game_name)
+        zone_a = build_stateful_zone_a_prompt(
+            profile,
+            fallback_game=game_name,
+            include_zeroshot_examples=bool(cfg.zeroshot_prompt),
+        )
         blocked_keys = set(DEFAULT_BLOCKED_KEYS)
         if not cfg.allow_esc:
             blocked_keys.add("Esc")
@@ -873,6 +888,7 @@ class AgentService:
                         game_name,
                         allow_any_game_window=cfg.allow_any_game_window,
                     ),
+                    overrun_smooth_slices=cfg.overrun_smooth_slices,
                 )
                 with self._lock:
                     self._active_player = player
@@ -1123,10 +1139,14 @@ class AgentService:
 
                 raw_text = str(res.get("text") or "")
                 ttft_ms = float(res.get("ttft_ms", 0.0))
+                decode_ms = float(res.get("decode_ms", 0.0))
                 e2e_ms = float(res.get("e2e_ms", 0.0))
                 tok_s = float(res.get("tok_s", 0.0))
                 prompt_tok = int(res.get("prompt_tok", 0))
+                draft_acc = int(res.get("draft_acc", 0))
+                draft_tot = int(res.get("draft_tot", 0))
                 last_n_past = int(res.get("n_past", last_n_past))
+                mtp_str = f" mtp={draft_acc}/{draft_tot}" if draft_tot > 0 else ""
 
                 parsed_threat, win, parse_mode = parse_and_sanitize_action(
                     raw_text,
@@ -1146,14 +1166,14 @@ class AgentService:
                     compact = f"{reason}: {raw_text.replace(chr(10), ' ')[:52]}"
                     self._on_log(
                         f"[GEMPLAY] T{tick_idx:04d} {header} {reason} | "
-                        f"{ttft_ms:.0f}/{e2e_ms:.0f}ms {tok_s:.0f}t/s ctx={last_n_past} | "
+                        f"{ttft_ms:.0f}/{e2e_ms:.0f}ms {tok_s:.0f}t/s{mtp_str} ctx={last_n_past} | "
                         f"raw={raw_text.replace(chr(10), ' ')[:90]!r}"
                     )
                 else:
                     compact = format_compact_action(win)
                     self._on_log(
                         f"[GEMPLAY] T{tick_idx:04d} {header} {parse_mode.upper()} | "
-                        f"{ttft_ms:.0f}/{e2e_ms:.0f}ms {tok_s:.0f}t/s ctx={last_n_past} | {compact}"
+                        f"{ttft_ms:.0f}/{e2e_ms:.0f}ms {tok_s:.0f}t/s{mtp_str} ctx={last_n_past} | {compact}"
                     )
                     last_dx, last_dy = win.dx, win.dy
                     last_keys = tuple(dict.fromkeys(k for sl in win.slices for k in sl))
@@ -1181,9 +1201,12 @@ class AgentService:
                                 "raw_text": raw_text,
                                 "action": None if win is None else win.format_token(),
                                 "ttft_ms": ttft_ms,
+                                "decode_ms": decode_ms,
                                 "e2e_ms": e2e_ms,
                                 "tok_s": tok_s,
                                 "prompt_tok": prompt_tok,
+                                "draft_acc": draft_acc,
+                                "draft_tot": draft_tot,
                                 "n_past": last_n_past,
                                 "img_tokens": img_tok_target,
                             },

@@ -12,12 +12,11 @@ import weakref
 import customtkinter as ctk
 
 from echosight.config import redact_url, validate_endpoint_url
-from echosight.game_profiles import list_game_profiles, load_game_profile
+from echosight.game_profiles import build_stateful_zone_a_prompt, list_game_profiles, load_game_profile
 from echosight.hub.tabs.base import HubContext
 from echosight.hub.theme import ThemePalette
 from echosight.services.agent_service import (
     AgentRunConfig,
-    build_zeroshot_zone_a_prompt,
     default_agent_log_path,
 )
 from echosight.services.telemetry import TelemetrySnapshot
@@ -901,9 +900,10 @@ class AgentTab(ctk.CTkFrame):
                 runner = EchoSightSWARunner(cfg)
                 slug = self._selected_game_slug()
                 profile = load_game_profile(slug)
-                sys_prompt = build_zeroshot_zone_a_prompt(
+                sys_prompt = build_stateful_zone_a_prompt(
                     profile,
                     fallback_game=profile.game_name if profile is not None else slug,
+                    include_zeroshot_examples=False,
                 )
                 init_res = runner.init_zone_a(sys_prompt)
                 if not init_res.get("ok"):

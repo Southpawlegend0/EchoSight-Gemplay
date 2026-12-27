@@ -1136,6 +1136,8 @@ class MicThinkAloudRecorder:
       - Emits utterance metadata for `mic_ptt_events.jsonl`.
     """
 
+    DEFAULT_MAX_PTT_DURATION_S = 90.0
+
     def __init__(
         self,
         output_wav_path: Path,
@@ -1145,6 +1147,7 @@ class MicThinkAloudRecorder:
         preroll_ms: int = 300,
         postroll_ms: int = 250,
         frames_per_buffer: int = 1024,
+        max_ptt_duration_s: float = DEFAULT_MAX_PTT_DURATION_S,
     ) -> None:
         self.output_wav_path = Path(output_wav_path)
         self.device_name = device_name.strip()
@@ -1152,6 +1155,7 @@ class MicThinkAloudRecorder:
         self.preroll_ms = max(0, int(preroll_ms))
         self.postroll_ms = max(0, int(postroll_ms))
         self.frames_per_buffer = max(256, int(frames_per_buffer))
+        self.max_ptt_duration_s = max(0.0, float(max_ptt_duration_s))
 
         self._preroll_samples = int(round(self.target_sample_rate * (self.preroll_ms / 1000.0)))
         self._postroll_samples = int(round(self.target_sample_rate * (self.postroll_ms / 1000.0)))
@@ -1176,6 +1180,7 @@ class MicThinkAloudRecorder:
         self._utterance_counter: int = 0
         self._open_utterance: dict[str, Any] | None = None
         self._completed_utterances: list[dict[str, Any]] = []
+        self._auto_capped_count: int = 0
         # Pending buffered audio for pre-roll retro-fill: we hold a small delay line of size
         # `_preroll_samples` before committing to disk so that when PTT goes active, the
         # preceding `preroll_ms` of real speech is written to disk at its EXACT original sample
@@ -1210,6 +1215,13 @@ class MicThinkAloudRecorder:
     def get_utterance_events(self) -> list[dict[str, Any]]:
         with self._lock:
             return [dict(ev) for ev in self._completed_utterances]
+
+    def consume_auto_capped_count(self) -> int:
+        """Return and clear the count of PTT utterances auto-released by max_ptt_duration_s."""
+        with self._lock:
+            count = self._auto_capped_count
+            self._auto_capped_count = 0
+            return count
 
     def set_ptt_active(
         self,
@@ -1283,6 +1295,7 @@ class MicThinkAloudRecorder:
             self._completed_utterances.clear()
             self._open_utterance = None
             self._utterance_counter = 0
+            self._auto_capped_count = 0
 
     def _write_zeros_chunked_locked(self, total_samples: int) -> None:
         """Write exact 0x0000 digital silence in bounded chunks capped at MAX_SILENCE_PAD_S (H-1)."""
@@ -1309,10 +1322,29 @@ class MicThinkAloudRecorder:
             return
         self._last_cb_mono = block_end_mono
         if self._ptt_active:
-            self._mic_rms = max(self._mic_rms * 0.85, rms)
-            self._wav.writeframes(mono_int16.tobytes())
-            self._samples_written += int(mono_int16.size)
-            return
+            if (
+                self.max_ptt_duration_s > 0.0
+                and self._open_utterance is not None
+                and self._session_start_mono > 0.0
+            ):
+                rel_t = max(0.0, block_end_mono - self._session_start_mono)
+                down_t = float(self._open_utterance.get("ptt_down_t", rel_t) or rel_t)
+                if (rel_t - down_t) >= self.max_ptt_duration_s:
+                    self._ptt_active = False
+                    self._postroll_remaining = self._postroll_samples
+                    self._open_utterance["ptt_up_t"] = round(rel_t, 6)
+                    self._open_utterance["audio_end_sample"] = int(
+                        self._samples_written + self._postroll_samples
+                    )
+                    self._open_utterance["auto_capped"] = True
+                    self._completed_utterances.append(self._open_utterance)
+                    self._open_utterance = None
+                    self._auto_capped_count += 1
+            if self._ptt_active:
+                self._mic_rms = max(self._mic_rms * 0.85, rms)
+                self._wav.writeframes(mono_int16.tobytes())
+                self._samples_written += int(mono_int16.size)
+                return
 
         if self._postroll_remaining > 0:
             take = min(int(mono_int16.size), self._postroll_remaining)

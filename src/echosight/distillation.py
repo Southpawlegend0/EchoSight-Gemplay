@@ -16,6 +16,7 @@ import base64
 import datetime as dt
 import importlib.util
 import json
+import math
 import os
 import re
 import shutil
@@ -61,7 +62,8 @@ MAX_TARGETS_PER_CHUNK = 36
 IDLE_CHUNK_SKIP_THRESHOLD = 0.95  # Skip >95% idle AFK chunks
 DEFAULT_MAX_IDLE_RATIO = 0.08  # Keep pure zero-input windows at ~5-10% (target 8%)
 MAX_IDLE_TARGETS_PER_CHUNK = 3
-HIGH_RES_MIN_UI_EVENTS = 4  # Minimum click/UI windows before upgrading a gameplay chunk to MEDIA_RESOLUTION_HIGH
+HIGH_RES_MIN_UI_EVENTS = 4  # Minimum click/UI windows (when UI keys present) before upgrading to HIGH
+HIGH_RES_MIN_CLICK_ONLY_EVENTS = 8  # Pure LMB/RMB click chunks with 0 UI keys need >=8 clicks (or >=5%)
 HIGH_RES_MIN_UI_RATIO = 0.05  # Or >=5% of valid windows with click/UI activity
 PAN_DX_THRESHOLD = 150
 PAN_DY_THRESHOLD = 100
@@ -89,6 +91,8 @@ BATCH_TERMINAL_STATES = frozenset(
 )
 
 MOUSE_CLICK_KEYS = frozenset({"LMB", "RMB", "MMB", "X1", "X2"})
+# Exclude MMB (zoom/camera/ping) and X1/X2 (side/PTT) from UI HIGH-res routing so FPS zoom doesn't spike cost.
+UI_HIGH_RES_CLICK_KEYS = frozenset({"LMB", "RMB"})
 MENU_UI_KEYS = frozenset(
     {
         "Tab",
@@ -982,20 +986,26 @@ def determine_media_resolution(
     tag: str,
     *,
     min_ui_events: int = HIGH_RES_MIN_UI_EVENTS,
+    min_click_only_events: int = HIGH_RES_MIN_CLICK_ONLY_EVENTS,
     min_ui_ratio: float = HIGH_RES_MIN_UI_RATIO,
 ) -> tuple[str, str]:
-    """Route UI/click-dense chunks to MEDIA_RESOLUTION_HIGH and plain gameplay chunks to LOW (P2-1)."""
+    """Route UI/click-dense chunks to MEDIA_RESOLUTION_HIGH and plain gameplay chunks to LOW (P2-1).
+
+    MMB/X1/X2 are excluded from UI HIGH-res routing (e.g. zoom or PTT), and gameplay chunks with
+    zero UI-key windows require ``min_click_only_events`` LMB/RMB clicks (or ``min_ui_ratio``).
+    """
     valid = [r for r in chunk if not r.stale_dxgi]
-    click_windows = sum(1 for r in valid if r.has_click)
+    click_windows = sum(1 for r in valid if r.active_keys & UI_HIGH_RES_CLICK_KEYS)
     ui_windows = sum(1 for r in valid if r.has_ui_key)
-    ui_or_click = sum(1 for r in valid if r.has_click or r.has_ui_key)
+    ui_or_click = sum(1 for r in valid if (r.active_keys & UI_HIGH_RES_CLICK_KEYS) or r.has_ui_key)
     valid_count = len(valid)
     ratio = (ui_or_click / float(valid_count)) if valid_count > 0 else 0.0
     tag_norm = tag.strip().lower()
 
     if tag_norm in UI_SESSION_TAGS:
         return "MEDIA_RESOLUTION_HIGH", f"tag={tag_norm}"
-    if ui_or_click >= max(1, min_ui_events) or (ui_or_click > 0 and ratio >= min_ui_ratio):
+    min_count = max(1, min_ui_events) if ui_windows > 0 else max(1, min_click_only_events)
+    if ui_or_click >= min_count or (ui_or_click > 0 and ratio >= min_ui_ratio):
         return (
             "MEDIA_RESOLUTION_HIGH",
             f"clicks={click_windows}, ui_key_windows={ui_windows} ({ratio * 100:.1f}%)",
@@ -1003,6 +1013,128 @@ def determine_media_resolution(
     if ui_or_click > 0:
         return "MEDIA_RESOLUTION_LOW", f"sparse_ui(clicks={click_windows}, ui={ui_windows}, {ratio * 100:.1f}%)"
     return "MEDIA_RESOLUTION_LOW", "plain_movement"
+
+
+def compute_chunk_audio_level_tags(
+    chunk: Sequence[TickRecord],
+    session_dir: Path,
+    *,
+    meta: dict[str, Any] | None = None,
+    audio_path: Path | None = None,
+    onset_db_threshold: float = 8.0,
+) -> tuple[dict[int, str], list[str]]:
+    """Compute deterministic perceptual ``L<0-9>/R<0-9>`` tags (+ onset dB) for a chunk from raw WAV.
+
+    Returns ``(level_by_window, notable_event_lines)``. Gracefully returns ``({}, [])`` when no
+    readable WAV exists.
+    """
+    if not chunk:
+        return {}, []
+    if audio_path is None and not (meta is not None and _has_multi_segment_audio(meta, session_dir=session_dir)):
+        return {}, []
+
+    chunk_s0 = min(max(0, r.audio_sample_start) for r in chunk)
+    chunk_s1 = max(max(0, r.audio_sample_end) for r in chunk)
+    if chunk_s1 <= chunk_s0:
+        return {}, []
+
+    try:
+        from echosight.capture_audio import compute_stereo_rms, fold_to_stereo_int16, rms_to_meter_level
+        from echosight.wav_utils import _SegmentedWavReader, read_wav_header_info, read_wav_slice_int16
+
+        channels = 1
+        if meta is not None and _has_multi_segment_audio(meta, session_dir=session_dir):
+            reader = _SegmentedWavReader(session_dir, meta)
+            try:
+                if reader.segment_count <= 0:
+                    return {}, []
+                channels = reader.channels
+                buf = reader.read_slice(chunk_s0, chunk_s1)
+            finally:
+                reader.close()
+        elif audio_path is not None and audio_path.exists():
+            import wave
+
+            _sr, hdr_ch, _sw, _nf = read_wav_header_info(audio_path)
+            channels = max(1, hdr_ch)
+            with wave.open(str(audio_path), "rb") as wf:
+                buf = read_wav_slice_int16(wf, chunk_s0, chunk_s1)
+        else:
+            return {}, []
+    except Exception:
+        return {}, []
+
+    if buf.size == 0:
+        return {}, []
+    if buf.ndim == 1:
+        buf = buf.reshape(-1, channels) if channels > 1 else buf.reshape(-1, 1)
+
+    chunk_t0 = chunk[0].t_start
+    level_by_window: dict[int, str] = {}
+    notable_events: list[str] = []
+    ema_db: float | None = None
+
+    for rec in chunk:
+        lo = max(0, min(buf.shape[0], rec.audio_sample_start - chunk_s0))
+        hi = max(lo, min(buf.shape[0], rec.audio_sample_end - chunk_s0))
+        if hi <= lo:
+            continue
+        seg = buf[lo:hi]
+        if channels > 2:
+            seg = fold_to_stereo_int16(seg.reshape(-1), channels)
+        rms_l, rms_r = compute_stereo_rms(seg)
+        lvl_l = int(max(0, min(9, round(rms_to_meter_level(rms_l) * 9.0))))
+        lvl_r = int(max(0, min(9, round(rms_to_meter_level(rms_r) * 9.0))))
+        peak_rms = max(rms_l, rms_r)
+        cur_db = -120.0 if peak_rms <= 1e-6 else 20.0 * math.log10(peak_rms)
+
+        is_onset = False
+        clamped_db = max(-55.0, cur_db)
+        if ema_db is not None and (clamped_db - ema_db) >= onset_db_threshold and cur_db > -45.0:
+            onset_db = int(round(clamped_db - ema_db))
+            tag_str = f"L{lvl_l}/R{lvl_r} +{onset_db}dB"
+            is_onset = True
+            ema_db = clamped_db
+        else:
+            tag_str = f"L{lvl_l}/R{lvl_r}"
+            ema_db = clamped_db if ema_db is None else (0.7 * ema_db + 0.3 * clamped_db)
+
+        level_by_window[rec.window_idx] = tag_str
+        if is_onset or (abs(lvl_l - lvl_r) >= 3 and max(lvl_l, lvl_r) >= 3):
+            local_ts = _format_mmss(rec.t_start - chunk_t0)
+            notable_events.append(f"[{local_ts}] w{rec.window_idx}: audio:{tag_str}")
+
+    return level_by_window, notable_events
+
+
+def _resolve_game_profile(game: str) -> Any | None:
+    """Best-effort load of configs/game_profiles/*.yaml for *game*."""
+    try:
+        from echosight.game_profiles import load_game_profile
+
+        return load_game_profile(game)
+    except Exception:
+        return None
+
+
+def _compute_thought_source(chunk_meta: dict[str, Any], t_start: float, t_end: float) -> str:
+    """Deterministically tag row provenance as 'human_hinted' or 'teacher_only'."""
+    mic_narr = chunk_meta.get("mic_narration")
+    if not isinstance(mic_narr, list) or not mic_narr:
+        return "teacher_only"
+    chunk_t0 = float(chunk_meta.get("t_start", 0.0) or 0.0)
+    for utt in mic_narr:
+        if not isinstance(utt, dict):
+            continue
+        if utt.get("session_t_start") is not None:
+            u_start = float(utt["session_t_start"])
+            u_end = float(utt.get("session_t_end", u_start))
+        else:
+            u_start = chunk_t0 + float(utt.get("t_start", 0.0) or 0.0)
+            u_end = chunk_t0 + float(utt.get("t_end", utt.get("t_start", 0.0)) or 0.0)
+        if u_start <= t_end and u_end >= (t_start - 1.5):
+            return "human_hinted"
+    return "teacher_only"
 
 
 # ---------------------------------------------------------------------------
@@ -1121,6 +1253,7 @@ def mux_chunk_mp4(
 
         expected_duration_s = len(chunk) * frame_duration
         has_audio = False
+        audio_channels = 1
         s_start = max(0, chunk[0].audio_sample_start)
         s_end = max(s_start, chunk[-1].audio_sample_end)
         if s_end > s_start and meta is not None and _has_multi_segment_audio(meta, session_dir=session_dir):
@@ -1130,17 +1263,27 @@ def mux_chunk_mp4(
             os.close(tmp_audio_fd)
             tmp_audio = Path(tmp_audio_name)
             if _write_segmented_audio_slice(session_dir, meta, s_start, s_end, tmp_audio):
+                try:
+                    from echosight.wav_utils import read_wav_header_info
+
+                    _hdr_sr, hdr_ch, _sw, _nf = read_wav_header_info(tmp_audio)
+                    if hdr_ch > 0:
+                        audio_channels = hdr_ch
+                except Exception:
+                    pass
                 cmd.extend(["-i", str(tmp_audio)])
                 has_audio = True
         elif audio_path is not None and audio_path.exists() and s_end > s_start:
-            # Prefer actual WAV header sample rate over meta.json (P1-12)
+            # Prefer actual WAV header sample rate & channel count over meta.json (P1-12)
             effective_sr = int(audio_sample_rate)
             try:
                 from echosight.wav_utils import read_wav_header_info
 
-                hdr_sr, _ch, _sw, _nf = read_wav_header_info(audio_path)
+                hdr_sr, hdr_ch, _sw, _nf = read_wav_header_info(audio_path)
                 if hdr_sr > 0:
                     effective_sr = hdr_sr
+                if hdr_ch > 0:
+                    audio_channels = hdr_ch
             except Exception:
                 pass
             if effective_sr > 0:
@@ -1200,7 +1343,10 @@ def mux_chunk_mp4(
         )
 
         if has_audio:
-            cmd.extend(["-map", "0:v:0", "-map", "1:a:0", "-c:a", "aac", "-ac", "1", "-b:a", "64k"])
+            if audio_channels >= 2:
+                cmd.extend(["-map", "0:v:0", "-map", "1:a:0", "-c:a", "aac", "-ac", "2", "-b:a", "96k"])
+            else:
+                cmd.extend(["-map", "0:v:0", "-map", "1:a:0", "-c:a", "aac", "-ac", "1", "-b:a", "64k"])
         else:
             cmd.extend(["-an"])
 
@@ -1411,6 +1557,12 @@ def prepare_session(
 
         media_resolution, route_reason = determine_media_resolution(chunk, tag=tag)
         event_summary = compress_chunk_events(chunk)
+        level_by_window, notable_audio_events = compute_chunk_audio_level_tags(
+            chunk,
+            session_dir,
+            meta=meta,
+            audio_path=audio_path,
+        )
         mp4_rel = f"chunks/{chunk_id}.mp4"
         mp4_path = work_dir / mp4_rel
         cur_bounds = (chunk[0].window_idx, chunk[-1].window_idx)
@@ -1426,20 +1578,21 @@ def prepare_session(
         target_entries = []
         for t in targets:
             clip_t = round(pos_by_window[t.window_idx] * frame_step_s, 3)
-            target_entries.append(
-                {
-                    "window_idx": t.window_idx,
-                    "t_start": round(t.t_start, 6),
-                    "t_end": round(t.t_end, 6),
-                    "local_t": clip_t,
-                    "local_ts": _format_mmss(clip_t),
-                    "frame_t": round(t.frame_t, 6),
-                    "frame_rel": t.frame_rel,
-                    "is_idle": t.is_idle,
-                    "has_click": t.has_click,
-                    "has_ui_key": t.has_ui_key,
-                }
-            )
+            t_entry: dict[str, Any] = {
+                "window_idx": t.window_idx,
+                "t_start": round(t.t_start, 6),
+                "t_end": round(t.t_end, 6),
+                "local_t": clip_t,
+                "local_ts": _format_mmss(clip_t),
+                "frame_t": round(t.frame_t, 6),
+                "frame_rel": t.frame_rel,
+                "is_idle": t.is_idle,
+                "has_click": t.has_click,
+                "has_ui_key": t.has_ui_key,
+            }
+            if t.window_idx in level_by_window:
+                t_entry["audio_level"] = level_by_window[t.window_idx]
+            target_entries.append(t_entry)
 
         chunk_entry: dict[str, Any] = {
             "chunk_id": chunk_id,
@@ -1462,6 +1615,8 @@ def prepare_session(
             "event_summary": event_summary,
             "targets": target_entries,
         }
+        if notable_audio_events:
+            chunk_entry["stereo_audio_events"] = notable_audio_events
         if mic_transcripts:
             from echosight.mic_transcribe import select_narration_for_span
 
@@ -1555,7 +1710,8 @@ def prepare_session(
         except Exception:
             audio_segments = list(meta.get("audio_segments") or [])
 
-    manifest = {
+    profile = _resolve_game_profile(game)
+    manifest: dict[str, Any] = {
         "schema_version": 3,
         "created_utc": _utc_now_iso(),
         "session_dir": str(session_dir),
@@ -1576,6 +1732,8 @@ def prepare_session(
         "chunks": active_chunks,
         "skipped_chunks": skipped_chunks,
     }
+    if profile is not None:
+        manifest["profile_slug"] = profile.slug
     _write_json_atomic(work_dir / "chunks_manifest.json", manifest)
 
     _emit(
@@ -1742,6 +1900,12 @@ def prepare_multi_session(
 
             media_resolution, route_reason = determine_media_resolution(chunk, tag=tag)
             event_summary = compress_chunk_events(chunk)
+            level_by_window, notable_audio_events = compute_chunk_audio_level_tags(
+                chunk,
+                sdir,
+                meta=meta,
+                audio_path=audio_path,
+            )
             mp4_rel = f"chunks/{chunk_id}.mp4"
             mp4_path = work_dir / mp4_rel
             if not (same_batch and mp4_path.exists() and mp4_path.stat().st_size > 0):
@@ -1762,8 +1926,9 @@ def prepare_multi_session(
 
             frame_step_s = 1.0 / max(1, video_hz)
             pos_by_window = {r.window_idx: pos for pos, r in enumerate(chunk)}
-            target_entries = [
-                {
+            target_entries = []
+            for t in targets:
+                t_entry: dict[str, Any] = {
                     "window_idx": t.window_idx,
                     "t_start": round(t.t_start, 6),
                     "t_end": round(t.t_end, 6),
@@ -1775,8 +1940,10 @@ def prepare_multi_session(
                     "has_click": t.has_click,
                     "has_ui_key": t.has_ui_key,
                 }
-                for t in targets
-            ]
+                if t.window_idx in level_by_window:
+                    t_entry["audio_level"] = level_by_window[t.window_idx]
+                target_entries.append(t_entry)
+            s_profile = _resolve_game_profile(game)
             chunk_entry: dict[str, Any] = {
                 "chunk_id": chunk_id,
                 "session_key": session_key,
@@ -1799,6 +1966,10 @@ def prepare_multi_session(
                 "event_summary": event_summary,
                 "targets": target_entries,
             }
+            if notable_audio_events:
+                chunk_entry["stereo_audio_events"] = notable_audio_events
+            if s_profile is not None:
+                chunk_entry["profile_slug"] = s_profile.slug
             if session_mic_tx:
                 from echosight.mic_transcribe import select_narration_for_span
 
@@ -1919,17 +2090,29 @@ def build_teacher_system_instruction(
     has_audio: bool = True,
     has_images: bool = True,
     has_mic_narration: bool = False,
+    include_game_profile: bool = True,
 ) -> str:
     """Build the system instruction addressing causal alignment, audio grounding, agent POV, and taxonomies."""
     taxonomy_block = _format_event_type_taxonomy()
     ui_modes_str = ", ".join(UI_MODE_TAGS)
+    profile_block = ""
+    if include_game_profile:
+        profile = _resolve_game_profile(game)
+        if profile is not None:
+            profile_block = (
+                "\nGame controls & goal reference:\n"
+                f"{profile.format_prompt_block()}\n"
+            )
     if has_audio and has_images:
         rule_1 = (
             "1. Causal grounding & audio: Anchor every thought strictly on what is visible in the video "
             "and audible in the audio AT OR BEFORE each target's clip timestamp (video_time). Each frame "
             "is captured immediately before the 200 ms action window begins — NEVER cite outcomes that only "
             "appear after video_time. Whenever a gameplay-relevant sound occurs (footsteps, growl, gunfire, "
-            "reload click, hit confirm, UI chime), explicitly cite it in `thought` and set `audio_cue: true`."
+            "reload click, hit confirm, UI chime), explicitly cite it in `thought` and set `audio_cue: true`. "
+            "When `audio=L<0-9>/R<0-9>` meter tags are provided, they show deterministic perceptual stereo "
+            "loudness (-55..-3 dBFS mapped to 0..9; `+XdB` marks a sharp onset) — use them alongside the audio "
+            "track to ground loudness and left/right directionality."
         )
     elif has_images:
         rule_1 = (
@@ -1948,6 +2131,7 @@ def build_teacher_system_instruction(
     return (
         f"You are labeling recorded {game} gameplay (tag: {tag}) to distill concise reasoning traces "
         "for a real-time 5 Hz vision-audio game agent.\n"
+        f"{profile_block}"
         "Critical rules:\n"
         f"{rule_1}\n"
         "2. Agent POV, brevity & action consistency: Write `thought` in pure first-person present tense "
@@ -1997,11 +2181,20 @@ def build_chunk_prompt(chunk_info: dict[str, Any], manifest: dict[str, Any]) -> 
     video_hz = int(chunk_info.get("video_hz") or manifest.get("video_hz", 5))
     target_lines = [
         f"- window_idx={t['window_idx']} | video_time={t['local_ts']} (clip_t={t['local_t']:.1f}s)"
+        f"{' | audio=' + str(t['audio_level']) if t.get('audio_level') else ''}"
         f"{' | IDLE' if t.get('is_idle') else ''}"
         f"{' | CLICK' if t.get('has_click') else ''}"
         f"{' | UI' if t.get('has_ui_key') else ''}"
         for t in chunk_info["targets"]
     ]
+    audio_events_block = ""
+    stereo_events = chunk_info.get("stereo_audio_events")
+    if isinstance(stereo_events, list) and stereo_events:
+        audio_events_block = (
+            "Stereo audio peaks/onsets (deterministic L/R meters, 0=silent..9=loud):\n"
+            + "\n".join(str(line) for line in stereo_events[:40])
+            + "\n\n"
+        )
     narr_block = ""
     mic_narr = chunk_info.get("mic_narration")
     if isinstance(mic_narr, list) and mic_narr:
@@ -2017,6 +2210,7 @@ def build_chunk_prompt(chunk_info: dict[str, Any], manifest: dict[str, Any]) -> 
         f"Stale DXGI frames in chunk: {chunk_info['stale_count']}.\n\n"
         "Compressed 30 Hz input events (clip-relative video_time):\n"
         f"{chunk_info['event_summary']}\n\n"
+        f"{audio_events_block}"
         f"{narr_block}"
         "Annotate every target window_idx below using ONLY visuals/audio at or before its video_time:\n"
         + "\n".join(target_lines)
@@ -3225,6 +3419,8 @@ def collect_batch(
             thought_clean = ann.thought.strip()
             event_type = ann.event_type.strip()
             event_category = EVENT_TYPE_TO_CATEGORY.get(event_type, "")
+            needs_thought_flag = bool(ann.needs_thought) and ann.threat_level.strip().upper() != "T4"
+            thought_source = _compute_thought_source(chunk_meta, tick.t_start, tick.t_end)
 
             sft_rows.append(
                 {
@@ -3240,7 +3436,8 @@ def collect_batch(
                         "event_category": event_category,
                         "threat_level": ann.threat_level.strip().upper(),
                         "audio_cue": bool(ann.audio_cue),
-                        "needs_thought": bool(ann.needs_thought) and ann.threat_level.strip().upper() != "T4",
+                        "needs_thought": needs_thought_flag,
+                        "thought_source": thought_source,
                         "teacher_model": teacher_model,
                         "game": game,
                         "tag": tag,
@@ -3248,7 +3445,7 @@ def collect_batch(
                         "frame_t": tick.frame_t,
                         "t_start": tick.t_start,
                         "t_end": tick.t_end,
-                        "enable_thinking": True,
+                        "enable_thinking": needs_thought_flag,
                     },
                 }
             )

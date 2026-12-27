@@ -844,12 +844,75 @@ _SENSITIVE_WINDOW_TITLE_TOKENS = (
 )
 
 
-def jpeg_encode_params(cv2_mod: Any, quality: int = 90) -> list[int]:
-    """Return OpenCV JPEG encode flags using 4:4:4 chroma (no subsampling) when supported."""
-    params = [int(cv2_mod.IMWRITE_JPEG_QUALITY), max(1, min(100, int(quality)))]
+def jpeg_chroma_mode(cv2_mod: Any) -> str:
+    """Return '4:4:4' when OpenCV supports 4:4:4 JPEG sampling, else '4:2:0'."""
     if hasattr(cv2_mod, "IMWRITE_JPEG_SAMPLING_FACTOR") and hasattr(
         cv2_mod, "IMWRITE_JPEG_SAMPLING_FACTOR_444"
     ):
+        return "4:4:4"
+    return "4:2:0"
+
+
+def normalize_jpeg_chroma(value: object) -> str | None:
+    """Normalize a chroma label ('444', '4:4:4', '420', '4:2:0') to '444' or '420'."""
+    raw = str(value or "").strip().lower().replace(":", "")
+    if raw == "444":
+        return "444"
+    if raw == "420":
+        return "420"
+    return None
+
+
+def detect_jpeg_chroma(jpeg_path: Path) -> str | None:
+    """Inspect a JPEG SOF0/SOF2 marker and return '4:4:4', '4:2:0', or None if unknown."""
+    try:
+        data = jpeg_path.read_bytes()[:65536]
+    except OSError:
+        return None
+    if len(data) < 12 or data[0:2] != b"\xFF\xD8":
+        return None
+    i = 2
+    n = len(data)
+    while i + 9 < n:
+        if data[i] != 0xFF:
+            i += 1
+            continue
+        while i + 1 < n and data[i + 1] == 0xFF:
+            i += 1
+        if i + 1 >= n:
+            return None
+        marker = data[i + 1]
+        if marker in (0xC0, 0xC2):
+            if i + 9 >= n:
+                return None
+            n_comp = data[i + 9]
+            if i + 10 + 3 * n_comp > n:
+                return None
+            factors = [
+                (data[i + 10 + 3 * k + 1] >> 4, data[i + 10 + 3 * k + 1] & 0x0F)
+                for k in range(n_comp)
+            ]
+            if factors == [(1, 1), (1, 1), (1, 1)]:
+                return "4:4:4"
+            if factors == [(2, 2), (1, 1), (1, 1)]:
+                return "4:2:0"
+            return None
+        if marker in (0xD8, 0xD9) or (0xD0 <= marker <= 0xD7) or marker == 0x01:
+            i += 2
+            continue
+        if i + 4 > n:
+            return None
+        seg_len = int.from_bytes(data[i + 2 : i + 4], "big")
+        if seg_len < 2:
+            return None
+        i += 2 + seg_len
+    return None
+
+
+def jpeg_encode_params(cv2_mod: Any, quality: int = 90) -> list[int]:
+    """Return OpenCV JPEG encode flags using 4:4:4 chroma (no subsampling) when supported."""
+    params = [int(cv2_mod.IMWRITE_JPEG_QUALITY), max(1, min(100, int(quality)))]
+    if jpeg_chroma_mode(cv2_mod) == "4:4:4":
         params.extend(
             [
                 int(cv2_mod.IMWRITE_JPEG_SAMPLING_FACTOR),

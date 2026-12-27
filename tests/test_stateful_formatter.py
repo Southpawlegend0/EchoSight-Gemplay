@@ -332,8 +332,175 @@ def test_jpeg_encode_uses_444_chroma(tmp_path: Path):
 
     dst = tmp_path / "captured.jpg"
     writer = AsyncFrameWriter(jpeg_quality=90)
+    assert writer.jpeg_chroma == "4:4:4"
     writer.start()
     assert writer.enqueue(dst, img) is True
     writer.stop(timeout=5.0)
     assert dst.exists()
     assert _jpeg_sampling_factors(dst.read_bytes()) == [(1, 1), (1, 1), (1, 1)]
+
+
+def test_jpeg_chroma_detection_and_dataset_filtering(tmp_path: Path):
+    import pytest
+
+    from echosight.config import (
+        detect_jpeg_chroma,
+        jpeg_chroma_mode,
+        jpeg_encode_params,
+        normalize_jpeg_chroma,
+    )
+    from echosight.format_dataset import format_dataset
+
+    assert jpeg_chroma_mode(cv2) == "4:4:4"
+    assert normalize_jpeg_chroma("4:4:4") == "444"
+    assert normalize_jpeg_chroma("420") == "420"
+    assert normalize_jpeg_chroma("bogus") is None
+
+    raw_root = tmp_path / "raw"
+    s420 = raw_root / "legacy_420"
+    s444_meta = raw_root / "new_444_meta"
+    s444_sof = raw_root / "new_444_sof"
+    _make_synthetic_session(s420, n_ticks=10)
+    _make_synthetic_session(s444_meta, n_ticks=10)
+    _make_synthetic_session(s444_sof, n_ticks=10)
+
+    # Legacy s420 has OpenCV default 4:2:0 JPEGs and no meta jpeg_chroma
+    assert detect_jpeg_chroma(s420 / "frames" / "000000.jpg") == "4:2:0"
+
+    # s444_meta declares jpeg_chroma="4:4:4" in meta.json
+    meta = json.loads((s444_meta / "meta.json").read_text(encoding="utf-8"))
+    meta["jpeg_chroma"] = "4:4:4"
+    (s444_meta / "meta.json").write_text(json.dumps(meta), encoding="utf-8")
+
+    # s444_sof has NO meta jpeg_chroma, only 4:4:4 SOF headers on disk
+    p444 = jpeg_encode_params(cv2, 90)
+    sample_img = np.full((120, 160, 3), (40, 80, 200), dtype=np.uint8)
+    ok, enc = cv2.imencode(".jpg", sample_img, p444)
+    assert ok
+    (s444_sof / "frames" / "000000.jpg").write_bytes(enc.tobytes())
+    assert detect_jpeg_chroma(s444_sof / "frames" / "000000.jpg") == "4:4:4"
+
+    # Control formatter filters cleanly on 444 vs 420
+    out_444 = tmp_path / "fmt_444"
+    m444 = format_dataset(raw_root, out_444, jpeg_chroma="444")
+    ids_444 = {json.loads(ln)["session_id"] for ln in m444.read_text(encoding="utf-8").splitlines() if ln.strip()}
+    assert ids_444 == {"palworld_new_444_meta", "palworld_new_444_sof"}
+
+    out_420 = tmp_path / "fmt_420"
+    m420 = format_dataset(raw_root, out_420, jpeg_chroma="420")
+    ids_420 = {json.loads(ln)["session_id"] for ln in m420.read_text(encoding="utf-8").splitlines() if ln.strip()}
+    assert ids_420 == {"palworld_legacy_420"}
+
+    # Stateful formatter also filters cleanly
+    out_st = tmp_path / "fmt_st_444"
+    mst = format_stateful_dataset(raw_root, out_st, pack_ticks=10, min_pack_ticks=4, jpeg_chroma="444")
+    st_ids = {json.loads(ln)["session_id"] for ln in mst.read_text(encoding="utf-8").splitlines() if ln.strip()}
+    assert st_ids == {"palworld_new_444_meta", "palworld_new_444_sof"}
+
+    # Invalid filter and zero-match filter fail loudly
+    with pytest.raises(ValueError):
+        format_dataset(raw_root, tmp_path / "fmt_bad", jpeg_chroma="422")
+    with pytest.raises(FileNotFoundError):
+        format_dataset(s420, tmp_path / "fmt_none", jpeg_chroma="444")
+
+
+def test_stateful_zone_a_parity_no_action_leakage_thought_protection_and_session_split(tmp_path: Path):
+    """Verify byte-for-byte Zone A parity, tick t-1 action lag, thought protection, and whole-session val split."""
+    from echosight.game_profiles import build_stateful_zone_a_prompt, load_game_profile
+
+    raw_root = tmp_path / "raw"
+    s1 = raw_root / "palworld_s1"
+    s2 = raw_root / "palworld_s2"
+    s3 = raw_root / "palworld_s3"
+    for sdir in (s1, s2, s3):
+        _make_synthetic_session(sdir, n_ticks=12)
+
+    # Make s1 frames static and put a menu-toggle key (`Tab`) ONLY on tick 5 with cursor_visible=False.
+    # Without tick t-1 lagging, tick 5 itself would see `Tab` and flip CUR:LOCK -> CUR:?.
+    # With proper t-1 lagging, tick 5 sees tick 4's action (`None`) so tick 5 stays LOCK,
+    # and tick 6 sees tick 5's `Tab` so tick 6 flips to `?`.
+    static_img = np.full((1080, 1920, 3), (40, 50, 70), dtype=np.uint8)
+    cv2.rectangle(static_img, (200, 200), (600, 600), (160, 120, 80), -1)
+    for i in range(12):
+        cv2.imwrite(str(s1 / "frames" / f"{i:06d}.jpg"), static_img)
+    ticks_p = s1 / "ticks.jsonl"
+    rows = [json.loads(ln) for ln in ticks_p.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    for i, r in enumerate(rows):
+        r["cursor_visible"] = False
+        if i == 5:
+            r["action_token"] = "<|action_start|> 0 0 0 ; Tab ; None ; None ; None ; None ; None <|action_end|>"
+        else:
+            r["action_token"] = "<|action_start|> 0 0 0 ; None ; None ; None ; None ; None ; None <|action_end|>"
+    ticks_p.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+
+    # Add a distilled thought on tick 3 of s1 and verify action_dropout=1.0 NEVER masks it
+    distill_dir = tmp_path / "distill"
+    distill_dir.mkdir(parents=True)
+    ann = {
+        "assistant": "<|channel>thought\nPlanning next base expansion.\n<channel|><|action_start|> 0 0 0 ; None ; None ; None ; None ; None ; None <|action_end|>",
+        "meta": {
+            "window_idx": 3,
+            "session_dir": str(s1),
+            "ui_mode": "gameplay",
+            "event_type": "world_explore",
+            "threat_level": "T0",
+        },
+    }
+    (distill_dir / "train_gemma4.jsonl").write_text(json.dumps(ann) + "\n", encoding="utf-8")
+
+    out_single = tmp_path / "fmt_s1"
+    m_single = format_stateful_dataset(
+        raw_dir=s1,
+        out_dir=out_single,
+        pack_ticks=12,
+        min_pack_ticks=8,
+        telemetry_dropout=0.0,
+        action_dropout=1.0,
+        distill_dir=distill_dir,
+    )
+    traj_s1 = json.loads(m_single.read_text(encoding="utf-8").strip())
+
+    # Exact byte-for-byte Zone A parity with live AgentService canonical prompt
+    expected_zone_a = build_stateful_zone_a_prompt(
+        load_game_profile("palworld"), fallback_game="palworld", include_zeroshot_examples=False
+    )
+    assert traj_s1["system"] == expected_zone_a
+
+    # Tick 5 must NOT see its own Tab key (remains LOCK); tick 6 sees tick 5's Tab key (becomes ?)
+    turns = traj_s1["turns"]
+    assert turns[5]["cur"] == "LOCK"
+    assert turns[6]["cur"] == "?"
+
+    # Distilled thought turn (tick 3) must NOT be masked even at action_dropout=1.0
+    assert turns[3]["has_thought"] is True
+    assert turns[3]["action_history_masked"] is False
+    # Non-thought non-final turns are masked at action_dropout=1.0
+    assert turns[4]["action_history_masked"] is True
+    assert turns[-1]["action_history_masked"] is False
+
+    # Whole-session stratified split across 3 Palworld sessions -> 2 train + 1 val, zero overlap
+    out_split = tmp_path / "fmt_split"
+    train_path = format_stateful_dataset(
+        raw_dir=raw_root,
+        out_dir=out_split,
+        pack_ticks=12,
+        min_pack_ticks=8,
+        telemetry_dropout=0.25,
+        action_dropout=0.35,
+        val_ratio=0.34,
+        seed=1337,
+    )
+    val_path = out_split / "val_trajectories.jsonl"
+    split_meta = json.loads((out_split / "split_manifest.json").read_text(encoding="utf-8"))
+    assert train_path.name == "train_trajectories.jsonl"
+    assert train_path.exists() and val_path.exists()
+
+    train_sids = {json.loads(ln)["session_id"] for ln in train_path.read_text(encoding="utf-8").splitlines() if ln.strip()}
+    val_sids = {json.loads(ln)["session_id"] for ln in val_path.read_text(encoding="utf-8").splitlines() if ln.strip()}
+    assert len(train_sids) == 2 and len(val_sids) == 1
+    assert train_sids.isdisjoint(val_sids)
+    assert split_meta["train"]["trajectories"] == 2
+    assert split_meta["val"]["trajectories"] == 1
+    # Held-out validation turns must have zero random action dropout
+    val_traj = json.loads(val_path.read_text(encoding="utf-8").strip())
+    assert all(not t["action_history_masked"] for t in val_traj["turns"])

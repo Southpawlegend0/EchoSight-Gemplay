@@ -17,15 +17,68 @@ class GameProfile:
     notes: str = ""
     path: Path | None = None
 
-    def format_prompt_block(self) -> str:
+    def format_prompt_block(self, *, include_goal: bool = True) -> str:
         """Render the Lumine-2-style <game_name> / <key_description> / <goal> context block (XML-escaped)."""
         lines = [
             f"<game_name>{_xml_escape(self.game_name)}</game_name>",
             f"<key_description>\n{_xml_escape(self.key_description.strip())}\n</key_description>",
         ]
-        if self.goal.strip():
+        if include_goal and self.goal.strip():
             lines.append(f"<goal>{_xml_escape(self.goal.strip())}</goal>")
         return "\n".join(lines)
+
+
+def build_stateful_zone_a_prompt(
+    profile: GameProfile | None,
+    fallback_game: str = "Palworld",
+    *,
+    include_zeroshot_examples: bool = False,
+    include_goal: bool = True,
+) -> str:
+    """Build the canonical Zone A system prompt shared by `format_dataset.py` and live `agent_service.py`.
+
+    Uses a compact GameProfile (`<game_name>`, `<key_description>`, optional `<goal>`) + 1-line
+    contract (~110-160 tokens) so fine-tuned SWA runs have exact byte-for-byte train<->inference
+    parity across multiple games without wasting KV slots on zero-shot examples.
+    Pass `include_zeroshot_examples=True` strictly for untuned base-model zero-shot testing.
+    """
+    if profile is not None:
+        game_block = profile.format_prompt_block(include_goal=include_goal)
+        game_name = profile.game_name
+    else:
+        game_block = f"<game_name>{_xml_escape(fallback_game)}</game_name>"
+        game_name = fallback_game
+
+    base = (
+        "<|think|>\n"
+        f"You are EchoSight, an autonomous single-player {game_name} agent running at ~5 Hz.\n"
+        f"{game_block}\n"
+        "Each turn provides one game frame, 200 ms of audio, and status header [THREAT CTRL CUR AUD THINK].\n"
+        "Output ONLY ONE line:\n"
+        "<T0..T4> <|action_start|> dX dY dZ ; k1 ; k2 ; k3 ; k4 ; k5 ; k6 <|action_end|>"
+    )
+    if not include_zeroshot_examples:
+        return base
+
+    return (
+        base
+        + "\n"
+        "Header legend:\n"
+        "  THREAT: T0=calm, T1=alert, T2=recovering, T3=combat, T4=taking damage, T?=unknown\n"
+        "  CTRL: OK, STALL, LOOP_WARN, RECOVERY_1, MENU_STUCK, LOADING\n"
+        "  CUR: LOCK=3D camera, FREE=menu cursor (sonar ring painted on cursor), ?=unknown\n"
+        "  AUD: L0..9/R0..9 stereo energy, SPK_L/R/C onset spike, N=silence, ?=unknown\n"
+        "Rules:\n"
+        "- dX, dY are relative mouse pixels for the next 200 ms (+X right, +Y down; 0 steady, "
+        "±15 small turn, ±60 fast turn). dZ is scroll wheel notches (-1, 0, or 1).\n"
+        "- k1..k6 are six 33 ms held-key snapshots separated by semicolons. Use `None` if no keys "
+        "are held. Valid key names include: W A S D Space Shift C E F Q R B Tab M V 1 2 3 LMB RMB.\n"
+        "- If you seem stuck against a wall or object, turn left/right (dX = ±70) and jump (Space).\n"
+        "Examples:\n"
+        "T0 <|action_start|> 0 0 0 ; W ; W ; W ; W ; W ; W <|action_end|>\n"
+        "T0 <|action_start|> 25 0 0 ; W Shift ; W Shift ; W ; LMB ; LMB ; None <|action_end|>\n"
+        "T3 <|action_start|> -35 5 0 ; A Shift ; A ; Space ; RMB ; LMB ; LMB <|action_end|>"
+    )
 
 
 def _parse_simple_yaml(text: str) -> dict[str, str]:

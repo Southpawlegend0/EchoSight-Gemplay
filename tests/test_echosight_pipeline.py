@@ -239,11 +239,52 @@ def test_media_resolution_routing(tmp_path: Path) -> None:
     assert stray_res == "MEDIA_RESOLUTION_LOW"
     assert stray_reason.startswith("sparse_ui")
 
-    # >=4 click/UI windows (or >=5% ratio) routes to HIGH
-    click_session = _make_session(tmp_path / "click", num_windows=100, tag="exploration", click_indices={3, 10, 20, 30})
+    # >=4 LMB clicks with 0 UI keys and <5% ratio stays LOW (avoids FPS HIGH-res cost spikes)
+    few_click_session = _make_session(tmp_path / "few_click", num_windows=100, tag="exploration", click_indices={3, 10, 20, 30})
+    few_click_res, few_click_reason = ep.determine_media_resolution(ep.load_ticks(few_click_session), tag="exploration")
+    assert few_click_res == "MEDIA_RESOLUTION_LOW"
+    assert few_click_reason.startswith("sparse_ui")
+
+    # >=8 LMB/RMB clicks (or >=5% ratio) with 0 UI keys routes to HIGH
+    click_session = _make_session(
+        tmp_path / "click",
+        num_windows=300,
+        tag="exploration",
+        click_indices={3, 10, 20, 30, 40, 50, 60, 70},
+    )
     click_res, _ = ep.determine_media_resolution(ep.load_ticks(click_session), tag="exploration")
     assert click_res == "MEDIA_RESOLUTION_HIGH"
 
+    # MMB-only zoom clicks are excluded from UI HIGH-res routing
+    mmb_ticks = [
+        ep.TickRecord(
+            window_idx=i,
+            t_start=i * 0.2,
+            t_end=(i + 1) * 0.2,
+            frame_t=i * 0.2,
+            frame_rel=f"frames/{i:06d}.jpg",
+            audio_sample_start=i * 9600,
+            audio_sample_end=(i + 1) * 9600,
+            action_token="",
+            subticks=[],
+            dxgi_frame_ts=float(i + 1),
+            stale_dxgi=False,
+            total_dx=0,
+            total_dy=0,
+            total_dz=0,
+            active_keys=frozenset({"MMB"}) if i < 20 else frozenset(),
+            is_idle=i >= 20,
+            has_click=i < 20,
+            has_ui_key=False,
+            has_interact_key=False,
+        )
+        for i in range(100)
+    ]
+    mmb_res, mmb_reason = ep.determine_media_resolution(mmb_ticks, tag="exploration")
+    assert mmb_res == "MEDIA_RESOLUTION_LOW"
+    assert mmb_reason == "plain_movement"
+
+    # UI key + click >=4 routes to HIGH; 1 UI key in 10 windows (10%) routes to HIGH
     ui_session = _make_session(tmp_path / "ui", num_windows=10, tag="exploration", ui_indices={2})
     ui_res, _ = ep.determine_media_resolution(ep.load_ticks(ui_session), tag="exploration")
     assert ui_res == "MEDIA_RESOLUTION_HIGH"
@@ -1833,3 +1874,212 @@ def test_validate_distill_work_dir_blocks_raw_and_frames(tmp_path: Path) -> None
         session_dir=session,
     )
     assert ok_good
+
+
+def test_mux_chunk_mp4_preserves_stereo_for_stereo_wav_and_mono_for_mono_wav(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    captured_cmds: list[list[str]] = []
+
+    class _FakeProc:
+        returncode = 0
+
+        def communicate(self, timeout: float | None = None) -> tuple[str, str]:
+            out_path = Path(captured_cmds[-1][-1])
+            out_path.write_bytes(b"mp4")
+            return "", ""
+
+    def _fake_popen(cmd: list[str], **kwargs: object) -> _FakeProc:
+        captured_cmds.append(list(cmd))
+        return _FakeProc()
+
+    monkeypatch.setattr(ep.subprocess, "Popen", _fake_popen)
+
+    for channels, exp_ac, exp_br in ((2, "2", "96k"), (1, "1", "64k")):
+        sdir = _make_session(tmp_path / f"ch_{channels}", num_windows=4, with_audio=False)
+        _write_real_jpegs(sdir, 5)
+        wav_path = sdir / "audio_stereo.wav"
+        with wave.open(str(wav_path), "wb") as wf:
+            wf.setnchannels(channels)
+            wf.setsampwidth(2)
+            wf.setframerate(48000)
+            wf.writeframes(np.zeros(4 * 9600 * channels, dtype=np.int16).tobytes())
+        ticks = ep.load_ticks(sdir)
+        patched = [
+            ep.TickRecord(
+                **{
+                    **t.__dict__,
+                    "audio_sample_start": t.window_idx * 9600,
+                    "audio_sample_end": (t.window_idx + 1) * 9600,
+                }
+            )
+            for t in ticks
+        ]
+        ep.mux_chunk_mp4(
+            ffmpeg_bin="ffmpeg",
+            session_dir=sdir,
+            chunk=patched,
+            video_hz=5,
+            audio_path=wav_path,
+            audio_sample_rate=48000,
+            out_mp4=tmp_path / f"out_{channels}.mp4",
+        )
+        cmd = captured_cmds[-1]
+        assert cmd[cmd.index("-ac") + 1] == exp_ac
+        assert cmd[cmd.index("-b:a") + 1] == exp_br
+
+
+def test_stereo_level_tags_game_profile_and_prompt_routing(tmp_path: Path) -> None:
+    sdir = _make_session(tmp_path / "stereo_tags", num_windows=4, with_audio=False)
+    wav_path = sdir / "audio_stereo.wav"
+    sr = 48000
+    n_win = 9600
+    buf = np.zeros((4 * n_win, 2), dtype=np.int16)
+    # w0: silence, w1: hard left (~-20 dBFS), w2: equal center, w3: hard right
+    buf[n_win : 2 * n_win, 0] = 3276
+    buf[2 * n_win : 3 * n_win, :] = 3276
+    buf[3 * n_win : 4 * n_win, 1] = 3276
+    with wave.open(str(wav_path), "wb") as wf:
+        wf.setnchannels(2)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        wf.writeframes(buf.tobytes())
+
+    ticks = [
+        ep.TickRecord(
+            **{
+                **t.__dict__,
+                "audio_sample_start": t.window_idx * n_win,
+                "audio_sample_end": (t.window_idx + 1) * n_win,
+            }
+        )
+        for t in ep.load_ticks(sdir)
+    ]
+    levels, notable = ep.compute_chunk_audio_level_tags(ticks, sdir, audio_path=wav_path)
+    assert levels[0] == "L0/R0"
+    assert levels[1].startswith("L6/R0 +") and levels[1].endswith("dB")
+    assert levels[2] == "L6/R6"
+    assert levels[3] == "L0/R6"
+    assert any("w1: audio:L6/R0 +" in line for line in notable)
+    assert any("w3: audio:L0/R6" in line for line in notable)
+
+    sys_portal = ep.build_teacher_system_instruction("Portal 2", "freeplay")
+    assert "<game_name>Portal 2</game_name>" in sys_portal
+    assert "LMB fire blue portal" in sys_portal
+    assert "Single-player offline only" not in sys_portal  # notes excluded
+    assert "audio=L<0-9>/R<0-9>" in sys_portal
+
+    chunk_info = {
+        "chunk_id": "chunk_000",
+        "game": "Portal 2",
+        "tag": "freeplay",
+        "video_hz": 5,
+        "duration_s": 0.8,
+        "num_windows": 4,
+        "window_start": 0,
+        "window_end": 3,
+        "stale_count": 0,
+        "event_summary": "(none)",
+        "stereo_audio_events": notable,
+        "targets": [
+            {"window_idx": 1, "local_t": 0.2, "local_ts": "00:00.2", "is_idle": False, "audio_level": levels[1]}
+        ],
+    }
+    manifest = {"game": "Portal 2", "tag": "freeplay", "video_hz": 5}
+    cloud_prompt = ep.build_chunk_prompt(chunk_info, manifest)
+    assert "| audio=L6/R0 +" in cloud_prompt
+    assert "Stereo audio peaks/onsets" in cloud_prompt
+
+    local_payload = ep._build_local_chat_payload(
+        chunk_info=chunk_info,
+        manifest=manifest,
+        targets=chunk_info["targets"],
+        model="gemma-4-12b-unified",
+        session_dir=sdir,
+        tick_by_window={},
+        include_images=False,
+    )
+    local_user = " ".join(p.get("text", "") for p in local_payload["messages"][1]["content"])
+    assert "audio=L6/R0" not in local_user
+    assert "Stereo audio peaks/onsets" not in local_user
+
+
+def test_collect_sets_enable_thinking_from_needs_thought_and_thought_source(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from echosight.format_dataset import _extract_thought_text
+
+    assert _extract_thought_text("<|channel>thought\nhello\n<channel|><|action_start|> 0 0 0 <|action_end|>") == "hello"
+    assert _extract_thought_text("<|channel>thought\n<channel|><|action_start|> 0 0 0 <|action_end|>") == ""
+
+    sdir = _make_session(tmp_path / "sess", num_windows=6, tag="freeplay")
+    work_dir = tmp_path / "work"
+    monkeypatch.setattr(ep, "mux_chunk_mp4", lambda **kw: kw["out_mp4"].write_bytes(b"mp4"))
+    manifest = ep.prepare_session(sdir, work_dir, max_targets=3, ffmpeg_bin="ffmpeg")
+    targets = manifest["chunks"][0]["targets"]
+    assert len(targets) == 3
+    # Inject a narration overlapping only the second target
+    t_mid = targets[1]
+    manifest["chunks"][0]["mic_narration"] = [
+        {
+            "utterance_id": 1,
+            "t_start": t_mid["local_t"],
+            "t_end": t_mid["local_t"] + 0.2,
+            "session_t_start": t_mid["t_start"],
+            "session_t_end": t_mid["t_end"],
+            "text": "shooting a portal now",
+        }
+    ]
+    (work_dir / "chunks_manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+    # Simulate collected job output: target[0] routine (nt=False), target[1] decision (nt=True), target[2] T4 (nt forced False)
+    ann_payload = {
+        "chunk_id": "chunk_000",
+        "annotations": [
+            {"window_idx": targets[0]["window_idx"], "ui_mode": "gameplay", "event_type": "movement_std", "threat_level": "T0", "audio_cue": False, "needs_thought": False, "thought": ""},
+            {"window_idx": targets[1]["window_idx"], "ui_mode": "gameplay", "event_type": "puzzle_solve", "threat_level": "T0", "audio_cue": False, "needs_thought": True, "thought": "Aiming at the white panel."},
+            {"window_idx": targets[2]["window_idx"], "ui_mode": "gameplay", "event_type": "state_hazard", "threat_level": "T4", "audio_cue": False, "needs_thought": True, "thought": "Taking damage!"},
+        ],
+    }
+    out_file = work_dir / "batch_output_job1.jsonl"
+    out_file.write_text(
+        json.dumps(
+            {
+                "key": "chunk_000",
+                "response": {"candidates": [{"content": {"parts": [{"text": json.dumps(ann_payload)}]}}]},
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    state = {
+        "session_fingerprint": manifest["session_fingerprint"],
+        "submitted_chunks": ["chunk_000"],
+        "jobs": [
+            {
+                "job_name": "batches/job1",
+                "model": "gemini-3.8-flash",
+                "chunk_ids": ["chunk_000"],
+                "state": "JOB_STATE_SUCCEEDED",
+                "collected": True,
+                "output_file": out_file.name,
+            }
+        ],
+    }
+    (work_dir / "batch_state.json").write_text(json.dumps(state), encoding="utf-8")
+
+    ep.collect_batch(work_dir, poll=False, downscale_720p=False, client=SimpleNamespace())
+    rows = [
+        json.loads(line)
+        for line in (work_dir / "train_gemma4.jsonl").read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    by_w = {r["meta"]["window_idx"]: r["meta"] for r in rows}
+    assert by_w[targets[0]["window_idx"]]["needs_thought"] is False
+    assert by_w[targets[0]["window_idx"]]["enable_thinking"] is False
+    assert by_w[targets[0]["window_idx"]]["thought_source"] == "teacher_only"
+    assert by_w[targets[1]["window_idx"]]["needs_thought"] is True
+    assert by_w[targets[1]["window_idx"]]["enable_thinking"] is True
+    assert by_w[targets[1]["window_idx"]]["thought_source"] == "human_hinted"
+    assert by_w[targets[2]["window_idx"]]["needs_thought"] is False
+    assert by_w[targets[2]["window_idx"]]["enable_thinking"] is False

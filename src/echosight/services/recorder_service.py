@@ -675,7 +675,7 @@ class RecorderService:
                     frame_t=latest_frame_t,
                 )
             elif mic_mode == "toggle" and is_down:
-                mic_toggle_state = not mic_toggle_state
+                mic_toggle_state = not mic_rec.is_ptt_active
                 mic_rec.set_ptt_active(
                     mic_toggle_state,
                     event_mono=edge_mono,
@@ -772,6 +772,7 @@ class RecorderService:
                 "subticks_per_window": cfg.subticks_per_window,
                 "capture_resolution": cfg.capture_resolution,
                 "jpeg_quality": cfg.jpeg_quality,
+                "jpeg_chroma": writer.jpeg_chroma,
                 "device_idx": cfg.device_idx,
                 "monitor_idx": cfg.monitor_idx,
                 "display_scaling_pct": scaling_pct,
@@ -964,6 +965,12 @@ class RecorderService:
                     if rel_edges:
                         record["input_edges"] = rel_edges
                     if mic_enabled and mic_rec is not None:
+                        if mic_rec.consume_auto_capped_count() > 0:
+                            mic_toggle_state = False
+                            self._on_log(
+                                f"[REC] Think-Aloud PTT auto-released after "
+                                f"{int(mic_rec.max_ptt_duration_s)}s safety cap (avoiding stuck mic)."
+                            )
                         record["mic_ptt_active"] = mic_rec.is_ptt_active
                     if dxgi_ts is not None:
                         record["dxgi_frame_ts"] = dxgi_ts
