@@ -1087,6 +1087,7 @@ def format_stateful_session(
     min_pack_ticks: int = 8,
     telemetry_dropout: float = 0.25,
     action_dropout: float = 0.35,
+    stride_jitter: float = 0.0,
     hi_res_menus: bool = True,
     skip_stale_dxgi: bool = True,
     annotations_by_window: dict[int, dict[str, Any]] | None = None,
@@ -1152,16 +1153,20 @@ def format_stateful_session(
     prev_dy: int = 0
     prev_keys: tuple[str, ...] = ()
     prev_action_sig: str = ""
+    prev_cursor_visible: bool | None = None
+    skipped_prev: bool = False
     ticks_since_teacher_threat: int = 0
     traj_idx = 0
 
     def _reset_causal_prev() -> None:
-        nonlocal prev_target_threat, prev_dx, prev_dy, prev_keys, prev_action_sig, ticks_since_teacher_threat
+        nonlocal prev_target_threat, prev_dx, prev_dy, prev_keys, prev_action_sig, prev_cursor_visible, skipped_prev, ticks_since_teacher_threat
         prev_target_threat = None
         prev_dx = 0
         prev_dy = 0
         prev_keys = ()
         prev_action_sig = ""
+        prev_cursor_visible = None
+        skipped_prev = False
         ticks_since_teacher_threat = 0
 
     def _flush_trajectory() -> None:
@@ -1293,6 +1298,34 @@ def format_stateful_session(
                     if ann is not None
                     else None
                 )
+
+                # Optional variable-stride latency hardening (mixes 200 ms and 400 ms steps inside
+                # trajectories so SWA motion matches ~3.0-3.5 Hz live 12B inference). Never skips two
+                # ticks in a row (max gap = 400 ms), trajectory starts, distilled thoughts, threat
+                # transitions, or cursor/menu transitions.
+                cur_vis_raw = row.get("cursor_visible")
+                has_distill_thought = bool(
+                    ann is not None and ann.get("thought") and ann.get("needs_thought") is not False
+                )
+                is_threat_transition = (
+                    teacher_threat is not None and teacher_threat != prev_target_threat
+                )
+                is_cursor_transition = (
+                    prev_cursor_visible is not None and cur_vis_raw != prev_cursor_visible
+                )
+                if (
+                    stride_jitter > 0.0
+                    and not skipped_prev
+                    and len(cur_turns) > 0
+                    and not has_distill_thought
+                    and not is_threat_transition
+                    and not is_cursor_transition
+                    and rng.random() < stride_jitter
+                ):
+                    skipped_prev = True
+                    continue
+                skipped_prev = False
+                prev_cursor_visible = cur_vis_raw if isinstance(cur_vis_raw, bool) else prev_cursor_visible
 
                 try:
                     t_start_val = float(row.get("t_start")) if row.get("t_start") is not None else win_idx * 0.2
@@ -1454,6 +1487,7 @@ def format_stateful_dataset(
     min_pack_ticks: int = 8,
     telemetry_dropout: float = 0.25,
     action_dropout: float = 0.35,
+    stride_jitter: float = 0.0,
     hi_res_menus: bool = True,
     skip_stale_dxgi: bool = True,
     distill_dir: Path | None = None,
@@ -1471,6 +1505,8 @@ def format_stateful_dataset(
     """
     if not (0.0 <= val_ratio < 0.5):
         raise ValueError(f"val_ratio must be in [0.0, 0.5), got {val_ratio!r}.")
+    if not (0.0 <= stride_jitter <= 1.0):
+        raise ValueError(f"stride_jitter must be in [0.0, 1.0], got {stride_jitter!r}.")
 
     sessions = discover_sessions(raw_dir)
     if not sessions:
@@ -1531,9 +1567,10 @@ def format_stateful_dataset(
                 jpeg_quality=jpeg_quality,
                 pack_ticks=pack_ticks,
                 min_pack_ticks=min_pack_ticks,
-                # Keep held-out validation clean (zero random dropout) for deterministic eval
+                # Keep held-out validation clean (zero random dropout/jitter) for deterministic eval
                 telemetry_dropout=0.0 if is_val else telemetry_dropout,
                 action_dropout=0.0 if is_val else action_dropout,
+                stride_jitter=0.0 if is_val else stride_jitter,
                 hi_res_menus=hi_res_menus,
                 skip_stale_dxgi=skip_stale_dxgi,
                 annotations_by_window=annotations,
@@ -1687,6 +1724,16 @@ def main(argv: list[str] | None = None) -> int:
         help="Action-history dropout probability on non-final turns in --stateful mode (default: 0.35).",
     )
     parser.add_argument(
+        "--stride-jitter",
+        type=float,
+        default=0.0,
+        help=(
+            "Optional latency-hardening single-tick skip probability in --stateful mode "
+            "(e.g. 0.45 mixes 200 ms & 400 ms steps -> ~290-300 ms avg matching 3.2 Hz 12B; "
+            "never skips consecutive ticks, thoughts, threat escalations, or menu transitions)."
+        ),
+    )
+    parser.add_argument(
         "--val-ratio",
         type=float,
         default=0.0,
@@ -1712,6 +1759,7 @@ def main(argv: list[str] | None = None) -> int:
             pack_ticks=args.pack_ticks,
             telemetry_dropout=args.telemetry_dropout,
             action_dropout=args.action_dropout,
+            stride_jitter=args.stride_jitter,
             skip_stale_dxgi=not args.include_stale_dxgi,
             distill_dir=args.distill_dir,
             jpeg_chroma=args.jpeg_chroma,

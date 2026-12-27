@@ -504,3 +504,64 @@ def test_stateful_zone_a_parity_no_action_leakage_thought_protection_and_session
     # Held-out validation turns must have zero random action dropout
     val_traj = json.loads(val_path.read_text(encoding="utf-8").strip())
     assert all(not t["action_history_masked"] for t in val_traj["turns"])
+
+
+def test_stateful_stride_jitter_bounds_and_event_protection(tmp_path: Path):
+    """Verify stride_jitter mixes 200ms/400ms gaps (never >=600ms) while preserving thoughts, threat shifts, and menu edges."""
+    raw_dir = tmp_path / "raw" / "palworld_jitter"
+    distill_dir = tmp_path / "distill"
+    distill_dir.mkdir(parents=True)
+    _make_synthetic_session(raw_dir, n_ticks=24)
+
+    # Tick 5: distilled thought (T0); Tick 13: threat escalation T4; Tick 10 is CUR:FREE menu entry in helper
+    anns = [
+        {
+            "assistant": "<|channel>thought\nChecking inventory.\n<channel|><|action_start|> 10 0 0 ; W ; W ; W ; W ; W ; W <|action_end|>",
+            "meta": {
+                "window_idx": 5,
+                "session_dir": str(raw_dir),
+                "ui_mode": "gameplay",
+                "event_type": "world_explore",
+                "threat_level": "T0",
+            },
+        },
+        {
+            "assistant": "<|channel>thought\nAmbush hit!\n<channel|><|action_start|> 10 0 0 ; W ; W ; W ; W ; W ; W <|action_end|>",
+            "meta": {
+                "window_idx": 13,
+                "session_dir": str(raw_dir),
+                "ui_mode": "gameplay",
+                "event_type": "combat_damage_taken",
+                "threat_level": "T4",
+            },
+        },
+    ]
+    (distill_dir / "train_gemma4.jsonl").write_text(
+        "\n".join(json.dumps(r) for r in anns) + "\n", encoding="utf-8"
+    )
+
+    out_dir = tmp_path / "fmt_jitter"
+    manifest = format_stateful_dataset(
+        raw_dir=raw_dir,
+        out_dir=out_dir,
+        pack_ticks=24,
+        min_pack_ticks=8,
+        telemetry_dropout=0.0,
+        action_dropout=0.0,
+        stride_jitter=1.0,  # Maximum skip rate: tests hard non-consecutive + protection guarantees
+        distill_dir=distill_dir,
+    )
+    traj = json.loads(manifest.read_text(encoding="utf-8").strip())
+    kept_idxs = [t["window_idx"] for t in traj["turns"]]
+
+    # Must skip some ticks (stride=2) while NEVER skipping two in a row (max window_idx delta == 2)
+    deltas = [b - a for a, b in zip(kept_idxs, kept_idxs[1:], strict=False)]
+    assert 2 in deltas
+    assert max(deltas) <= 2
+
+    # Protected ticks MUST all survive even at stride_jitter=1.0
+    assert 0 in kept_idxs   # trajectory start
+    assert 5 in kept_idxs   # distilled thought
+    assert 10 in kept_idxs  # CUR:FREE menu entry
+    assert 11 in kept_idxs  # CUR:FREE -> LOCK menu exit
+    assert 13 in kept_idxs  # T4 threat transition
