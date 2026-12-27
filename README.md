@@ -43,7 +43,7 @@ Standard OpenAI `/v1/chat/completions` servers re-send base64 JPEGs and drop pri
   <img src="assets/echosight_v060_architecture.png" alt="EchoSight Stateful Gemma 4 12B Split-Layer SWA Architecture & RF-007 Benchmarks" width="960" />
 </p>
 
-Full reproducible hardware logs live in [RESEARCH_FINDINGS.md](RESEARCH_FINDINGS.md) (`RF-001`–`RF-008`), and the locked 3-layer spec lives in [docs/STATEFUL_V1_HARNESS_PLAN.md](docs/STATEFUL_V1_HARNESS_PLAN.md).
+Full reproducible hardware logs live in [RESEARCH_FINDINGS.md](RESEARCH_FINDINGS.md) (`RF-001`–`RF-008`), the locked 3-layer spec lives in [docs/STATEFUL_V1_HARNESS_PLAN.md](docs/STATEFUL_V1_HARNESS_PLAN.md), and the 4-phase training &amp; quantization roadmap lives in [docs/FINETUNING_AND_QUANTIZATION_PLAN.md](docs/FINETUNING_AND_QUANTIZATION_PLAN.md).
 
 ---
 
