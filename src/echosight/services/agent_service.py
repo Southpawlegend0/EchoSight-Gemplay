@@ -215,6 +215,7 @@ class AgentRunConfig:
     gameplay_img_tokens: int = 192
     hires_menu_tokens: int = 266
     no_audio: bool = False
+    enable_thought_tiers: bool = False
     zeroshot_prompt: bool = False
     overrun_smooth_slices: int = 6
     jsonl_log_path: Path | None = None
@@ -937,6 +938,8 @@ class AgentService:
             last_keys: tuple[str, ...] = ()
             last_sig = ""
             last_threat: str | None = None
+            last_thought_norm = ""
+            force_reset_next = False
             last_n_past = int(init_res.get("zone_a_pos", 0))
             last_dxgi_ts: float | None = None
             last_pause_note = ""
@@ -1088,7 +1091,17 @@ class AgentService:
                     n_ctx=cfg.swa_config.ctx_size,
                 )
                 dec = arbiter.safe_step(obs)
-                header = dec.format_header(think_override="L0")
+                use_thought = (
+                    bool(cfg.enable_thought_tiers)
+                    and dec.think in ("L1", "L2")
+                    and dec.threat_base != "T4"
+                )
+                header = dec.format_header() if use_thought else dec.format_header(think_override="L0")
+                tick_max_tokens = (
+                    max(8, int(cfg.max_tokens)) + max(16, int(dec.thought_max_tokens)) + 24
+                    if use_thought
+                    else max(8, int(cfg.max_tokens))
+                )
 
                 if is_live and dec.flush_action_chunk:
                     _release_now()
@@ -1111,13 +1124,15 @@ class AgentService:
                     )
                 frame_in = np.ascontiguousarray(frame_in, dtype=np.uint8)
 
+                do_reset = (dec.kv_action == "RESET_ZONE_B") or force_reset_next
+                force_reset_next = False
                 res = runner.tick(
                     [frame_in],
                     mono_f32,
                     header,
-                    max_tokens=max(8, int(cfg.max_tokens)),
-                    l0_prefill=True,
-                    reset_first=(dec.kv_action == "RESET_ZONE_B"),
+                    max_tokens=tick_max_tokens,
+                    l0_prefill=(not use_thought),
+                    reset_first=do_reset,
                     stop_str="<|action_end|>",
                 )
                 if safety_hit_event.is_set() or self._stop_requested.is_set():
@@ -1138,6 +1153,15 @@ class AgentService:
                     continue
 
                 raw_text = str(res.get("text") or "")
+                if use_thought and "<|channel>thought" in raw_text:
+                    th_body = raw_text.split("<|channel>thought", 1)[1].split("<channel|>", 1)[0]
+                    th_norm = " ".join(th_body.lower().split())
+                    if th_norm and th_norm == last_thought_norm and dec.ctrl in ("LOOP_WARN", "RECOVERY_1", "MENU_STUCK"):
+                        force_reset_next = True
+                        last_thought_norm = ""
+                        self._on_log(f"[GEMPLAY] T{tick_idx:04d} repeated recovery thought — scheduling RSTB next tick.")
+                    else:
+                        last_thought_norm = th_norm
                 ttft_ms = float(res.get("ttft_ms", 0.0))
                 decode_ms = float(res.get("decode_ms", 0.0))
                 e2e_ms = float(res.get("e2e_ms", 0.0))

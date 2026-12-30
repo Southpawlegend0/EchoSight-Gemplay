@@ -2,3 +2,4 @@
 - combat: combat_detect, combat_engage, combat_reload, combat_cover, combat_evade, combat_heal, stealth_hide
 - world: world_interact, world_loot, world_craft, world_build, world_manage, puzzle_solve, audio_react
 - state: state_hazard, state_recover, state_death, state_menu, none
+- mouse sign: negative `dX` = LEFT, positive `dX` = RIGHT; negative `dY` = UP, positive `dY` = DOWN

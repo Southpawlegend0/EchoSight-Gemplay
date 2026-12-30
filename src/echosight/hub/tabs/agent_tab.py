@@ -8,6 +8,7 @@ import threading
 import time
 import tkinter as tk
 import weakref
+from tkinter import filedialog
 
 import customtkinter as ctk
 
@@ -55,6 +56,11 @@ class AgentTab(ctk.CTkFrame):
         self.swa_img_tok_var = tk.StringVar(value=str(s.swa_runner_image_max_tokens))
         self.swa_async_mtp_var = tk.BooleanVar(value=s.swa_runner_async_mtp)
         self.swa_full_var = tk.BooleanVar(value=s.swa_runner_swa_full)
+        self.swa_temp_var = tk.StringVar(value=f"{s.swa_runner_sample_temp:g}")
+        self.swa_top_p_var = tk.StringVar(value=f"{s.swa_runner_sample_top_p:g}")
+        self.swa_top_k_var = tk.StringVar(value=str(s.swa_runner_sample_top_k))
+        self.swa_topk1_var = tk.BooleanVar(value=s.swa_runner_logits_topk1)
+        self.swa_enable_thoughts_var = tk.BooleanVar(value=s.swa_runner_enable_thoughts)
         self._swa_runner: EchoSightSWARunner | None = None
         self._swa_lock = threading.Lock()
         self._swa_generation = 0
@@ -195,7 +201,7 @@ class AgentTab(ctk.CTkFrame):
         self.agent_delta_menu = ctk.CTkOptionMenu(
             self.session_row,
             variable=self.agent_max_delta_var,
-            values=["60", "90", "120", "180", "240"],
+            values=["60", "90", "120", "180", "240", "360", "480", "600"],
             width=72,
         )
         self.agent_delta_menu.pack(side="left", padx=(0, 14), pady=9)
@@ -368,8 +374,16 @@ class AgentTab(ctk.CTkFrame):
                 inner,
                 textvariable=self.swa_model_var,
                 placeholder_text="Auto-detects cached Gemma 4 12B QAT + mmproj + MTP",
-                width=420,
-            ).grid(row=1, column=1, columnspan=2, pady=4, sticky="ew")
+                width=360,
+            ).grid(row=1, column=1, pady=4, sticky="ew", padx=(0, 6))
+            ctk.CTkButton(
+                inner,
+                text="Browse…",
+                width=78,
+                fg_color=self.ctx.theme.bg_btn_secondary,
+                hover_color=self.ctx.theme.bg_btn_secondary_hover,
+                command=self._browse_swa_model,
+            ).grid(row=1, column=2, pady=4, sticky="w")
             ctk.CTkLabel(inner, text="ROCm Device & Vision Budget:", width=195, anchor="w").grid(
                 row=2, column=0, pady=4, sticky="w"
             )
@@ -393,6 +407,29 @@ class AgentTab(ctk.CTkFrame):
                 opts_row,
                 text="--swa-full (OFF = 1024-tok ring)",
                 variable=self.swa_full_var,
+                command=self._save,
+            ).pack(side="left")
+            ctk.CTkLabel(inner, text="Sampling & Argmax:", width=195, anchor="w").grid(
+                row=3, column=0, pady=4, sticky="w"
+            )
+            samp_row = ctk.CTkFrame(inner, fg_color="transparent")
+            samp_row.grid(row=3, column=1, columnspan=2, pady=4, sticky="ew")
+            ctk.CTkLabel(samp_row, text="Temp (0=greedy):").pack(side="left", padx=(0, 4))
+            ctk.CTkEntry(samp_row, textvariable=self.swa_temp_var, width=58).pack(side="left", padx=(0, 10))
+            ctk.CTkLabel(samp_row, text="Top-P:").pack(side="left", padx=(0, 4))
+            ctk.CTkEntry(samp_row, textvariable=self.swa_top_p_var, width=58).pack(side="left", padx=(0, 10))
+            ctk.CTkLabel(samp_row, text="Top-K:").pack(side="left", padx=(0, 4))
+            ctk.CTkEntry(samp_row, textvariable=self.swa_top_k_var, width=52).pack(side="left", padx=(0, 14))
+            ctk.CTkSwitch(
+                samp_row,
+                text="Logits Top-1 (greedy speedup)",
+                variable=self.swa_topk1_var,
+                command=self._save,
+            ).pack(side="left", padx=(0, 14))
+            ctk.CTkSwitch(
+                samp_row,
+                text="L1/L2 Thought (menus/recovery)",
+                variable=self.swa_enable_thoughts_var,
                 command=self._save,
             ).pack(side="left")
         else:
@@ -552,6 +589,7 @@ class AgentTab(ctk.CTkFrame):
                 max_delta=max_delta,
                 gameplay_img_tokens=gameplay_tok,
                 hires_menu_tokens=hires_tok,
+                enable_thought_tiers=bool(self.swa_enable_thoughts_var.get()),
                 jsonl_log_path=log_path,
                 monitor_idx=s.monitor_idx,
                 device_idx=s.device_idx,
@@ -640,6 +678,11 @@ class AgentTab(ctk.CTkFrame):
         self.swa_img_tok_var.set(str(s.swa_runner_image_max_tokens))
         self.swa_async_mtp_var.set(s.swa_runner_async_mtp)
         self.swa_full_var.set(s.swa_runner_swa_full)
+        self.swa_temp_var.set(f"{s.swa_runner_sample_temp:g}")
+        self.swa_top_p_var.set(f"{s.swa_runner_sample_top_p:g}")
+        self.swa_top_k_var.set(str(s.swa_runner_sample_top_k))
+        self.swa_topk1_var.set(s.swa_runner_logits_topk1)
+        self.swa_enable_thoughts_var.set(s.swa_runner_enable_thoughts)
         self.api_url_var.set(s.api_base_url)
         self.api_model_var.set(s.api_model_name)
         self.api_key_var.set(s.api_key)
@@ -679,6 +722,23 @@ class AgentTab(ctk.CTkFrame):
             s.swa_runner_image_max_tokens = 192
         s.swa_runner_async_mtp = bool(self.swa_async_mtp_var.get())
         s.swa_runner_swa_full = bool(self.swa_full_var.get())
+        try:
+            s.swa_runner_sample_temp = max(0.0, min(2.0, float(self.swa_temp_var.get().strip() or "0")))
+        except ValueError:
+            s.swa_runner_sample_temp = 0.0
+        try:
+            s.swa_runner_sample_top_p = max(0.01, min(1.0, float(self.swa_top_p_var.get().strip() or "0.95")))
+        except ValueError:
+            s.swa_runner_sample_top_p = 0.95
+        try:
+            s.swa_runner_sample_top_k = max(0, min(256, int(self.swa_top_k_var.get().strip() or "40")))
+        except ValueError:
+            s.swa_runner_sample_top_k = 40
+        s.swa_runner_logits_topk1 = bool(self.swa_topk1_var.get())
+        s.swa_runner_enable_thoughts = bool(self.swa_enable_thoughts_var.get())
+        self.swa_temp_var.set(f"{s.swa_runner_sample_temp:g}")
+        self.swa_top_p_var.set(f"{s.swa_runner_sample_top_p:g}")
+        self.swa_top_k_var.set(str(s.swa_runner_sample_top_k))
         s.api_base_url = safe_api_url
         s.api_model_name = self.api_model_var.get().strip() or s.api_model_name
         s.api_key = self.api_key_var.get().strip()
@@ -767,12 +827,33 @@ class AgentTab(ctk.CTkFrame):
 
         threading.Thread(target=_worker, name="EchoSightAgentPing", daemon=True).start()
 
+    def _browse_swa_model(self) -> None:
+        chosen = filedialog.askopenfilename(
+            title="Select Gemma 4 12B GGUF Model",
+            filetypes=[("GGUF models", "*.gguf"), ("All files", "*.*")],
+        )
+        if chosen:
+            self.swa_model_var.set(chosen)
+            self._save()
+
     def _build_swa_config(self) -> SWARunnerConfig:
         s = self.ctx.settings
         try:
             img_tok = int(self.swa_img_tok_var.get().strip())
         except ValueError:
             img_tok = 192
+        try:
+            sample_temp = max(0.0, min(2.0, float(self.swa_temp_var.get().strip() or "0")))
+        except ValueError:
+            sample_temp = 0.0
+        try:
+            sample_top_p = max(0.01, min(1.0, float(self.swa_top_p_var.get().strip() or "0.95")))
+        except ValueError:
+            sample_top_p = 0.95
+        try:
+            sample_top_k = max(0, min(256, int(self.swa_top_k_var.get().strip() or "40")))
+        except ValueError:
+            sample_top_k = 40
         return SWARunnerConfig(
             runner_exe=self.swa_exe_var.get().strip() or DEFAULT_SWA_RUNNER_EXE,
             model_path=self.swa_model_var.get().strip(),
@@ -784,6 +865,10 @@ class AgentTab(ctk.CTkFrame):
             mtp_n_max=s.swa_runner_mtp_n_max,
             async_mtp=bool(self.swa_async_mtp_var.get()),
             swa_full=bool(self.swa_full_var.get()),
+            sample_temp=sample_temp,
+            sample_top_p=sample_top_p,
+            sample_top_k=sample_top_k,
+            logits_topk1=bool(self.swa_topk1_var.get()),
         )
 
     def _is_swa_running(self) -> bool:

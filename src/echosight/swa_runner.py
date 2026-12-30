@@ -84,6 +84,10 @@ class SWARunnerConfig:
     mtp_n_max: int = 6
     async_mtp: bool = True
     swa_full: bool = False
+    sample_temp: float = 0.0
+    sample_top_p: float = 0.95
+    sample_top_k: int = 40
+    logits_topk1: bool = False
 
     def resolve_paths(self) -> tuple[str, str, str, str]:
         auto_model, auto_mmproj, auto_mtp = autodetect_gemma4_ggufs()
@@ -171,6 +175,20 @@ class EchoSightSWARunner:
         else:
             env["ECHOSIGHT_ASYNC_MTP"] = "0"
             env["LLAMA_MTP_OVERLAP_TARGET"] = "0"
+        if cfg.sample_temp > 0.0:
+            env["ECHOSIGHT_TEMP"] = f"{cfg.sample_temp:.3f}"
+            env["ECHOSIGHT_TOP_P"] = f"{cfg.sample_top_p:.3f}"
+            env["ECHOSIGHT_TOP_K"] = str(int(cfg.sample_top_k))
+            env["ECHOSIGHT_LOGITS_TOPK"] = "0"
+            env["LLAMA_LOGITS_TOPK"] = "0"
+        else:
+            env["ECHOSIGHT_TEMP"] = "0"
+            if cfg.logits_topk1:
+                env["ECHOSIGHT_LOGITS_TOPK"] = "1"
+                env["LLAMA_LOGITS_TOPK"] = "1"
+            else:
+                env["ECHOSIGHT_LOGITS_TOPK"] = "0"
+                env["LLAMA_LOGITS_TOPK"] = "0"
         creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         try:
             self.proc = subprocess.Popen(  # noqa: S603

@@ -886,12 +886,71 @@ def compress_chunk_events(chunk: Sequence[TickRecord]) -> str:
     return "\n".join(lines) if lines else "(no notable key/pan/scroll events; low-amplitude input only)"
 
 
+def detect_arbiter_recovery_windows(
+    session_dir: Path,
+    chunk: Sequence[TickRecord],
+) -> set[int]:
+    """Replay DeterministicArbiter on a chunk's frames/inputs to flag recovery windows.
+
+    Returns window_idx values where `ctrl` is `STALL`, `LOOP_WARN`, `RECOVERY_1`, or `MENU_STUCK`.
+    Gracefully skips unreadable/missing frames so unit tests and frame-less callers stay unaffected.
+    """
+    if not chunk:
+        return set()
+    try:
+        import numpy as np
+        from PIL import Image
+
+        from echosight.arbiter import ArbiterConfig, DeterministicArbiter, TickObservation, downsample_gray
+    except Exception:
+        return set()
+
+    arb = DeterministicArbiter(ArbiterConfig())
+    flagged: set[int] = set()
+    prev_dx, prev_dy = 0, 0
+    prev_keys: tuple[str, ...] = ()
+    prev_sig = ""
+    for rec in chunk:
+        if not rec.frame_rel:
+            continue
+        fpath = session_dir / rec.frame_rel
+        if not fpath.is_file():
+            continue
+        try:
+            with Image.open(fpath) as pil_img:
+                img = np.asarray(pil_img.convert("L"), dtype=np.uint8)
+        except Exception:
+            continue
+        gray = downsample_gray(img)
+        obs = TickObservation(
+            t_s=float(rec.t_start),
+            frame_gray_small=gray,
+            audio_stereo=np.zeros((0, 2), dtype=np.int16),
+            cursor_visible=None,
+            stale_dxgi=bool(rec.stale_dxgi),
+            last_dx=prev_dx,
+            last_dy=prev_dy,
+            last_keys=prev_keys,
+            last_action_sig=prev_sig,
+        )
+        dec = arb.safe_step(obs)
+        if dec.ctrl in ("STALL", "LOOP_WARN", "RECOVERY_1", "MENU_STUCK"):
+            flagged.add(int(rec.window_idx))
+        prev_dx = int(rec.total_dx)
+        prev_dy = int(rec.total_dy)
+        prev_keys = tuple(sorted(rec.active_keys))
+        prev_sig = rec.action_token
+    return flagged
+
+
 def select_target_windows(
     chunk: Sequence[TickRecord],
     max_targets: int = MAX_TARGETS_PER_CHUNK,
     max_idle_targets: int = MAX_IDLE_TARGETS_PER_CHUNK,
+    *,
+    recovery_window_indices: frozenset[int] | set[int] | None = None,
 ) -> list[TickRecord]:
-    """Select up to `max_targets` spaced, non-stale target windows prioritizing clicks & UI keys."""
+    """Select up to `max_targets` spaced, non-stale target windows prioritizing recovery, clicks & UI keys."""
     valid = [r for r in chunk if not r.stale_dxgi]
     if not valid or max_targets <= 0:
         return []
@@ -902,7 +961,11 @@ def select_target_windows(
         prev_keys_by_idx[r.window_idx] = prev_keys
         prev_keys = r.active_keys
 
+    rec_set = recovery_window_indices or frozenset()
+
     def _priority(rec: TickRecord) -> tuple[int, int]:
+        if rec.window_idx in rec_set:
+            return (5, 0)
         pressed = rec.active_keys - prev_keys_by_idx.get(rec.window_idx, frozenset())
         if pressed & MOUSE_CLICK_KEYS:
             return (4, 3)
@@ -1539,7 +1602,10 @@ def prepare_session(
             _emit(f"[{idx + 1}/{len(raw_chunks)}] Skipped {chunk_id} (idle {idle_ratio * 100:.1f}%)", on_progress)
             continue
 
-        targets = select_target_windows(chunk, max_targets=max_targets)
+        rec_wins = detect_arbiter_recovery_windows(session_dir, chunk)
+        targets = select_target_windows(
+            chunk, max_targets=max_targets, recovery_window_indices=rec_wins
+        )
         if not targets:
             skipped_chunks.append(
                 {
@@ -1884,7 +1950,10 @@ def prepare_multi_session(
                     }
                 )
                 continue
-            targets = select_target_windows(chunk, max_targets=max_targets)
+            rec_wins = detect_arbiter_recovery_windows(sdir, chunk)
+            targets = select_target_windows(
+                chunk, max_targets=max_targets, recovery_window_indices=rec_wins
+            )
             if not targets:
                 all_skipped.append(
                     {
@@ -2138,7 +2207,9 @@ def build_teacher_system_instruction(
         "using 1-2 short sentences (<=35 words) in an Observation -> Immediate Intent pattern. NEVER use "
         "meta or video-captioner phrasing ('In this frame', 'The player', 'At 00:14', 'Based on the video', "
         "'window_idx'). Do NOT transcribe raw mouse deltas or key token syntax, but ensure the stated "
-        "intent is consistent with the compressed input summary at that video_time.\n"
+        "intent is consistent with the compressed input summary at that video_time. "
+        "Mouse sign convention: negative dX = turn/look/move LEFT, positive dX = turn/look/move RIGHT; "
+        "negative dY = UP, positive dY = DOWN.\n"
         "3. Watch for STALE_DXGI notes in the input summary; treat stale timestamps as frozen frames "
         "and never speculate about motion during them.\n"
         "4. Beware transient HUD/UI warning banners (e.g., placement ghost warnings, reload/cooldown "

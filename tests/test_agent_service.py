@@ -651,3 +651,58 @@ def test_action_chunk_player_overrun_smoothing() -> None:
         assert all(c[3] == ("W",) for c in injector.calls[6:9])
     finally:
         player.stop()
+
+
+def test_agent_service_thought_tiers_and_max_delta() -> None:
+    """Opt-in L1/L2 thoughts open prefill & boost max_tokens on CUR:FREE entry, and respect max_delta=480."""
+    hotkeys = _EventHotkeys()
+    stopped = threading.Event()
+    calls: list[dict] = []
+
+    class _RecordingRunner(_FakeRunner):
+        def tick(self, images_rgb, audio_f32, user_text, **kwargs) -> dict:
+            calls.append({"user_text": user_text, **kwargs})
+            if len(calls) >= 2:
+                hotkeys.trigger_f10()
+            return super().tick(images_rgb, audio_f32, user_text, **kwargs)
+
+    runner = _RecordingRunner(
+        [
+            "<|channel>thought\nOpening inventory.\n<channel|>T0 <|action_start|> 360 0 0 ; LMB ; LMB ; None ; None ; None ; None <|action_end|>",
+            "T0 <|action_start|> 400 0 0 ; None ; None ; None ; None ; None ; None <|action_end|>",
+        ]
+    )
+    injector = _FakeInjector(dry_run=True)
+    svc = AgentService(
+        runner_factory=lambda _cfg: runner,
+        capturer_factory=lambda _m, _f, _d: _FakeCapturer(),
+        audio_factory=lambda _n: _FakeAudio(),
+        injector_factory=lambda _dr: injector,
+        hotkey_factory=lambda **_kw: hotkeys,
+        fg_window_fn=lambda: {"exe": "Palworld-Win64-Shipping.exe", "title": "Palworld"},
+        cursor_fn=lambda: {"cursor_x": 640, "cursor_y": 360, "cursor_visible": True},
+        safety_scan_fn=lambda **_kw: [],
+    )
+    cfg = AgentRunConfig(
+        game="palworld",
+        dry_run=True,
+        max_delta=480,
+        enable_thought_tiers=True,
+        audio_chimes_enabled=False,
+    )
+    assert svc.start(cfg, on_stopped=stopped.set)
+    deadline = time.perf_counter() + 2.0
+    while svc.status().phase != "PAUSED" and time.perf_counter() < deadline:
+        time.sleep(0.01)
+    hotkeys.trigger_f9()
+    assert stopped.wait(timeout=5.0)
+    svc.join(timeout=5.0)
+
+    assert len(calls) >= 2
+    assert "FREE" in calls[0]["user_text"] and "L2" in calls[0]["user_text"]
+    assert calls[0]["l0_prefill"] is False
+    assert calls[0]["max_tokens"] == 44 + 80 + 24
+    assert "L0" in calls[1]["user_text"]
+    assert calls[1]["l0_prefill"] is True
+    assert calls[1]["max_tokens"] == 44
+

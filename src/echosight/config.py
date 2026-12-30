@@ -385,6 +385,11 @@ class HubSettings:
     swa_runner_mtp_n_max: int = 6
     swa_runner_async_mtp: bool = True
     swa_runner_swa_full: bool = False
+    swa_runner_sample_temp: float = 0.0
+    swa_runner_sample_top_p: float = 0.95
+    swa_runner_sample_top_k: int = 40
+    swa_runner_logits_topk1: bool = False
+    swa_runner_enable_thoughts: bool = False
     api_base_url: str = "https://api.openai.com/v1"
     api_model_name: str = "gpt-4o-mini"
     api_key: str = ""
@@ -561,6 +566,23 @@ def _clamp_settings(settings: HubSettings) -> HubSettings:
     settings.swa_runner_mtp_n_max = _coerce_bounded_int(
         settings.swa_runner_mtp_n_max, defaults.swa_runner_mtp_n_max, 0, 12
     )
+    settings.swa_runner_sample_temp = (
+        round(max(0.0, min(2.0, float(settings.swa_runner_sample_temp))), 3)
+        if not isinstance(settings.swa_runner_sample_temp, bool)
+        and isinstance(settings.swa_runner_sample_temp, (int, float))
+        and math.isfinite(float(settings.swa_runner_sample_temp))
+        else defaults.swa_runner_sample_temp
+    )
+    settings.swa_runner_sample_top_p = (
+        round(max(0.01, min(1.0, float(settings.swa_runner_sample_top_p))), 3)
+        if not isinstance(settings.swa_runner_sample_top_p, bool)
+        and isinstance(settings.swa_runner_sample_top_p, (int, float))
+        and math.isfinite(float(settings.swa_runner_sample_top_p))
+        else defaults.swa_runner_sample_top_p
+    )
+    settings.swa_runner_sample_top_k = _coerce_bounded_int(
+        settings.swa_runner_sample_top_k, defaults.swa_runner_sample_top_k, 0, 256
+    )
     settings.overlay_custom_x = _coerce_optional_int(settings.overlay_custom_x)
     settings.overlay_custom_y = _coerce_optional_int(settings.overlay_custom_y)
     if settings.overlay_position not in ("top-left", "top-right", "bottom-left", "bottom-right", "custom"):
@@ -592,6 +614,8 @@ def _clamp_settings(settings: HubSettings) -> HubSettings:
         "mtp_speculative_enabled",
         "swa_runner_async_mtp",
         "swa_runner_swa_full",
+        "swa_runner_logits_topk1",
+        "swa_runner_enable_thoughts",
         "mic_thinkaloud_enabled",
         "include_mic_narration_in_distill",
         "distill_local_auto_collect",

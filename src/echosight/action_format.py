@@ -14,6 +14,24 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 
 _STRICT_INT_RE = re.compile(r"^[+-]?\d+$", re.ASCII)
+_MOUSE_BUCKET_RE = re.compile(r"^([NP])([1-8])$")
+_RLE_SLICE_RE = re.compile(r"^([1-6])x(.+)$")
+
+# Symmetric log-scaled mouse delta buckets: (upper_inclusive_abs_px_or_None, rank_str, midpoint_px)
+MOUSE_BUCKET_BOUNDS: tuple[tuple[int | None, str, int], ...] = (
+    (3, "1", 2),
+    (9, "2", 6),
+    (20, "3", 15),
+    (45, "4", 32),
+    (95, "5", 68),
+    (190, "6", 140),
+    (360, "7", 265),
+    (None, "8", 450),
+)
+_BUCKET_MIDPOINT: dict[str, int] = {"0": 0}
+for _ub, _rk, _mid in MOUSE_BUCKET_BOUNDS:
+    _BUCKET_MIDPOINT[f"P{_rk}"] = _mid
+    _BUCKET_MIDPOINT[f"N{_rk}"] = -_mid
 
 ACTION_START = "<|action_start|>"
 ACTION_END = "<|action_end|>"
@@ -88,6 +106,73 @@ def format_action_token(
     return f"{ACTION_START} {body} {ACTION_END}"
 
 
+def encode_mouse_bucket(delta: int) -> str:
+    """Encode an integer pixel delta into a symmetric atomic log-scaled bucket token (`0`, `P1..P8`, `N1..N8`)."""
+    val = int(delta)
+    if val == 0:
+        return "0"
+    sign = "P" if val > 0 else "N"
+    mag = abs(val)
+    for upper, rank, _mid in MOUSE_BUCKET_BOUNDS:
+        if upper is None or mag <= upper:
+            return f"{sign}{rank}"
+    return f"{sign}8"
+
+
+def decode_mouse_bucket(token: str) -> int | None:
+    """Decode an atomic mouse bucket token (`0`, `P1..P8`, `N1..N8`) to its representative pixel midpoint."""
+    tok = token.strip()
+    if tok in _BUCKET_MIDPOINT:
+        return _BUCKET_MIDPOINT[tok]
+    return None
+
+
+def _parse_delta_token(token: str, *, strict: bool) -> int:
+    tok = token.strip()
+    if _MOUSE_BUCKET_RE.fullmatch(tok):
+        val = decode_mouse_bucket(tok)
+        if val is not None:
+            return val
+    if strict and not _STRICT_INT_RE.fullmatch(tok):
+        raise ValueError(f"Invalid integer token in strict mode: {token!r}")
+    return int(tok)
+
+
+def format_action_token_v2(
+    dx: int,
+    dy: int,
+    dz: int,
+    key_slices: Sequence[Sequence[str]],
+    *,
+    mouse_buckets: bool = True,
+    rle_keys: bool = True,
+) -> str:
+    """Serialize a 200 ms action window with optional atomic log mouse buckets and/or RLE key slices."""
+    if len(key_slices) != 6:
+        raise ValueError(f"Expected 6 key slices per 200 ms window, got {len(key_slices)}")
+    dx_s = encode_mouse_bucket(dx) if mouse_buckets else str(int(dx))
+    dy_s = encode_mouse_bucket(dy) if mouse_buckets else str(int(dy))
+    dz_s = str(int(dz))
+
+    raw_slices = [" ".join(keys) if keys else NONE_KEY_TOKEN for keys in key_slices]
+    if rle_keys:
+        rle_parts: list[str] = []
+        cur = raw_slices[0]
+        count = 1
+        for nxt in raw_slices[1:]:
+            if nxt == cur:
+                count += 1
+            else:
+                rle_parts.append(f"{count}x{cur}" if count > 1 else cur)
+                cur = nxt
+                count = 1
+        rle_parts.append(f"{count}x{cur}" if count > 1 else cur)
+        body = f"{dx_s} {dy_s} {dz_s} ; " + " ; ".join(rle_parts)
+    else:
+        body = f"{dx_s} {dy_s} {dz_s} ; " + " ; ".join(raw_slices)
+    return f"{ACTION_START} {body} {ACTION_END}"
+
+
 def format_subticks_as_action_token(subticks: Sequence[SubTick]) -> str:
     """Aggregate 6 raw 30 Hz sub-ticks into a single Lumine action token string."""
     if len(subticks) != 6:
@@ -122,19 +207,17 @@ def parse_action_token(token: str, *, strict: bool = False) -> ActionWindow:
             text = text[: text.find(ACTION_END)].strip()
 
     parts = [p.strip() for p in text.split(";")]
-    if len(parts) != 7:
+    if len(parts) < 2 or len(parts) > 7:
         raise ValueError(
-            f"Expected 7 semicolon-delimited fields (dX dY dZ + 6 key slices), got {len(parts)}: {token!r}"
+            f"Expected 2..7 semicolon-delimited fields (dX dY dZ + 6 raw or RLE key slices), got {len(parts)}: {token!r}"
         )
 
     delta_tokens = parts[0].split()
     if len(delta_tokens) != 3:
-        raise ValueError(f"Expected 3 integer mouse deltas (dX dY dZ), got {parts[0]!r}")
-    if strict:
-        for dt_tok in delta_tokens:
-            if not _STRICT_INT_RE.fullmatch(dt_tok):
-                raise ValueError(f"Invalid integer token in strict mode: {dt_tok!r}")
-    dx, dy, dz = int(delta_tokens[0]), int(delta_tokens[1]), int(delta_tokens[2])
+        raise ValueError(f"Expected 3 mouse deltas (dX dY dZ), got {parts[0]!r}")
+    dx = _parse_delta_token(delta_tokens[0], strict=strict)
+    dy = _parse_delta_token(delta_tokens[1], strict=strict)
+    dz = _parse_delta_token(delta_tokens[2], strict=strict)
 
     if strict:
         if not (_INT32_MIN <= dx <= _INT32_MAX and _INT32_MIN <= dy <= _INT32_MAX):
@@ -149,9 +232,15 @@ def parse_action_token(token: str, *, strict: bool = False) -> ActionWindow:
         valid_keys = KEY_BY_NAME
 
     slices: list[tuple[str, ...]] = []
-    for raw_slice in parts[1:]:
+    for raw_field in parts[1:]:
+        repeat = 1
+        raw_slice = raw_field.strip()
+        rle_match = _RLE_SLICE_RE.fullmatch(raw_slice)
+        if rle_match:
+            repeat = int(rle_match.group(1))
+            raw_slice = rle_match.group(2).strip()
         if not raw_slice or raw_slice == NONE_KEY_TOKEN:
-            slices.append(())
+            parsed_slice: tuple[str, ...] = ()
         else:
             names = tuple(raw_slice.split())
             if strict:
@@ -161,7 +250,13 @@ def parse_action_token(token: str, *, strict: bool = False) -> ActionWindow:
                     unknown = [k for k in names if k not in valid_keys]
                     if unknown:
                         raise ValueError(f"Unknown key name(s) in strict mode: {unknown!r}")
-            slices.append(names)
+            parsed_slice = names
+        slices.extend([parsed_slice] * repeat)
+
+    if len(slices) != 6:
+        raise ValueError(
+            f"Expected 6 total expanded key slices per 200 ms window, got {len(slices)}: {token!r}"
+        )
 
     return ActionWindow(dx=dx, dy=dy, dz=dz, slices=tuple(slices))
 

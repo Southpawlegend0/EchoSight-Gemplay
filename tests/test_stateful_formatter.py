@@ -74,7 +74,7 @@ def test_format_stateful_dataset_packs_trajectories_with_parity(tmp_path: Path):
     distill_dir.mkdir(parents=True)
     _make_synthetic_session(raw_dir, n_ticks=20)
 
-    # Provide 2 teacher annotations: tick 4 (normal thought, T0) and tick 15 (T4 damage lockout!)
+    # Provide 3 teacher annotations: tick 4 (normal thought, T0), tick 15 (empty-thought T4 lockout!), and tick 18 (empty-thought T0 L0!)
     ann_rows = [
         {
             "assistant": "<|channel>thought\nClear path ahead, sprinting forward.\n<channel|><|action_start|> 10 0 0 ; W ; W ; W ; W ; W ; W <|action_end|>",
@@ -87,13 +87,25 @@ def test_format_stateful_dataset_packs_trajectories_with_parity(tmp_path: Path):
             },
         },
         {
-            "assistant": "<|channel>thought\nTaking hit from boss, dodge now.\n<channel|><|action_start|> 10 0 0 ; W ; W ; W ; W ; W ; W <|action_end|>",
+            "assistant": "<|channel>thought\n<channel|><|action_start|> 10 0 0 ; W ; W ; W ; W ; W ; W <|action_end|>",
             "meta": {
                 "window_idx": 15,
                 "session_dir": str(raw_dir),
                 "ui_mode": "gameplay",
                 "event_type": "combat_evade",
                 "threat_level": "T4",
+                "needs_thought": False,
+            },
+        },
+        {
+            "assistant": "<|channel>thought\n<channel|><|action_start|> 10 0 0 ; W ; W ; W ; W ; W ; W <|action_end|>",
+            "meta": {
+                "window_idx": 18,
+                "session_dir": str(raw_dir),
+                "ui_mode": "gameplay",
+                "event_type": "movement_std",
+                "threat_level": "T0",
+                "needs_thought": False,
             },
         },
     ]
@@ -144,6 +156,10 @@ def test_format_stateful_dataset_packs_trajectories_with_parity(tmp_path: Path):
     assert turns[15]["threat"] == "T4"
     assert turns[15]["has_thought"] is False
     assert turns[15]["assistant"].startswith(f"{EMPTY_THOUGHT_PREFILL}T4 ")
+    # Tick 18 (empty-thought T0 L0 row) must also be retained so calm anchors override prior T4!
+    assert turns[18]["threat"] == "T0"
+    assert turns[18]["has_thought"] is False
+    assert turns[18]["assistant"].startswith(f"{EMPTY_THOUGHT_PREFILL}T0 ")
 
 
 def test_target_annotation_threat_level_validation_and_default():

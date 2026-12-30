@@ -30,7 +30,7 @@ from typing import Any, TextIO
 import cv2
 import numpy as np
 
-from echosight.action_format import parse_action_token
+from echosight.action_format import format_action_token_v2, parse_action_token, parse_threat_and_action_token
 from echosight.arbiter import (
     EMPTY_THOUGHT_PREFILL,
     ArbiterConfig,
@@ -58,6 +58,117 @@ _TRAILING_NUM_RE = re.compile(r"^(.*?)_(\d+)$")
 _DATE_EXACT_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _GEMMA4_THOUGHT_RE = re.compile(r"<\|channel>thought\n(?:(.*?)\n)?<channel\|>", re.DOTALL)
 _LEGACY_THOUGHT_RE = re.compile(r"<thought>(.*?)</thought>", re.DOTALL)
+
+
+_LEFT_WORDS_RE = re.compile(r"\b(?:turn|turning|look|looking|pan|panning)\s+left\b", re.IGNORECASE)
+_RIGHT_WORDS_RE = re.compile(r"\b(?:turn|turning|look|looking|pan|panning)\s+right\b", re.IGNORECASE)
+_RECOVERY_CTRLS: frozenset[str] = frozenset({"STALL", "LOOP_WARN", "RECOVERY_1", "MENU_STUCK"})
+_COMBAT_INTERACT_KEYS: frozenset[str] = frozenset({"LMB", "RMB", "F", "E", "Q", "R", "G", "X"})
+_WASD_KEYS: frozenset[str] = frozenset({"W", "A", "S", "D"})
+
+
+def has_thought_lr_sign_mismatch(thought: str, dx: int, *, min_abs_dx: int = 15) -> bool:
+    """Return True if a thought explicitly says turn/look/pan left/right contradicting `dx` sign."""
+    if abs(int(dx)) < min_abs_dx or not thought:
+        return False
+    said_left = bool(_LEFT_WORDS_RE.search(thought))
+    said_right = bool(_RIGHT_WORDS_RE.search(thought))
+    if said_left == said_right:
+        return False
+    return (said_left and dx > 0) or (said_right and dx < 0)
+
+
+def _trajectory_rebalance_copies(rec: dict[str, Any], rng: random.Random) -> int:
+    """Compute trajectory-level repeat/drop factor (0, 1, 2, or 4) for `stateful_v2` rebalancing."""
+    turns = rec.get("turns") or []
+    n = len(turns)
+    if n == 0:
+        return 0
+    game_low = str(rec.get("game") or "").lower()
+    has_recovery = False
+    has_thought = False
+    has_high_threat = False
+    has_combat_or_interact = False
+    has_portal_shot = False
+    has_menu_click = False
+    pure_none_turns = 0
+    pure_w_turns = 0
+    wasd_only_turns = 0
+    dx_zero_turns = 0
+
+    for t in turns:
+        if t.get("ctrl") in _RECOVERY_CTRLS:
+            has_recovery = True
+        if t.get("has_thought"):
+            has_thought = True
+        if t.get("threat") in ("T3", "T4"):
+            has_high_threat = True
+        try:
+            _th, aw = parse_threat_and_action_token(t["assistant"], strict=False)
+        except Exception:
+            continue
+        if aw.dx == 0:
+            dx_zero_turns += 1
+        all_keys = {k for sl in aw.slices for k in sl}
+        if all_keys & _COMBAT_INTERACT_KEYS:
+            has_combat_or_interact = True
+        if "portal" in game_low and (all_keys & {"LMB", "RMB"}):
+            has_portal_shot = True
+        if t.get("cur") == "FREE" and "LMB" in all_keys:
+            has_menu_click = True
+        if all(len(sl) == 0 for sl in aw.slices):
+            pure_none_turns += 1
+        elif all(sl == ("W",) for sl in aw.slices):
+            pure_w_turns += 1
+        if all_keys and all_keys.issubset(_WASD_KEYS):
+            wasd_only_turns += 1
+
+    # Priority oversampling (never drop)
+    if has_recovery:
+        return 4
+    if has_portal_shot or has_menu_click:
+        return 2
+    if has_thought or has_high_threat or has_combat_or_interact:
+        return 1
+
+    # Derank redundant idle / straight-W / flat-WASD stretches
+    if pure_none_turns / n >= 0.85:
+        return 1 if rng.random() < 0.35 else 0
+    if pure_w_turns / n >= 0.70:
+        return 1 if rng.random() < 0.40 else 0
+    if wasd_only_turns / n >= 0.85 and dx_zero_turns / n >= 0.75:
+        return 1 if rng.random() < 0.70 else 0
+    return 1
+
+
+def _rebalance_train_manifest(manifest_path: Path, *, seed: int = 1337) -> dict[str, int]:
+    """Rewrite a train trajectory manifest in-place with deterministic `stateful_v2` rebalancing."""
+    rng = random.Random(f"rebalance_v2:{seed}")  # noqa: S311
+    kept_lines: list[str] = []
+    counts = {"input_trajs": 0, "output_trajs": 0, "dropped": 0, "oversampled_added": 0}
+    with manifest_path.open("r", encoding="utf-8") as fh:
+        for raw_line in fh:
+            line = raw_line.strip()
+            if not line:
+                continue
+            counts["input_trajs"] += 1
+            rec = json.loads(line)
+            copies = _trajectory_rebalance_copies(rec, rng)
+            if copies == 0:
+                counts["dropped"] += 1
+            else:
+                if copies > 1:
+                    counts["oversampled_added"] += copies - 1
+                for _ in range(copies):
+                    kept_lines.append(line + "\n")
+                counts["output_trajs"] += copies
+    tmp = manifest_path.with_name(f".{manifest_path.name}.{os.getpid()}.reb.tmp")
+    with tmp.open("w", encoding="utf-8") as out_fh:
+        out_fh.writelines(kept_lines)
+        out_fh.flush()
+        os.fsync(out_fh.fileno())
+    _replace_with_retry(tmp, manifest_path)
+    return counts
 
 
 def _replace_with_retry(src: Path, dst: Path, *, retries: int = 5, delay_s: float = 0.05) -> None:
@@ -277,11 +388,15 @@ def load_distill_annotations(
     train_jsonl: Path,
     *,
     session_dir: Path | None = None,
+    include_empty_thought: bool = False,
 ) -> dict[int, dict[str, Any]]:
     """Load Gemini teacher annotations keyed by window_idx from train_gemma4.jsonl.
 
     When *session_dir* is given and a row carries ``meta.session_dir`` (multi-session batches),
     only rows belonging to that session are loaded so overlapping window indices never collide (C-3).
+    When *include_empty_thought* is True (stateful SFT), L0 annotations carrying an empty thought
+    channel (including all ``T4`` reflex-lockout rows) are retained as long as ``threat_level`` or
+    ``event_type`` metadata is present.
     """
     annotations: dict[int, dict[str, Any]] = {}
     if not train_jsonl.exists():
@@ -315,7 +430,9 @@ def load_distill_annotations(
                 continue
             assistant_text = str(row.get("assistant", ""))
             thought = _extract_thought_text(assistant_text)
-            if not thought:
+            event_type = str(meta.get("event_type", "")).strip()
+            threat_level = str(meta.get("threat_level") or "").strip().upper()
+            if not thought and not (include_empty_thought and (threat_level or event_type)):
                 continue
             if win_idx in annotations:
                 logger.warning("Duplicate window_idx %d in %s; keeping latest row.", win_idx, train_jsonl)
@@ -326,7 +443,6 @@ def load_distill_annotations(
                 after_thought = assistant_text.split("<channel|>", 1)[1].strip()
             elif "</thought>" in assistant_text:
                 after_thought = assistant_text.split("</thought>", 1)[1].strip()
-            event_type = str(meta.get("event_type", "")).strip()
             event_category = str(meta.get("event_category", "")).strip()
             if not event_category and event_type:
                 try:
@@ -340,7 +456,7 @@ def load_distill_annotations(
                 "ui_mode": str(meta.get("ui_mode", "")).strip(),
                 "event_type": event_type,
                 "event_category": event_category,
-                "threat_level": str(meta.get("threat_level") or "").strip().upper(),
+                "threat_level": threat_level,
                 "audio_cue": meta.get("audio_cue") if isinstance(meta.get("audio_cue"), bool) else None,
                 "needs_thought": meta.get("needs_thought") if isinstance(meta.get("needs_thought"), bool) else None,
                 "teacher_model": str(meta.get("teacher_model", "")).strip(),
@@ -1090,6 +1206,9 @@ def format_stateful_session(
     stride_jitter: float = 0.0,
     hi_res_menus: bool = True,
     skip_stale_dxgi: bool = True,
+    mouse_buckets: bool = False,
+    rle_keys: bool = False,
+    sanitize_lr_mismatch: bool = False,
     annotations_by_window: dict[int, dict[str, Any]] | None = None,
     manifest_fp: TextIO | None = None,
     used_session_ids: set[str] | None = None,
@@ -1273,6 +1392,7 @@ def format_stateful_session(
                 action_token = str(row["action_token"])
                 dx = dy = 0
                 keys: tuple[str, ...] = ()
+                parsed = None
                 try:
                     parsed = parse_action_token(action_token)
                     dx, dy = parsed.dx, parsed.dy
@@ -1422,11 +1542,29 @@ def format_stateful_session(
                 write_mono_wav_int16(dst_audio_path, mono_16k, sample_rate=target_audio_sr)
 
                 threat_out = current_target_threat if current_target_threat in ("T0", "T1", "T2", "T3", "T4") else "T?"
-                action_with_threat = f"{threat_out} {action_token}"
+                if (mouse_buckets or rle_keys) and parsed is not None:
+                    action_out = format_action_token_v2(
+                        parsed.dx,
+                        parsed.dy,
+                        parsed.dz,
+                        parsed.slices,
+                        mouse_buckets=mouse_buckets,
+                        rle_keys=rle_keys,
+                    )
+                else:
+                    action_out = action_token
+                action_with_threat = f"{threat_out} {action_out}"
 
+                thought_txt = str(ann["thought"]) if (ann is not None and ann.get("thought")) else ""
+                lr_bad = bool(
+                    sanitize_lr_mismatch
+                    and thought_txt
+                    and has_thought_lr_sign_mismatch(thought_txt, parsed.dx if parsed is not None else 0)
+                )
                 emit_thought = bool(
                     ann is not None
-                    and ann.get("thought")
+                    and thought_txt
+                    and not lr_bad
                     and ann.get("needs_thought") is not False
                     and threat_out != "T4"
                     and dec.threat_base != "T4"
@@ -1435,9 +1573,9 @@ def format_stateful_session(
                     header_think = (
                         dec.think
                         if dec.think in ("L1", "L2")
-                        else ("L2" if len(str(ann["thought"]).split()) > 16 else "L1")
+                        else ("L2" if len(thought_txt.split()) > 16 else "L1")
                     )
-                    assistant_target = f"<|channel>thought\n{ann['thought']}\n<channel|>{action_with_threat}"
+                    assistant_target = f"<|channel>thought\n{thought_txt}\n<channel|>{action_with_threat}"
                     has_thought = True
                 else:
                     header_think = "L0"
@@ -1490,6 +1628,10 @@ def format_stateful_dataset(
     stride_jitter: float = 0.0,
     hi_res_menus: bool = True,
     skip_stale_dxgi: bool = True,
+    mouse_buckets: bool = False,
+    rle_keys: bool = False,
+    sanitize_lr_mismatch: bool = False,
+    rebalance_v2: bool = False,
     distill_dir: Path | None = None,
     jpeg_chroma: str = "any",
     val_ratio: float = 0.0,
@@ -1556,7 +1698,11 @@ def format_stateful_dataset(
                     by_name,
                     single_work_dir=distill_dir if len(sessions) == 1 else None,
                 )
-                annotations = load_distill_annotations(train_path, session_dir=sdir) if train_path else {}
+                annotations = (
+                    load_distill_annotations(train_path, session_dir=sdir, include_empty_thought=True)
+                    if train_path
+                    else {}
+                )
             format_stateful_session(
                 session_dir=sdir,
                 out_root=out_dir,
@@ -1573,6 +1719,9 @@ def format_stateful_dataset(
                 stride_jitter=0.0 if is_val else stride_jitter,
                 hi_res_menus=hi_res_menus,
                 skip_stale_dxgi=skip_stale_dxgi,
+                mouse_buckets=mouse_buckets,
+                rle_keys=rle_keys,
+                sanitize_lr_mismatch=False if is_val else sanitize_lr_mismatch,
                 annotations_by_window=annotations,
                 manifest_fp=fp,
                 used_session_ids=used_session_ids,
@@ -1603,6 +1752,9 @@ def format_stateful_dataset(
     try:
         with train_manifest_tmp.open("w+", encoding="utf-8") as mf:
             train_stats = _run_split(train_sessions, mf, is_val=False)
+        if rebalance_v2:
+            reb_stats = _rebalance_train_manifest(train_manifest_tmp, seed=seed)
+            train_stats["rebalance_v2"] = reb_stats
         if use_split:
             with val_manifest_tmp.open("w+", encoding="utf-8") as vf:
                 val_stats = _run_split(val_sessions, vf, is_val=True)
@@ -1734,6 +1886,26 @@ def main(argv: list[str] | None = None) -> int:
         ),
     )
     parser.add_argument(
+        "--mouse-buckets",
+        action="store_true",
+        help="Encode dX/dY as atomic log-scaled buckets (0, P1..P8, N1..N8) to kill Benford digit pooling.",
+    )
+    parser.add_argument(
+        "--rle-keys",
+        action="store_true",
+        help="Run-length encode consecutive identical key slices (e.g. `6xW`) to cut decode tokens ~3x.",
+    )
+    parser.add_argument(
+        "--drop-lr-mismatch-thoughts",
+        action="store_true",
+        help="Demote thoughts whose explicit left/right wording contradicts dX sign back to L0 empty-thought.",
+    )
+    parser.add_argument(
+        "--rebalance-v2",
+        action="store_true",
+        help="Train-only trajectory rebalancing: 4x recovery, 2x Portal shots/menu clicks, derank pure-W/None/WASD.",
+    )
+    parser.add_argument(
         "--val-ratio",
         type=float,
         default=0.0,
@@ -1761,6 +1933,10 @@ def main(argv: list[str] | None = None) -> int:
             action_dropout=args.action_dropout,
             stride_jitter=args.stride_jitter,
             skip_stale_dxgi=not args.include_stale_dxgi,
+            mouse_buckets=args.mouse_buckets,
+            rle_keys=args.rle_keys,
+            sanitize_lr_mismatch=args.drop_lr_mismatch_thoughts,
+            rebalance_v2=args.rebalance_v2,
             distill_dir=args.distill_dir,
             jpeg_chroma=args.jpeg_chroma,
             val_ratio=args.val_ratio,

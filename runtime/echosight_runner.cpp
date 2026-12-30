@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -19,6 +20,8 @@
 #include <fcntl.h>
 #include <io.h>
 #include <memory>
+#include <process.h>
+#include <random>
 #include <string>
 #include <vector>
 #ifdef __AVX2__
@@ -31,6 +34,32 @@ using Clock = std::chrono::steady_clock;
 static double ms_since(Clock::time_point t0) {
     return std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
 }
+
+struct TickProfile {
+    double tok_ms = 0.0;
+    double txt0_ms = 0.0;
+    double txt0_mtp_ms = 0.0;
+    double img_enc_ms = 0.0;
+    double img_dec_ms = 0.0;
+    double img_mtp_ms = 0.0;
+    double txt_mid_ms = 0.0;
+    double txt_mid_mtp_ms = 0.0;
+    double aud_enc_ms = 0.0;
+    double aud_dec_ms = 0.0;
+    double aud_mtp_ms = 0.0;
+    double txt1_ms = 0.0;
+    double txt1_mtp_ms = 0.0;
+    double draft_ms = 0.0;
+    double verify_ms = 0.0;
+    double argmax_ms = 0.0;
+    double seq_rm_ms = 0.0;
+    int32_t verify_steps = 0;
+    int32_t topk_hits = 0;
+    int32_t topk_misses = 0;
+    int32_t n_chunks = 0;
+    int32_t n_img_tok = 0;
+    int32_t n_aud_tok = 0;
+};
 
 static void log_to_stderr(ggml_log_level level, const char * text, void *) {
     if (level == GGML_LOG_LEVEL_DEBUG) return;
@@ -151,12 +180,142 @@ static llama_token argmax_logits(const float * logits, int32_t n_vocab) {
 #endif
 }
 
+static llama_token greedy_token_ith(
+    llama_context * ctx,
+    int32_t ith_topk,
+    int32_t ith_fallback,
+    int32_t n_vocab,
+    bool use_topk,
+    TickProfile * prof,
+    int32_t ith_topk_alt = -1
+) {
+    const auto t0 = prof ? Clock::now() : Clock::time_point{};
+    llama_token out = 0;
+    if (use_topk) {
+        const llama_token * ids = nullptr;
+        const float * vals = nullptr;
+        int32_t nk = llama_get_logits_topk_ith(ctx, ith_topk, &ids, &vals);
+        if ((nk < 1 || ids == nullptr) && ith_topk_alt >= 0 && ith_topk_alt != ith_topk) {
+            nk = llama_get_logits_topk_ith(ctx, ith_topk_alt, &ids, &vals);
+        }
+        if (nk >= 1 && ids != nullptr) {
+            int32_t best = 0;
+            if (nk > 1 && vals != nullptr) {
+                for (int32_t j = 1; j < nk; ++j) {
+                    if (vals[j] > vals[best]) best = j;
+                }
+            }
+            out = ids[best];
+            if (prof) {
+                prof->topk_hits++;
+                prof->argmax_ms += ms_since(t0);
+            }
+            return out;
+        }
+        if (prof) prof->topk_misses++;
+    }
+    const float * logits = llama_get_logits_ith(ctx, ith_fallback);
+    out = logits ? argmax_logits(logits, n_vocab) : 0;
+    if (prof) prof->argmax_ms += ms_since(t0);
+    return out;
+}
+
+static llama_token sample_token_ith(
+    llama_context * ctx,
+    int32_t ith,
+    int32_t n_vocab,
+    float temp,
+    float top_p,
+    int32_t top_k,
+    std::mt19937 & rng,
+    TickProfile * prof
+) {
+    const auto t0 = prof ? Clock::now() : Clock::time_point{};
+    const float * logits = llama_get_logits_ith(ctx, ith);
+    if (!logits || n_vocab <= 0) {
+        if (prof) prof->argmax_ms += ms_since(t0);
+        return 0;
+    }
+    const int32_t k = std::min(std::max(top_k > 0 ? top_k : 256, 1), std::min(n_vocab, 256));
+    struct Cand { llama_token id; float v; };
+    Cand top[256];
+    int32_t filled = 0;
+    int32_t min_idx = 0;
+    float min_v = 0.0f;
+
+    for (int32_t i = 0; i < n_vocab; ++i) {
+        const float v = logits[i];
+        if (!std::isfinite(v)) continue;
+        if (filled < k) {
+            top[filled] = { static_cast<llama_token>(i), v };
+            if (filled == 0 || v < min_v) {
+                min_v = v;
+                min_idx = filled;
+            }
+            filled++;
+        } else if (v > min_v) {
+            top[min_idx] = { static_cast<llama_token>(i), v };
+            min_idx = 0;
+            min_v = top[0].v;
+            for (int32_t j = 1; j < k; ++j) {
+                if (top[j].v < min_v) {
+                    min_v = top[j].v;
+                    min_idx = j;
+                }
+            }
+        }
+    }
+    if (filled == 0) {
+        if (prof) prof->argmax_ms += ms_since(t0);
+        return 0;
+    }
+    std::sort(top, top + filled, [](const Cand & a, const Cand & b) { return a.v > b.v; });
+
+    const float inv_t = 1.0f / temp;
+    const float max_v = top[0].v;
+    float probs[256];
+    float sum = 0.0f;
+    for (int32_t j = 0; j < filled; ++j) {
+        const float w = std::exp((top[j].v - max_v) * inv_t);
+        probs[j] = w;
+        sum += w;
+    }
+    if (sum <= 0.0f || !std::isfinite(sum)) {
+        if (prof) prof->argmax_ms += ms_since(t0);
+        return top[0].id;
+    }
+
+    int32_t keep = 1;
+    float cum = probs[0] / sum;
+    float keep_sum = probs[0];
+    while (keep < filled && cum < top_p) {
+        cum += probs[keep] / sum;
+        keep_sum += probs[keep];
+        keep++;
+    }
+
+    std::uniform_real_distribution<float> dist(0.0f, keep_sum);
+    float r = dist(rng);
+    float acc = 0.0f;
+    llama_token chosen = top[keep - 1].id;
+    for (int32_t j = 0; j < keep; ++j) {
+        acc += probs[j];
+        if (r <= acc) {
+            chosen = top[j].id;
+            break;
+        }
+    }
+    if (prof) prof->argmax_ms += ms_since(t0);
+    return chosen;
+}
+
 static bool decode_batch_with_spec(
     llama_context * ctx,
     common_speculative * spec,
     common_batch & batch,
     bool async_mtp,
-    bool has_output
+    bool has_output,
+    double * mtp_ms_out = nullptr
 ) {
     if (spec && async_mtp) {
         common_speculative_sync(spec);
@@ -174,10 +333,14 @@ static bool decode_batch_with_spec(
             llama_synchronize(ctx);
         }
         if (spec) {
+            const auto tm0 = mtp_ms_out ? Clock::now() : Clock::time_point{};
             if (async_mtp) {
                 common_speculative_process_async(spec, batch);
             } else {
                 common_speculative_process(spec, batch);
+            }
+            if (mtp_ms_out) {
+                *mtp_ms_out += ms_since(tm0);
             }
         }
     }
@@ -192,7 +355,10 @@ static bool eval_tokens(
     llama_pos & n_past,
     int32_t n_batch,
     bool logits_last,
-    bool async_mtp = false
+    bool async_mtp = false,
+    double * mtp_ms_out = nullptr,
+    bool force_sync = false,
+    int32_t * last_out_idx = nullptr
 ) {
     if (n_toks == 0) return true;
     size_t off = 0;
@@ -202,11 +368,17 @@ static bool eval_tokens(
         bool chunk_has_out = false;
         for (size_t i = 0; i < chunk; ++i) {
             bool is_last = logits_last && (off + i + 1 == n_toks);
-            if (is_last) chunk_has_out = true;
+            if (is_last) {
+                chunk_has_out = true;
+                if (last_out_idx) *last_out_idx = static_cast<int32_t>(i);
+            }
             batch.add(toks[off + i], n_past + static_cast<llama_pos>(i), 0, is_last);
         }
-        if (!decode_batch_with_spec(ctx, spec, batch, async_mtp, chunk_has_out)) {
+        if (!decode_batch_with_spec(ctx, spec, batch, async_mtp, chunk_has_out, mtp_ms_out)) {
             return false;
+        }
+        if (force_sync && !chunk_has_out) {
+            llama_synchronize(ctx);
         }
         if (spec && async_mtp && !chunk_has_out) {
             common_speculative_sync(spec);
@@ -220,6 +392,7 @@ static bool eval_tokens(
 struct spec_cb_data {
     common_speculative * spec;
     llama_context * ctx;
+    double * mtp_ms_out;
 };
 
 static int32_t mtmd_spec_post_decode_cb(const mtmd_helper_embd_batch * b, void * user_data) {
@@ -233,7 +406,12 @@ static int32_t mtmd_spec_post_decode_cb(const mtmd_helper_embd_batch * b, void *
         }
         batch.add_embd({ b->embd + static_cast<size_t>(i) * b->n_embd, 1, static_cast<size_t>(b->n_embd) }, pos, b->seq_id, false);
     }
-    return common_speculative_process(data->spec, batch) ? 0 : 1;
+    const auto tm0 = data->mtp_ms_out ? Clock::now() : Clock::time_point{};
+    const bool ok = common_speculative_process(data->spec, batch);
+    if (data->mtp_ms_out) {
+        *data->mtp_ms_out += ms_since(tm0);
+    }
+    return ok ? 0 : 1;
 }
 
 static bool eval_mtmd_chunks(
@@ -245,10 +423,18 @@ static bool eval_mtmd_chunks(
     int32_t n_batch,
     bool logits_last,
     int32_t & total_tokens_out,
-    bool async_mtp = false
+    bool async_mtp = false,
+    TickProfile * prof = nullptr,
+    bool prof_sync = false,
+    const llama_tokens * prefix_toks = nullptr,
+    int32_t * last_out_idx = nullptr
 ) {
     const size_t n_chunks = mtmd_input_chunks_size(chunks);
+    if (prof) prof->n_chunks = static_cast<int32_t>(n_chunks);
     total_tokens_out = 0;
+    bool seen_media = false;
+    bool prefix_consumed = (prefix_toks == nullptr || prefix_toks->empty());
+    llama_tokens merged_buf;
     for (size_t i = 0; i < n_chunks; ++i) {
         const mtmd_input_chunk * ch = mtmd_input_chunks_get(chunks, i);
         const bool is_last_chunk = (i + 1 == n_chunks);
@@ -256,22 +442,77 @@ static bool eval_mtmd_chunks(
         if (ctype == MTMD_INPUT_CHUNK_TYPE_TEXT) {
             size_t n_tok = 0;
             const llama_token * toks = mtmd_input_chunk_get_tokens_text(ch, &n_tok);
-            if (!eval_tokens(ctx, spec, toks, n_tok, n_past, n_batch, logits_last && is_last_chunk, async_mtp)) {
+            const llama_token * eval_ptr = toks;
+            size_t eval_len = n_tok;
+            if (!prefix_consumed) {
+                merged_buf.clear();
+                merged_buf.reserve(prefix_toks->size() + n_tok);
+                merged_buf.insert(merged_buf.end(), prefix_toks->begin(), prefix_toks->end());
+                merged_buf.insert(merged_buf.end(), toks, toks + n_tok);
+                eval_ptr = merged_buf.data();
+                eval_len = merged_buf.size();
+                prefix_consumed = true;
+            }
+            double * t_ptr = nullptr;
+            double * m_ptr = nullptr;
+            if (prof) {
+                if (!seen_media) {
+                    t_ptr = &prof->txt0_ms;
+                    m_ptr = &prof->txt0_mtp_ms;
+                } else if (is_last_chunk) {
+                    t_ptr = &prof->txt1_ms;
+                    m_ptr = &prof->txt1_mtp_ms;
+                } else {
+                    t_ptr = &prof->txt_mid_ms;
+                    m_ptr = &prof->txt_mid_mtp_ms;
+                }
+            }
+            const auto t0 = t_ptr ? Clock::now() : Clock::time_point{};
+            if (!eval_tokens(
+                    ctx,
+                    spec,
+                    eval_ptr,
+                    eval_len,
+                    n_past,
+                    n_batch,
+                    logits_last && is_last_chunk,
+                    async_mtp,
+                    m_ptr,
+                    prof_sync,
+                    (logits_last && is_last_chunk) ? last_out_idx : nullptr
+                )) {
                 return false;
             }
+            if (t_ptr) *t_ptr += ms_since(t0);
             total_tokens_out += static_cast<int32_t>(n_tok);
         } else {
+            if (!prefix_consumed) {
+                const auto t0 = prof ? Clock::now() : Clock::time_point{};
+                if (!eval_tokens(ctx, spec, prefix_toks->data(), prefix_toks->size(), n_past, n_batch, false, async_mtp, prof ? &prof->txt0_mtp_ms : nullptr, prof_sync)) {
+                    return false;
+                }
+                if (prof) prof->txt0_ms += ms_since(t0);
+                prefix_consumed = true;
+            }
+            seen_media = true;
+            const bool is_audio = (ctype == MTMD_INPUT_CHUNK_TYPE_AUDIO);
+            double * enc_ptr = prof ? (is_audio ? &prof->aud_enc_ms : &prof->img_enc_ms) : nullptr;
+            double * dec_ptr = prof ? (is_audio ? &prof->aud_dec_ms : &prof->img_dec_ms) : nullptr;
+            double * mtp_ptr = prof ? (is_audio ? &prof->aud_mtp_ms : &prof->img_mtp_ms) : nullptr;
+            const auto te0 = enc_ptr ? Clock::now() : Clock::time_point{};
             if (mtmd_encode_chunk(mctx, ch) != 0) {
                 std::fprintf(stderr, "[echosight_runner] mtmd_encode_chunk failed on chunk %zu\n", i);
                 return false;
             }
+            if (enc_ptr) *enc_ptr += ms_since(te0);
             float * embd = mtmd_get_output_embd(mctx);
             if (!embd) {
                 std::fprintf(stderr, "[echosight_runner] mtmd_get_output_embd returned null\n");
                 return false;
             }
-            spec_cb_data cb_data = { spec, ctx };
+            spec_cb_data cb_data = { spec, ctx, mtp_ptr };
             llama_pos new_n_past = n_past;
+            const auto td0 = dec_ptr ? Clock::now() : Clock::time_point{};
             int32_t res = mtmd_helper_decode_image_chunk(
                 mctx,
                 ctx,
@@ -284,11 +525,20 @@ static bool eval_mtmd_chunks(
                 spec ? mtmd_spec_post_decode_cb : nullptr,
                 spec ? &cb_data : nullptr
             );
+            if (prof_sync && res == 0) {
+                llama_synchronize(ctx);
+            }
+            if (dec_ptr) *dec_ptr += ms_since(td0);
             if (res != 0) {
                 std::fprintf(stderr, "[echosight_runner] mtmd_helper_decode_image_chunk failed: %d\n", res);
                 return false;
             }
-            total_tokens_out += static_cast<int32_t>(mtmd_input_chunk_get_n_tokens(ch));
+            const int32_t ch_toks = static_cast<int32_t>(mtmd_input_chunk_get_n_tokens(ch));
+            if (prof) {
+                if (is_audio) prof->n_aud_tok += ch_toks;
+                else prof->n_img_tok += ch_toks;
+            }
+            total_tokens_out += ch_toks;
             n_past = new_n_past;
         }
     }
@@ -395,9 +645,79 @@ int main(int argc, char ** argv) {
         );
     }
 
+    const char * env_prof = std::getenv("ECHOSIGHT_PROFILE");
+    const bool profile_enabled = (env_prof != nullptr && std::strcmp(env_prof, "1") == 0);
+
+    const char * env_prof_sync = std::getenv("ECHOSIGHT_PROF_SYNC");
+    const bool prof_sync_enabled = profile_enabled && (env_prof_sync != nullptr && std::strcmp(env_prof_sync, "1") == 0);
+
+    const char * env_fuse_post = std::getenv("ECHOSIGHT_FUSE_POST_TOKS");
+    const bool fuse_post_toks = (env_fuse_post != nullptr && std::strcmp(env_fuse_post, "1") == 0);
+
+    const char * env_temp = std::getenv("ECHOSIGHT_TEMP");
+    float sample_temp = 0.0f;
+    if (env_temp != nullptr && env_temp[0] != '\0') {
+        const float parsed_t = std::strtof(env_temp, nullptr);
+        if (std::isfinite(parsed_t) && parsed_t > 0.0f) {
+            sample_temp = parsed_t;
+        }
+    }
+    const char * env_top_p = std::getenv("ECHOSIGHT_TOP_P");
+    float sample_top_p = 0.95f;
+    if (env_top_p != nullptr && env_top_p[0] != '\0') {
+        const float parsed_p = std::strtof(env_top_p, nullptr);
+        if (std::isfinite(parsed_p) && parsed_p > 0.0f && parsed_p <= 1.0f) {
+            sample_top_p = parsed_p;
+        }
+    }
+    const char * env_top_k = std::getenv("ECHOSIGHT_TOP_K");
+    int32_t sample_top_k = 40;
+    if (env_top_k != nullptr && env_top_k[0] != '\0') {
+        sample_top_k = std::atoi(env_top_k);
+    }
+    const char * env_seed = std::getenv("ECHOSIGHT_SEED");
+    uint32_t sample_seed = 0;
+    if (env_seed != nullptr && env_seed[0] != '\0') {
+        sample_seed = static_cast<uint32_t>(std::strtoul(env_seed, nullptr, 10));
+    }
+    const bool sampling_enabled = (sample_temp > 0.0f);
+    if (sample_seed == 0) {
+        sample_seed = static_cast<uint32_t>(Clock::now().time_since_epoch().count() & 0xffffffffu)
+                    ^ static_cast<uint32_t>(_getpid());
+    }
+    std::mt19937 sample_rng(sample_seed);
+
+    const char * env_topk = std::getenv("ECHOSIGHT_LOGITS_TOPK");
+    const bool topk_requested = (env_topk != nullptr && std::strcmp(env_topk, "1") == 0);
+    bool logits_topk_enabled = false;
+    if (topk_requested && sampling_enabled) {
+        std::fprintf(
+            stderr,
+            "[echosight_runner] ECHOSIGHT_TEMP=%.2f > 0 disables ECHOSIGHT_LOGITS_TOPK=1 (full logits needed for sampling)\n",
+            sample_temp
+        );
+    } else if (topk_requested) {
+        logits_topk_enabled = llama_set_logits_topk(ctx, 1);
+        std::fprintf(
+            stderr,
+            "[echosight_runner] ECHOSIGHT_LOGITS_TOPK=1 -> llama_set_logits_topk(ctx, 1) returned %s\n",
+            logits_topk_enabled ? "true" : "false"
+        );
+    }
+    if (sampling_enabled) {
+        std::fprintf(
+            stderr,
+            "[echosight_runner] opt-in action sampling enabled (post-<|action_start|>): temp=%.2f top_p=%.2f top_k=%d seed=%u\n",
+            sample_temp,
+            sample_top_p,
+            sample_top_k,
+            sample_seed
+        );
+    }
+
     const double load_ms = ms_since(t_load0);
     std::printf(
-        "{\"ok\":true,\"event\":\"READY\",\"load_ms\":%.1f,\"n_ctx\":%d,\"swa_full\":%s,\"n_swa\":%d,\"mtp_n_max\":%d,\"async_mtp\":%s,\"mtp_overlap\":%s,\"img_max_tok\":%d}\n",
+        "{\"ok\":true,\"event\":\"READY\",\"load_ms\":%.1f,\"n_ctx\":%d,\"swa_full\":%s,\"n_swa\":%d,\"mtp_n_max\":%d,\"async_mtp\":%s,\"mtp_overlap\":%s,\"logits_topk\":%s,\"fuse_post_toks\":%s,\"sample_temp\":%.2f,\"sample_top_p\":%.2f,\"sample_top_k\":%d,\"img_max_tok\":%d}\n",
         load_ms,
         n_ctx,
         params.swa_full ? "true" : "false",
@@ -405,6 +725,11 @@ int main(int argc, char ** argv) {
         spec_n_max,
         async_mtp ? "true" : "false",
         mtp_overlap ? "true" : "false",
+        logits_topk_enabled ? "true" : "false",
+        fuse_post_toks ? "true" : "false",
+        sample_temp,
+        sample_top_p,
+        sample_top_k,
         params.image_max_tokens
     );
     std::fflush(stdout);
@@ -412,10 +737,23 @@ int main(int argc, char ** argv) {
     llama_pos zone_a_pos = 0;
     llama_pos n_past = 0;
     llama_tokens zone_a_toks;
+    llama_tokens pending_post_toks;
     llama_tokens turn_close_toks = common_tokenize(vocab, "<turn|>\n", false, true);
     llama_tokens thought_close_toks = common_tokenize(vocab, "\n<channel|>", false, true);
 
+    auto logical_n_past = [&]() -> llama_pos {
+        return n_past + static_cast<llama_pos>(pending_post_toks.size());
+    };
+
+    auto flush_pending_post_toks = [&]() -> bool {
+        if (pending_post_toks.empty()) return true;
+        const bool ok_f = eval_tokens(ctx, spec, pending_post_toks.data(), pending_post_toks.size(), n_past, n_batch, false, async_mtp);
+        pending_post_toks.clear();
+        return ok_f;
+    };
+
     auto rollback_kv = [&](llama_pos target_pos) {
+        pending_post_toks.clear();
         llama_memory_t mem = llama_get_memory(ctx);
         if (spec && async_mtp) {
             common_speculative_sync(spec);
@@ -428,6 +766,7 @@ int main(int argc, char ** argv) {
     };
 
     auto reset_zone_b = [&]() -> bool {
+        pending_post_toks.clear();
         llama_memory_t mem = llama_get_memory(ctx);
         if (spec && async_mtp) {
             common_speculative_sync(spec);
@@ -474,14 +813,16 @@ int main(int argc, char ** argv) {
         if (std::strcmp(cmd, "PING") == 0) {
             std::printf(
                 "{\"ok\":true,\"cmd\":\"PING\",\"n_past\":%d,\"zone_a_pos\":%d,\"n_ctx\":%d,"
-                "\"swa_full\":%s,\"mtp_n_max\":%d,\"async_mtp\":%s,\"mtp_overlap\":%s,\"img_max_tok\":%d}\n",
-                n_past,
+                "\"swa_full\":%s,\"mtp_n_max\":%d,\"async_mtp\":%s,\"mtp_overlap\":%s,\"logits_topk\":%s,\"fuse_post_toks\":%s,\"img_max_tok\":%d}\n",
+                logical_n_past(),
                 zone_a_pos,
                 n_ctx,
                 params.swa_full ? "true" : "false",
                 spec_n_max,
                 async_mtp ? "true" : "false",
                 mtp_overlap ? "true" : "false",
+                logits_topk_enabled ? "true" : "false",
+                fuse_post_toks ? "true" : "false",
                 params.image_max_tokens
             );
             std::fflush(stdout);
@@ -493,6 +834,7 @@ int main(int argc, char ** argv) {
             if (!read_str(sys_text)) { exit_code = 1; break; }
             const auto t0 = Clock::now();
 
+            pending_post_toks.clear();
             llama_memory_t mem = llama_get_memory(ctx);
             if (spec && async_mtp) {
                 common_speculative_sync(spec);
@@ -530,6 +872,56 @@ int main(int argc, char ** argv) {
                 continue;
             }
             std::printf("{\"ok\":true,\"cmd\":\"RSTB\",\"n_past\":%d,\"ms\":%.2f}\n", n_past, ms_since(t0));
+            std::fflush(stdout);
+            continue;
+        }
+
+        if (std::strcmp(cmd, "PRUN") == 0) {
+            uint32_t p0 = 0, p1 = 0, pflags = 0;
+            if (!read_u32(p0) || !read_u32(p1) || !read_u32(pflags)) { exit_code = 1; break; }
+            const auto t0 = Clock::now();
+            if (!flush_pending_post_toks()) {
+                std::printf("{\"ok\":false,\"cmd\":\"PRUN\",\"error\":\"pending_flush_failed\"}\n");
+                std::fflush(stdout);
+                continue;
+            }
+            if (p0 > static_cast<uint32_t>(INT32_MAX) || p1 > static_cast<uint32_t>(INT32_MAX)) {
+                std::printf("{\"ok\":false,\"cmd\":\"PRUN\",\"error\":\"invalid_range\"}\n");
+                std::fflush(stdout);
+                continue;
+            }
+            const llama_pos pos0 = static_cast<llama_pos>(p0);
+            const llama_pos pos1 = static_cast<llama_pos>(p1);
+            if (pos0 < zone_a_pos || pos0 >= pos1 || pos1 > n_past) {
+                std::printf("{\"ok\":false,\"cmd\":\"PRUN\",\"error\":\"invalid_range\"}\n");
+                std::fflush(stdout);
+                continue;
+            }
+            llama_memory_t mem = llama_get_memory(ctx);
+            if (spec && async_mtp) {
+                common_speculative_sync(spec);
+            }
+            const bool tgt_rm = llama_memory_seq_rm(mem, 0, pos0, pos1);
+            bool dft_rm = true;
+            // Always keep shared-KV draft metadata synchronized unless bit 1 (flags=2) explicitly skips it for debug.
+            const bool prune_dft = (pflags & 2u) == 0;
+            if (prune_dft && spec_init && spec_init->context()) {
+                dft_rm = llama_memory_seq_rm(llama_get_memory(spec_init->context()), 0, pos0, pos1);
+            }
+            const llama_pos pos_min = llama_memory_seq_pos_min(mem, 0);
+            const llama_pos pos_max = llama_memory_seq_pos_max(mem, 0);
+            const int32_t n_cells = llama_memory_n_cells_used(mem, nullptr, 0, nullptr);
+            std::printf(
+                "{\"ok\":%s,\"cmd\":\"PRUN\",\"tgt_rm\":%s,\"dft_rm\":%s,\"pos_min\":%d,\"pos_max\":%d,\"n_cells\":%d,\"can_shift\":%s,\"ms\":%.2f}\n",
+                (tgt_rm && dft_rm) ? "true" : "false",
+                tgt_rm ? "true" : "false",
+                dft_rm ? "true" : "false",
+                pos_min,
+                pos_max,
+                n_cells,
+                llama_memory_can_shift(mem) ? "true" : "false",
+                ms_since(t0)
+            );
             std::fflush(stdout);
             continue;
         }
@@ -605,6 +997,8 @@ int main(int argc, char ** argv) {
             }
 
             const auto t_start = Clock::now();
+            TickProfile prof_buf;
+            TickProfile * prof = profile_enabled ? &prof_buf : nullptr;
             const bool l0_prefill = (flags & 1u) != 0;
             const bool reset_first = (flags & 2u) != 0;
 
@@ -624,6 +1018,7 @@ int main(int argc, char ** argv) {
             llama_tokens text_toks;
             int32_t est_prompt_tok = 0;
             bool tok_ok = true;
+            const auto t_tok0 = prof ? Clock::now() : Clock::time_point{};
             if (mctx && !bitmaps.empty()) {
                 chunks = mtmd_input_chunks_init();
                 mtmd_input_text inp = { turn_prompt.c_str(), turn_prompt.size(), false, true };
@@ -641,6 +1036,7 @@ int main(int argc, char ** argv) {
                 text_toks = common_tokenize(vocab, turn_prompt, false, true);
                 est_prompt_tok = static_cast<int32_t>(text_toks.size());
             }
+            if (prof) prof->tok_ms = ms_since(t_tok0);
 
             for (auto * b : bitmaps) mtmd_bitmap_free(b);
 
@@ -651,7 +1047,7 @@ int main(int argc, char ** argv) {
                 continue;
             }
 
-            if (reset_first || n_past + est_prompt_tok + static_cast<llama_pos>(max_tokens) + 16 >= n_ctx) {
+            if (reset_first || logical_n_past() + est_prompt_tok + static_cast<llama_pos>(max_tokens) + 16 >= n_ctx) {
                 if (!reset_zone_b()) {
                     if (chunks) mtmd_input_chunks_free(chunks);
                     std::printf("{\"ok\":false,\"cmd\":\"TICK\",\"error\":\"zone_a_reinit_failed\"}\n");
@@ -661,22 +1057,52 @@ int main(int argc, char ** argv) {
             }
 
             const llama_pos saved_n_past = n_past;
+            llama_tokens saved_pending = pending_post_toks;
             int32_t prompt_tok = 0;
+            int32_t last_out_idx = -1;
             bool ok = true;
             if (chunks) {
-                ok = eval_mtmd_chunks(mctx, ctx, spec, chunks, n_past, n_batch, true, prompt_tok, async_mtp);
+                ok = eval_mtmd_chunks(
+                    mctx,
+                    ctx,
+                    spec,
+                    chunks,
+                    n_past,
+                    n_batch,
+                    true,
+                    prompt_tok,
+                    async_mtp,
+                    prof,
+                    prof_sync_enabled,
+                    pending_post_toks.empty() ? nullptr : &pending_post_toks,
+                    &last_out_idx
+                );
                 mtmd_input_chunks_free(chunks);
             } else {
                 prompt_tok = static_cast<int32_t>(text_toks.size());
-                ok = eval_tokens(ctx, spec, text_toks.data(), text_toks.size(), n_past, n_batch, true, async_mtp);
+                const llama_token * eval_ptr = text_toks.data();
+                size_t eval_len = text_toks.size();
+                llama_tokens merged_text;
+                if (!pending_post_toks.empty()) {
+                    merged_text.reserve(pending_post_toks.size() + text_toks.size());
+                    merged_text.insert(merged_text.end(), pending_post_toks.begin(), pending_post_toks.end());
+                    merged_text.insert(merged_text.end(), text_toks.begin(), text_toks.end());
+                    eval_ptr = merged_text.data();
+                    eval_len = merged_text.size();
+                }
+                const auto tt0 = prof ? Clock::now() : Clock::time_point{};
+                ok = eval_tokens(ctx, spec, eval_ptr, eval_len, n_past, n_batch, true, async_mtp, prof ? &prof->txt0_mtp_ms : nullptr, prof_sync_enabled, &last_out_idx);
+                if (prof) prof->txt0_ms = ms_since(tt0);
             }
 
             if (!ok) {
                 rollback_kv(saved_n_past);
+                pending_post_toks = std::move(saved_pending);
                 std::printf("{\"ok\":false,\"cmd\":\"TICK\",\"error\":\"prefill_failed\"}\n");
                 std::fflush(stdout);
                 continue;
             }
+            pending_post_toks.clear();
 
             // Sample first token immediately after prefill -> TTFT
             std::string generated;
@@ -685,7 +1111,7 @@ int main(int argc, char ** argv) {
             int32_t draft_acc_total = 0;
             int32_t draft_tot_total = 0;
 
-            llama_token cur_tok = argmax_logits(llama_get_logits_ith(ctx, -1), n_vocab);
+            llama_token cur_tok = greedy_token_ith(ctx, -1, -1, n_vocab, logits_topk_enabled, prof, last_out_idx);
             bool cur_tok_in_kv = false;
             const double ttft_ms = ms_since(t_start);
             const auto t_dec0 = Clock::now();
@@ -718,7 +1144,9 @@ int main(int argc, char ** argv) {
                     dparams.result   = &draft_tokens;
                     dparams.result_q = nullptr;
                     dparams.temp     = 0.0f;
+                    const auto td0 = prof ? Clock::now() : Clock::time_point{};
                     common_speculative_draft(spec);
+                    if (prof) prof->draft_ms += ms_since(td0);
                 }
 
                 common_batch batch(ctx);
@@ -727,9 +1155,14 @@ int main(int argc, char ** argv) {
                     batch.add(draft_tokens[i], n_past + 1 + static_cast<llama_pos>(i), 0, true);
                 }
 
+                const auto tv0 = prof ? Clock::now() : Clock::time_point{};
                 if (!decode_batch_with_spec(ctx, spec, batch, async_mtp, true)) {
                     ok = false;
                     break;
+                }
+                if (prof) {
+                    prof->verify_ms += ms_since(tv0);
+                    prof->verify_steps++;
                 }
                 cur_tok_in_kv = true;
 
@@ -741,7 +1174,11 @@ int main(int argc, char ** argv) {
                 bool matched_all = true;
 
                 for (size_t i = 0; i < n_draft; ++i) {
-                    llama_token tgt = argmax_logits(llama_get_logits_ith(ctx, static_cast<int32_t>(i)), n_vocab);
+                    const int32_t idx = static_cast<int32_t>(i);
+                    const bool sample_now = sampling_enabled && (generated.find("<|action_start|>") != std::string::npos);
+                    llama_token tgt = sample_now
+                        ? sample_token_ith(ctx, idx, n_vocab, sample_temp, sample_top_p, sample_top_k, sample_rng, prof)
+                        : greedy_token_ith(ctx, idx, idx, n_vocab, logits_topk_enabled, prof);
                     if (tgt == draft_tokens[i]) {
                         if (llama_vocab_is_eog(vocab, tgt)) {
                             hit_stop = true;
@@ -769,7 +1206,11 @@ int main(int argc, char ** argv) {
                 }
 
                 if (matched_all) {
-                    next_tok = argmax_logits(llama_get_logits_ith(ctx, static_cast<int32_t>(n_draft)), n_vocab);
+                    const int32_t last_idx = static_cast<int32_t>(n_draft);
+                    const bool sample_now = sampling_enabled && (generated.find("<|action_start|>") != std::string::npos);
+                    next_tok = sample_now
+                        ? sample_token_ith(ctx, last_idx, n_vocab, sample_temp, sample_top_p, sample_top_k, sample_rng, prof)
+                        : greedy_token_ith(ctx, last_idx, last_idx, n_vocab, logits_topk_enabled, prof);
                 }
 
                 if (spec && async_mtp) {
@@ -784,7 +1225,9 @@ int main(int argc, char ** argv) {
                 // Trim rejected draft tokens (and any unaccepted EOG) from KV cache
                 const llama_pos valid_end = n_past + 1 + static_cast<llama_pos>(n_accepted);
                 if (n_draft > n_accepted) {
+                    const auto tr0 = prof ? Clock::now() : Clock::time_point{};
                     llama_memory_seq_rm(mem, 0, valid_end, -1);
+                    if (prof) prof->seq_rm_ms += ms_since(tr0);
                 }
                 n_past = valid_end;
 
@@ -809,6 +1252,7 @@ int main(int argc, char ** argv) {
             llama_tokens post_toks;
             if (!ok) {
                 rollback_kv(saved_n_past);
+                pending_post_toks = std::move(saved_pending);
             } else {
                 post_toks.reserve(1 + thought_close_toks.size() + turn_close_toks.size());
                 // Commit last token ONLY if it is not already in KV
@@ -830,7 +1274,7 @@ int main(int argc, char ** argv) {
 
             const llama_pos reported_n_past = ok
                 ? (n_past + static_cast<llama_pos>(post_toks.size()))
-                : n_past;
+                : logical_n_past();
 
             const double tok_s = (decode_ms > 0.01 && gen_toks.size() > 1)
                 ? (static_cast<double>(gen_toks.size() - 1) * 1000.0 / decode_ms)
@@ -838,27 +1282,81 @@ int main(int argc, char ** argv) {
 
             // Emit and flush JSON reply immediately after decoding so Python can start
             // executing the 30 Hz action chunk while we commit closing tokens to KV.
-            std::printf(
-                "{\"ok\":%s,\"text\":\"%s\",\"ttft_ms\":%.2f,\"decode_ms\":%.2f,\"e2e_ms\":%.2f,"
-                "\"prompt_tok\":%d,\"n_past\":%d,\"comp_tok\":%zu,\"tok_s\":%.1f,\"draft_acc\":%d,\"draft_tot\":%d}\n",
-                ok ? "true" : "false",
-                json_escape(generated).c_str(),
-                ttft_ms,
-                decode_ms,
-                e2e_ms,
-                prompt_tok,
-                reported_n_past,
-                gen_toks.size(),
-                tok_s,
-                draft_acc_total,
-                draft_tot_total
-            );
+            if (prof) {
+                std::printf(
+                    "{\"ok\":%s,\"text\":\"%s\",\"ttft_ms\":%.2f,\"decode_ms\":%.2f,\"e2e_ms\":%.2f,"
+                    "\"prompt_tok\":%d,\"n_past\":%d,\"comp_tok\":%zu,\"tok_s\":%.1f,\"draft_acc\":%d,\"draft_tot\":%d,"
+                    "\"prof\":{\"tok\":%.2f,\"txt0\":%.2f,\"txt0_mtp\":%.2f,\"img_enc\":%.2f,\"img_dec\":%.2f,\"img_mtp\":%.2f,"
+                    "\"txt_mid\":%.2f,\"txt_mid_mtp\":%.2f,\"aud_enc\":%.2f,\"aud_dec\":%.2f,\"aud_mtp\":%.2f,\"txt1\":%.2f,\"txt1_mtp\":%.2f,"
+                    "\"draft\":%.2f,\"verify\":%.2f,\"vsteps\":%d,\"argmax\":%.2f,\"topk_h\":%d,\"topk_m\":%d,"
+                    "\"seq_rm\":%.2f,\"n_chunks\":%d,\"n_img\":%d,\"n_aud\":%d}}\n",
+                    ok ? "true" : "false",
+                    json_escape(generated).c_str(),
+                    ttft_ms,
+                    decode_ms,
+                    e2e_ms,
+                    prompt_tok,
+                    reported_n_past,
+                    gen_toks.size(),
+                    tok_s,
+                    draft_acc_total,
+                    draft_tot_total,
+                    prof->tok_ms,
+                    prof->txt0_ms,
+                    prof->txt0_mtp_ms,
+                    prof->img_enc_ms,
+                    prof->img_dec_ms,
+                    prof->img_mtp_ms,
+                    prof->txt_mid_ms,
+                    prof->txt_mid_mtp_ms,
+                    prof->aud_enc_ms,
+                    prof->aud_dec_ms,
+                    prof->aud_mtp_ms,
+                    prof->txt1_ms,
+                    prof->txt1_mtp_ms,
+                    prof->draft_ms,
+                    prof->verify_ms,
+                    prof->verify_steps,
+                    prof->argmax_ms,
+                    prof->topk_hits,
+                    prof->topk_misses,
+                    prof->seq_rm_ms,
+                    prof->n_chunks,
+                    prof->n_img_tok,
+                    prof->n_aud_tok
+                );
+            } else {
+                std::printf(
+                    "{\"ok\":%s,\"text\":\"%s\",\"ttft_ms\":%.2f,\"decode_ms\":%.2f,\"e2e_ms\":%.2f,"
+                    "\"prompt_tok\":%d,\"n_past\":%d,\"comp_tok\":%zu,\"tok_s\":%.1f,\"draft_acc\":%d,\"draft_tot\":%d}\n",
+                    ok ? "true" : "false",
+                    json_escape(generated).c_str(),
+                    ttft_ms,
+                    decode_ms,
+                    e2e_ms,
+                    prompt_tok,
+                    reported_n_past,
+                    gen_toks.size(),
+                    tok_s,
+                    draft_acc_total,
+                    draft_tot_total
+                );
+            }
             std::fflush(stdout);
 
             if (ok && !post_toks.empty()) {
-                if (!eval_tokens(ctx, spec, post_toks.data(), post_toks.size(), n_past, n_batch, false, async_mtp)) {
-                    std::fprintf(stderr, "[echosight_runner] post-tick KV commit failed; rolling back tick KV\n");
-                    rollback_kv(saved_n_past);
+                if (fuse_post_toks) {
+                    pending_post_toks = std::move(post_toks);
+                } else {
+                    double post_mtp_ms = 0.0;
+                    const auto tp0 = prof ? Clock::now() : Clock::time_point{};
+                    if (!eval_tokens(ctx, spec, post_toks.data(), post_toks.size(), n_past, n_batch, false, async_mtp, prof ? &post_mtp_ms : nullptr, prof_sync_enabled)) {
+                        std::fprintf(stderr, "[echosight_runner] post-tick KV commit failed; rolling back tick KV\n");
+                        rollback_kv(saved_n_past);
+                        pending_post_toks = std::move(saved_pending);
+                    } else if (prof) {
+                        std::fprintf(stderr, "[prof_post] ms=%.2f mtp_ms=%.2f n_tok=%zu n_past=%d\n", ms_since(tp0), post_mtp_ms, post_toks.size(), n_past);
+                    }
                 }
             }
             continue;
@@ -868,6 +1366,21 @@ int main(int argc, char ** argv) {
         std::fflush(stdout);
     }
 
+    if (profile_enabled) {
+        const auto perf = llama_perf_context(ctx);
+        std::fprintf(
+            stderr,
+            "[prof_perf] n_p_eval=%d n_eval=%d n_reused=%d n_reallocs_same=%d n_reallocs_diff=%d\n",
+            perf.n_p_eval,
+            perf.n_eval,
+            perf.n_reused,
+            perf.n_reallocs_same,
+            perf.n_reallocs_diff
+        );
+        if (spec) {
+            common_speculative_print_stats(spec);
+        }
+    }
     if (mctx) mtmd_free(mctx);
     if (spec) common_speculative_free(spec);
     llama_backend_free();
